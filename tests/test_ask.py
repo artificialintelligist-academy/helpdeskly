@@ -5,19 +5,22 @@ import httpx2
 import pytest
 
 from helpdeskly import main
-from helpdeskly.support import SYSTEM_PROMPT
+from helpdeskly.support import SYSTEM_PROMPT, make_client
 
 TEST_KEY = "sk-ant-a••••••••••••••••••••••"
 QUESTION = "Where is my order 1042?"
 ANSWER = "A person from the team will check order 1042 and reply by email."
+REQUEST_ID = "req_011HelpdesklyTest"
 
 
-def claude_response(content, stop_reason="end_turn", stop_details=None):
+def claude_response(
+    content, stop_reason="end_turn", stop_details=None, model="claude-opus-5-5"
+):
     return {
         "id": "msg_01HelpdesklyTest",
         "type": "message",
         "role": "assistant",
-        "model": "claude-opus-5-5",
+        "model": model,
         "content": content,
         "stop_reason": stop_reason,
         "stop_sequence": None,
@@ -26,19 +29,76 @@ def claude_response(content, stop_reason="end_turn", stop_details=None):
     }
 
 
-def fake_client(response, requests):
-    """A real SDK client whose HTTP calls are answered locally."""
+def server_sent_events(events):
+    """A streamed API response carrying these events."""
+    body = "".join(
+        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
+    )
+    return httpx2.Response(
+        200,
+        text=body,
+        headers={"content-type": "text/event-stream", "request-id": REQUEST_ID},
+    )
+
+
+def message_start(message):
+    start = {**message, "content": [], "stop_reason": None, "stop_details": None}
+    return {"type": "message_start", "message": start}
+
+
+def streamed(message):
+    """The events the API streams to deliver this message."""
+    events = [message_start(message), {"type": "ping"}]
+    for index, block in enumerate(message["content"]):
+        events.append(
+            {"type": "content_block_start", "index": index, "content_block": block}
+        )
+        events.append({"type": "content_block_stop", "index": index})
+    events.append(
+        {
+            "type": "message_delta",
+            "delta": {
+                "stop_reason": message["stop_reason"],
+                "stop_sequence": None,
+                "stop_details": message["stop_details"],
+            },
+            "usage": message["usage"],
+        }
+    )
+    events.append({"type": "message_stop"})
+    return server_sent_events(events)
+
+
+def api_error(status, error_type, message):
+    """An error response as the API sends it, asking to retry after 1 ms."""
+    return httpx2.Response(
+        status,
+        json={
+            "type": "error",
+            "error": {"type": error_type, "message": message},
+            "request_id": REQUEST_ID,
+        },
+        headers={"request-id": REQUEST_ID, "retry-after-ms": "1"},
+    )
+
+
+def fake_client(responses, requests):
+    """Helpdeskly's real client whose HTTP calls are answered locally, in order."""
+    pending = list(responses)
 
     def handler(request):
         requests.append(request)
-        return httpx2.Response(200, json=response)
+        response = pending.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        if isinstance(response, httpx2.Response):
+            return response
+        return streamed(response)
 
-    return anthropic.Anthropic(
-        api_key=TEST_KEY,
-        max_retries=0,
+    return make_client(
         http_client=anthropic.DefaultHttpxClient(
             transport=httpx2.MockTransport(handler)
-        ),
+        )
     )
 
 
@@ -49,17 +109,27 @@ def api_key(monkeypatch):
 
 def test_ask_sends_the_question_with_the_shop_instructions(api_key):
     requests = []
-    client = fake_client(claude_response([{"type": "text", "text": ANSWER}]), requests)
+    reply = claude_response([{"type": "text", "text": ANSWER}])
+    client = fake_client([reply], requests)
 
     main(["ask", QUESTION], client=client)
 
     assert len(requests) == 1
     assert requests[0].url == "https://api.anthropic.com/v1/messages"
+    assert requests[0].headers["anthropic-beta"] == "server-side-fallback-2026-07-01"
+    assert requests[0].extensions["timeout"] == {
+        "connect": 5,
+        "read": 60,
+        "write": 60,
+        "pool": 60,
+    }
     assert json.loads(requests[0].content) == {
         "model": "claude-opus-5-5",
         "max_tokens": 16000,
         "system": SYSTEM_PROMPT,
         "messages": [{"role": "user", "content": QUESTION}],
+        "fallbacks": "default",
+        "stream": True,
     }
 
 
@@ -68,7 +138,7 @@ def test_ask_prints_only_the_text_of_the_reply(api_key, capsys):
         {"type": "thinking", "thinking": "", "signature": "c2lnbmF0dXJl"},
         {"type": "text", "text": ANSWER},
     ]
-    client = fake_client(claude_response(content), [])
+    client = fake_client([claude_response(content)], [])
 
     exit_code = main(["ask", QUESTION], client=client)
 
@@ -80,7 +150,7 @@ def test_ask_prints_only_the_text_of_the_reply(api_key, capsys):
 
 def test_ask_warns_when_the_reply_is_cut_off(api_key, capsys):
     content = [{"type": "text", "text": "A person from the"}]
-    client = fake_client(claude_response(content, stop_reason="max_tokens"), [])
+    client = fake_client([claude_response(content, stop_reason="max_tokens")], [])
 
     exit_code = main(["ask", QUESTION], client=client)
 
@@ -96,7 +166,7 @@ def test_ask_warns_when_claude_stops_for_another_reason(api_key, capsys):
         stop_reason="refusal",
         stop_details={"type": "refusal", "category": None, "explanation": None},
     )
-    client = fake_client(response, [])
+    client = fake_client([response], [])
 
     exit_code = main(["ask", QUESTION], client=client)
 
@@ -106,10 +176,168 @@ def test_ask_warns_when_claude_stops_for_another_reason(api_key, capsys):
     assert output.err == "Claude stopped without finishing (stop_reason: refusal).\n"
 
 
+def test_ask_says_when_a_fallback_model_answered(api_key, capsys):
+    response = claude_response(
+        [
+            {
+                "type": "fallback",
+                "from": {"model": "claude-opus-5-5"},
+                "to": {"model": "claude-opus-4-8"},
+                "trigger": {"type": "refusal", "category": "cyber"},
+            },
+            {"type": "text", "text": ANSWER},
+        ],
+        model="claude-opus-4-8",
+    )
+    response["usage"]["iterations"] = [
+        {
+            "type": "message",
+            "model": "claude-opus-5-5",
+            "input_tokens": 120,
+            "output_tokens": 0,
+        },
+        {
+            "type": "fallback_message",
+            "model": "claude-opus-4-8",
+            "input_tokens": 120,
+            "output_tokens": 40,
+        },
+    ]
+    client = fake_client([response], [])
+
+    exit_code = main(["ask", QUESTION], client=client)
+
+    output = capsys.readouterr()
+    assert exit_code == 0
+    assert output.out == ANSWER + "\n"
+    assert output.err == "Answered by the fallback model claude-opus-4-8.\n"
+
+
+def test_ask_retries_when_claude_is_overloaded(api_key, capsys):
+    requests = []
+    overloaded = api_error(529, "overloaded_error", "Overloaded")
+    reply = claude_response([{"type": "text", "text": ANSWER}])
+    client = fake_client([overloaded, reply], requests)
+
+    exit_code = main(["ask", QUESTION], client=client)
+
+    assert exit_code == 0
+    assert len(requests) == 2
+    assert capsys.readouterr().out == ANSWER + "\n"
+
+
+def test_ask_gives_up_after_three_attempts(api_key, capsys):
+    requests = []
+    overloaded = api_error(529, "overloaded_error", "Overloaded")
+    client = fake_client([overloaded] * 3, requests)
+
+    exit_code = main(["ask", QUESTION], client=client)
+
+    output = capsys.readouterr()
+    assert exit_code == 1
+    assert len(requests) == 3
+    assert output.out == ""
+    assert output.err == (
+        "Claude is not available (overloaded_error). Try again later. "
+        f"Request id: {REQUEST_ID}\n"
+    )
+
+
+def test_ask_does_not_retry_an_error_in_the_middle_of_the_reply(api_key, capsys):
+    requests = []
+    broken_stream = server_sent_events(
+        [
+            message_start(claude_response([])),
+            {
+                "type": "error",
+                "error": {"type": "overloaded_error", "message": "Overloaded"},
+                "request_id": REQUEST_ID,
+            },
+        ]
+    )
+    client = fake_client([broken_stream], requests)
+
+    exit_code = main(["ask", QUESTION], client=client)
+
+    assert exit_code == 1
+    assert len(requests) == 1
+    assert capsys.readouterr().err == (
+        "Claude is not available (overloaded_error). Try again later. "
+        f"Request id: {REQUEST_ID}\n"
+    )
+
+
+def test_ask_explains_a_rate_limit(api_key, capsys):
+    rate_limited = api_error(429, "rate_limit_error", "Rate limited")
+    client = fake_client([rate_limited] * 3, [])
+
+    exit_code = main(["ask", QUESTION], client=client)
+
+    assert exit_code == 1
+    assert capsys.readouterr().err == (
+        "Too many requests for this account. Try again in a minute. "
+        f"Request id: {REQUEST_ID}\n"
+    )
+
+
+def test_ask_does_not_retry_a_rejected_key(api_key, capsys):
+    requests = []
+    rejected = api_error(401, "authentication_error", "invalid x-api-key")
+    client = fake_client([rejected], requests)
+
+    exit_code = main(["ask", QUESTION], client=client)
+
+    assert exit_code == 1
+    assert len(requests) == 1
+    assert capsys.readouterr().err == (
+        "The API key was rejected. Check ANTHROPIC_API_KEY in .env. "
+        f"Request id: {REQUEST_ID}\n"
+    )
+
+
+def test_ask_explains_a_refused_request(api_key, capsys):
+    requests = []
+    refused = api_error(400, "invalid_request_error", "max_tokens: too large")
+    client = fake_client([refused], requests)
+
+    exit_code = main(["ask", QUESTION], client=client)
+
+    assert exit_code == 1
+    assert len(requests) == 1
+    assert capsys.readouterr().err == (
+        "The API refused the request (invalid_request_error): max_tokens: too large "
+        f"Request id: {REQUEST_ID}\n"
+    )
+
+
+def test_ask_gives_up_when_claude_does_not_reply_in_time(api_key, capsys):
+    requests = []
+    client = fake_client([httpx2.ReadTimeout("timed out")] * 3, requests)
+
+    exit_code = main(["ask", QUESTION], client=client)
+
+    assert exit_code == 1
+    assert len(requests) == 3
+    expected = "Claude sent nothing for 60 s. Try again later.\n"
+    assert capsys.readouterr().err == expected
+
+
+def test_ask_explains_when_the_api_cannot_be_reached(api_key, capsys):
+    client = fake_client([httpx2.ConnectError("connection refused")] * 3, [])
+
+    exit_code = main(["ask", QUESTION], client=client)
+
+    assert exit_code == 1
+    assert capsys.readouterr().err == (
+        "Could not reach the Anthropic API. Check your internet connection.\n"
+    )
+
+
 def test_ask_does_not_call_claude_without_a_key(monkeypatch, capsys):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     requests = []
-    client = fake_client(claude_response([{"type": "text", "text": ANSWER}]), requests)
+    reply = claude_response([{"type": "text", "text": ANSWER}])
+    client = fake_client([reply], requests)
 
     exit_code = main(["ask", QUESTION], client=client)
 
