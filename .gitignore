@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[codz]
+
+# Virtual environment created by uv
+.venv/
+
+# Build output
+dist/
+
+# Test cache
+.pytest_cache/
+
+# Local secrets: only the empty example is versioned
+.env
+.env.*
+!.env.example
