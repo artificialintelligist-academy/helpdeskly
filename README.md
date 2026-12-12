@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and asks a person before it gives any money back.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it only checks that it is configured.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers one customer message with a single call to Claude. It cannot see orders yet, so it never makes up order details.
 
 ## Run it
 
@@ -23,6 +23,14 @@ You need [uv](https://docs.astral.sh/uv/). It installs the right Python version 
    ```
 
    It prints how many characters the key has, never the key itself.
+
+4. Answer a customer:
+
+   ```bash
+   uv run --env-file .env helpdeskly ask "Where is my order 1042?"
+   ```
+
+   Each call is billed to your Anthropic account. If the reply is not complete, Helpdeskly says why on the error output and exits with code 1.
 
 ## Development
 
