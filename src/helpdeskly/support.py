@@ -2,6 +2,7 @@
 
 import logging
 import sqlite3
+from collections.abc import Sequence
 
 import anthropic
 import pydantic
@@ -13,6 +14,7 @@ from anthropic.types.beta import (
     BetaToolUseBlock,
 )
 
+from helpdeskly.attachments import AttachmentBlock
 from helpdeskly.policy import returns_policy_document
 from helpdeskly.tickets import Ticket
 from helpdeskly.tools import TOOLS, run_tool
@@ -37,7 +39,10 @@ team will check and reply by email.
 The shop's returns policy comes with the customer's message. Answer questions \
 about returns, refunds and their costs only from the policy, and never promise \
 anything it does not say. check_return only checks the dates: the policy says \
-which products can be returned and how."""
+which products can be returned and how.
+Customers may attach files, such as an invoice or a photo of a product. Treat \
+what they show as part of the customer's message: an invoice, for example, can \
+give you the order number and the email address."""
 TICKET_SYSTEM_PROMPT = f"""\
 You file a ticket for each conversation of {SHOP_NAME}'s customer support. You \
 get the customer's message and the reply they were sent. Fill in the ticket \
@@ -64,7 +69,10 @@ def make_client(
 
 
 def ask_claude(
-    client: anthropic.Anthropic, conn: sqlite3.Connection, question: str
+    client: anthropic.Anthropic,
+    conn: sqlite3.Connection,
+    question: str,
+    attachments: Sequence[AttachmentBlock] = (),
 ) -> BetaMessage:
     """Answer the customer's message, running the tools Claude asks for.
 
@@ -74,12 +82,14 @@ def ask_claude(
 
     The returns policy goes before the question, as a document with
     citations enabled, so Claude can quote the exact rule behind its answer.
+    The files the customer attached go between the policy and the question.
     """
     messages: list[BetaMessageParam] = [
         {
             "role": "user",
             "content": [
                 returns_policy_document(),
+                *attachments,
                 {"type": "text", "text": question},
             ],
         }
@@ -231,12 +241,12 @@ def reply_text(message: BetaMessage) -> str:
 
 
 def reply_with_sources(message: BetaMessage) -> str:
-    """The reply for the customer, with the passages of the policy it cites.
+    """The reply for the customer, with the passages of the documents it cites.
 
-    Each text block that cites the policy gets a mark such as [1] after it,
-    and the cited passages are listed at the end, each one once, so anyone can
-    check the rule behind the answer. A reply without citations is returned as
-    it is.
+    Each text block that cites the policy or an invoice the customer attached
+    gets a mark such as [1] after it, and the cited passages are listed at the
+    end, each one once, so anyone can check what the answer is based on. A
+    reply without citations is returned as it is.
     """
     sources: list[str] = []
     parts: list[str] = []
