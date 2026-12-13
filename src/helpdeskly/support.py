@@ -1,15 +1,23 @@
-"""Answer a customer of the shop with a call to Claude that offers its tools."""
+"""Answer a customer of the shop with Claude, running the tools it asks for."""
+
+import sqlite3
 
 import anthropic
-from anthropic.types.beta import BetaMessage
+from anthropic.types.beta import (
+    BetaContentBlock,
+    BetaMessage,
+    BetaMessageParam,
+    BetaToolResultBlockParam,
+)
 
-from helpdeskly.tools import TOOLS
+from helpdeskly.tools import TOOLS, run_tool
 
 MODEL = "claude-opus-5-5"
 MAX_TOKENS = 16000
 TIMEOUT_SECONDS = 60
 CONNECT_TIMEOUT_SECONDS = 5
 MAX_RETRIES = 2
+MAX_TOOL_ROUNDS = 5
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 SHOP_NAME = "Tostadero Norte"
 SYSTEM_PROMPT = f"""\
@@ -34,8 +42,31 @@ def make_client(
     )
 
 
-def ask_claude(client: anthropic.Anthropic, question: str) -> BetaMessage:
-    """Stream the reply to the customer's message, with a fallback if Claude declines.
+def ask_claude(
+    client: anthropic.Anthropic, conn: sqlite3.Connection, question: str
+) -> BetaMessage:
+    """Answer the customer's message, running the tools Claude asks for.
+
+    Each round runs every tool of the reply and sends the results back, until
+    Claude answers or MAX_TOOL_ROUNDS rounds have run. The last reply is
+    returned either way, so its stop_reason says how it ended.
+    """
+    messages: list[BetaMessageParam] = [{"role": "user", "content": question}]
+    message = call_claude(client, messages)
+    for _ in range(MAX_TOOL_ROUNDS):
+        if message.stop_reason != "tool_use":
+            break
+        content = content_to_send_back(message)
+        messages.append({"role": "assistant", "content": content})
+        messages.append({"role": "user", "content": run_tools(conn, content)})
+        message = call_claude(client, messages)
+    return message
+
+
+def call_claude(
+    client: anthropic.Anthropic, messages: list[BetaMessageParam]
+) -> BetaMessage:
+    """Stream Claude's next reply to the conversation, with a fallback if it declines.
 
     Streaming keeps data flowing while Claude works, so the timeout measures
     silence instead of the length of the whole reply.
@@ -44,12 +75,46 @@ def ask_claude(client: anthropic.Anthropic, question: str) -> BetaMessage:
         model=MODEL,
         max_tokens=MAX_TOKENS,
         system=SYSTEM_PROMPT,
-        messages=[{"role": "user", "content": question}],
+        messages=messages,
         tools=TOOLS,
         fallbacks="default",
         betas=[FALLBACK_BETA],
     ) as stream:
         return stream.get_final_message()
+
+
+def content_to_send_back(message: BetaMessage) -> list[BetaContentBlock]:
+    """The blocks of a reply as the API expects them back in the conversation.
+
+    When a fallback model took over in the middle of a reply, the model that
+    declined may have left thinking and tool calls before the last fallback
+    block. They are dropped; its text and the fallback blocks stay where they
+    were, and everything after the last fallback block stays too.
+    """
+    last_fallback = max(
+        (i for i, block in enumerate(message.content) if block.type == "fallback"),
+        default=0,
+    )
+    return [
+        block
+        for i, block in enumerate(message.content)
+        if i >= last_fallback or block.type in ("text", "fallback")
+    ]
+
+
+def run_tools(
+    conn: sqlite3.Connection, content: list[BetaContentBlock]
+) -> list[BetaToolResultBlockParam]:
+    """Run every tool call of a reply and answer each one, all in one message."""
+    return [
+        {
+            "type": "tool_result",
+            "tool_use_id": block.id,
+            "content": run_tool(conn, block.name, block.input),
+        }
+        for block in content
+        if block.type == "tool_use"
+    ]
 
 
 def reply_text(message: BetaMessage) -> str:

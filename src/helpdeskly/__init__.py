@@ -11,6 +11,7 @@ from helpdeskly import storage
 from helpdeskly.seed import add_test_orders
 from helpdeskly.support import (
     MAX_TOKENS,
+    MAX_TOOL_ROUNDS,
     TIMEOUT_SECONDS,
     answered_by_fallback,
     ask_claude,
@@ -90,7 +91,8 @@ def ask(question: str, client: anthropic.Anthropic | None) -> int:
     if not api_key_is_set():
         return 1
     try:
-        message = ask_claude(client or make_client(), question)
+        with closing(storage.connect()) as conn:
+            message = ask_claude(client or make_client(), conn, question)
     except anthropic.APIStatusError as error:
         print(explain_status_error(error), file=sys.stderr)
         return 1
@@ -106,8 +108,8 @@ def ask(question: str, client: anthropic.Anthropic | None) -> int:
         return 0
     if message.stop_reason == "tool_use":
         print(
-            f"Claude asked to run {', '.join(requested_tools(message))}, "
-            "but Helpdeskly cannot run tools yet.",
+            f"Claude still asked to run {', '.join(requested_tools(message))} "
+            f"after {MAX_TOOL_ROUNDS} rounds of tools, so Helpdeskly stopped.",
             file=sys.stderr,
         )
     elif message.stop_reason == "max_tokens":

@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and asks a person before it gives any money back.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers one customer message with a call to Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and offers Claude a tool to look one up, but it cannot run that tool yet: when Claude asks for it, Helpdeskly says which tool it wanted and stops.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers one customer message with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude a tool to look one up: when Claude asks for it, Helpdeskly runs it, sends the result back and lets Claude carry on, until Claude answers the customer.
 
 ## Run it
 
@@ -31,6 +31,16 @@ You need [uv](https://docs.astral.sh/uv/). It installs the right Python version 
    ```
 
    Each call is billed to your Anthropic account. If the reply is not complete, Helpdeskly says why on the error output and exits with code 1.
+
+## How it answers
+
+Helpdeskly works in rounds, which is what makes it an agent rather than a single call:
+
+1. It sends the customer's message to Claude, together with the tools it can use.
+2. If Claude asks for tools, Helpdeskly runs every one of them and sends all the results back in one message.
+3. It repeats step 2 until Claude answers the customer.
+
+To keep a confused conversation from running up the bill, it stops after 5 rounds of tools, says so on the error output and exits with code 1.
 
 ## The shop's orders
 
