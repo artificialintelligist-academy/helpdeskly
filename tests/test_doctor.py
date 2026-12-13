@@ -1,4 +1,4 @@
-from helpdeskly import main
+from helpdeskly.cli import main
 
 TEST_KEY = "sk-ant-a••••••••••••••••••••••"
 

@@ -3,7 +3,7 @@ import json
 from contextlib import closing
 
 import pytest
-from test_ask import (
+from fakes import (
     ANSWER,
     CACHE_CONTROL,
     CACHED_POLICY,
@@ -17,10 +17,12 @@ from test_ask import (
     ticket_response,
 )
 
-from helpdeskly import main, storage
-from helpdeskly.support import COMPACTION_INSTRUCTIONS, SYSTEM_PROMPT, TOOLS
+from helpdeskly import storage
+from helpdeskly.agent import SYSTEM_PROMPT
+from helpdeskly.cli import main
+from helpdeskly.compaction import COMPACTION_INSTRUCTIONS
+from helpdeskly.tools import TOOLS
 
-TEST_KEY = "sk-ant-a••••••••••••••••••••••"
 FOLLOW_UP = "And when will it arrive? My email is lucia.martin@example.com"
 SUMMARY = (
     "Lucia (lucia.martin@example.com, writes in English) asked where order "
@@ -33,11 +35,6 @@ LONG_CONVERSATION = {
     "cache_read_input_tokens": 40000,
     "output_tokens": 10001,
 }
-
-
-@pytest.fixture
-def api_key(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", TEST_KEY)
 
 
 @pytest.fixture
