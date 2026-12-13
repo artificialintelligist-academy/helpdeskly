@@ -4,6 +4,7 @@ import logging
 import sqlite3
 
 import anthropic
+import pydantic
 from anthropic.types.beta import (
     BetaContentBlock,
     BetaMessage,
@@ -40,6 +41,10 @@ TICKET_FORMAT = {"type": "json_schema", "schema": anthropic.transform_schema(Tic
 TICKET_EFFORT = "low"
 
 logger = logging.getLogger(__name__)
+
+
+class TicketNotFiled(Exception):
+    """Claude's answer could not become a ticket. The message says why."""
 
 
 def make_client(
@@ -156,15 +161,21 @@ def tool_failed_message(name: str) -> str:
 def write_ticket(client: anthropic.Anthropic, question: str, reply: str) -> Ticket:
     """Ask Claude to fill in the ticket of a conversation, and check it.
 
-    The API makes Claude's answer follow the ticket's JSON schema. Pydantic
-    checks it again here, including the rules the SDK moved into the field
-    descriptions instead of sending them, such as the language code pattern.
+    The API makes Claude's answer follow the ticket's JSON schema, except when
+    Claude declines or runs out of tokens, so the stop reason is checked first.
+    Pydantic then checks the answer again, including the rules the SDK moved
+    into the field descriptions instead of sending them, such as the language
+    code pattern. Any of these problems raises TicketNotFiled.
+
+    The request is not streamed. When a fallback model takes over a request
+    that is not streamed, the API leaves out what the declining model had
+    written, so the text of the response is the fallback model's whole answer.
     """
     conversation = (
         f"<customer_message>\n{question}\n</customer_message>\n\n"
         f"<reply>\n{reply}\n</reply>"
     )
-    with client.beta.messages.stream(
+    message = client.beta.messages.create(
         model=MODEL,
         max_tokens=MAX_TOKENS,
         system=TICKET_SYSTEM_PROMPT,
@@ -172,9 +183,30 @@ def write_ticket(client: anthropic.Anthropic, question: str, reply: str) -> Tick
         output_config={"effort": TICKET_EFFORT, "format": TICKET_FORMAT},
         fallbacks="default",
         betas=[FALLBACK_BETA],
-    ) as stream:
-        message = stream.get_final_message()
-    return Ticket.model_validate_json(reply_text(message))
+    )
+    if message.stop_reason == "max_tokens":
+        raise TicketNotFiled(
+            f"The ticket was cut off: it reached the limit of {MAX_TOKENS} tokens."
+        )
+    if message.stop_reason != "end_turn":
+        raise TicketNotFiled(
+            f"Claude did not finish the ticket (stop_reason: {message.stop_reason})."
+        )
+    try:
+        return Ticket.model_validate_json(reply_text(message))
+    except pydantic.ValidationError as error:
+        raise TicketNotFiled(
+            f"The ticket Claude wrote is not valid: {validation_problems(error)}."
+        ) from error
+
+
+def validation_problems(error: pydantic.ValidationError) -> str:
+    """Say in a few words which fields of the ticket failed, and why."""
+    return "; ".join(
+        f"{'.'.join(str(part) for part in problem['loc']) or 'ticket'}: "
+        f"{problem['msg']}"
+        for problem in error.errors(include_url=False)
+    )
 
 
 def reply_text(message: BetaMessage) -> str:

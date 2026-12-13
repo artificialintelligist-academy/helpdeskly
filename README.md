@@ -72,7 +72,15 @@ Once Claude has answered, Helpdeskly asks Claude to fill in a ticket for the con
 
 The request sends the ticket's JSON schema as a structured output, so Claude's answer follows it. Helpdeskly then checks it again with [Pydantic](https://docs.pydantic.dev/) and saves it, with the customer's message and the reply, in the same database as the orders. `helpdeskly tickets` counts them by category and says how many need a person.
 
-The ticket is filed only when the reply is complete. If the API fails while filing it, the customer still gets the reply, Helpdeskly says why on the error output and exits with code 1.
+The ticket is filed only when the reply is complete. A ticket that does not fit is never saved half right. Helpdeskly files no ticket when:
+
+- the API fails while filing it;
+- Claude declines to fill it in, or stops before finishing it, for example when it reaches the token limit;
+- the answer breaks a rule of the ticket, such as a language that is not a two-letter code.
+
+In all these cases the customer still gets the reply, Helpdeskly says why on the error output and exits with code 1. A category that differs only in case, such as `Return`, is accepted as `return`, because structured outputs do not guarantee the case of these values.
+
+The ticket request is the only one that is not streamed. Its answer is short, and when a fallback model takes over a request that is not streamed, the API leaves out what the declining model had written, so the answer is always one whole ticket.
 
 ## The shop's orders
 
