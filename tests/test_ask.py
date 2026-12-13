@@ -7,6 +7,7 @@ import httpx2
 import pytest
 
 from helpdeskly import main, storage
+from helpdeskly.policy import RETURNS_POLICY_TITLE, returns_policy_document
 from helpdeskly.support import (
     SYSTEM_PROMPT,
     TICKET_FORMAT,
@@ -21,6 +22,10 @@ QUESTION = "Where is my order 1042?"
 ANSWER = "A person from the team will check order 1042 and reply by email."
 ORDER_ANSWER = "Your order 1042 was shipped. It has 2 bags of coffee and a grinder."
 REQUEST_ID = "req_011HelpdesklyTest"
+FIRST_MESSAGE = {
+    "role": "user",
+    "content": [returns_policy_document(), {"type": "text", "text": QUESTION}],
+}
 TICKET = {
     "category": "order",
     "order_numbers": [1042],
@@ -79,6 +84,20 @@ def streamed(message):
             events.append(
                 {"type": "content_block_delta", "index": index, "delta": delta}
             )
+        elif block["type"] == "text" and block.get("citations"):
+            start = {"type": "text", "text": "", "citations": []}
+            events.append(
+                {"type": "content_block_start", "index": index, "content_block": start}
+            )
+            text_delta = {"type": "text_delta", "text": block["text"]}
+            events.append(
+                {"type": "content_block_delta", "index": index, "delta": text_delta}
+            )
+            for citation in block["citations"]:
+                delta = {"type": "citations_delta", "citation": citation}
+                events.append(
+                    {"type": "content_block_delta", "index": index, "delta": delta}
+                )
         else:
             events.append(
                 {"type": "content_block_start", "index": index, "content_block": block}
@@ -168,7 +187,7 @@ def test_ask_sends_the_question_with_the_shop_instructions(api_key):
         "model": "claude-opus-5-5",
         "max_tokens": 16000,
         "system": SYSTEM_PROMPT,
-        "messages": [{"role": "user", "content": QUESTION}],
+        "messages": [FIRST_MESSAGE],
         "tools": TOOLS,
         "fallbacks": "default",
         "stream": True,
@@ -188,6 +207,82 @@ def test_ask_prints_only_the_text_of_the_reply(api_key, capsys):
     assert exit_code == 0
     assert output.out == ANSWER + "\n"
     assert output.err == ""
+
+
+UNOPENED = "Coffee can only be returned in its unopened bag, with the seal intact. "
+HYGIENE = (
+    "For reasons of hygiene, we cannot take back coffee once its bag has been "
+    "opened.\n\n"
+)
+CITED_ANSWER = "Sorry, opened coffee cannot be returned. A sealed bag can go back."
+
+
+def policy_citation(cited_text):
+    """A citation of a passage of the returns policy, as the API sends it."""
+    start = returns_policy_document()["source"]["data"].index(cited_text)
+    return {
+        "type": "char_location",
+        "cited_text": cited_text,
+        "document_index": 0,
+        "document_title": RETURNS_POLICY_TITLE,
+        "start_char_index": start,
+        "end_char_index": start + len(cited_text),
+    }
+
+
+def cited_reply():
+    """A reply that cites two passages of the policy, one of them twice."""
+    return claude_response(
+        [
+            {"type": "text", "text": "Sorry, "},
+            {
+                "type": "text",
+                "text": "opened coffee cannot be returned",
+                "citations": [policy_citation(UNOPENED), policy_citation(HYGIENE)],
+            },
+            {"type": "text", "text": ". "},
+            {
+                "type": "text",
+                "text": "A sealed bag can go back",
+                "citations": [policy_citation(UNOPENED)],
+            },
+            {"type": "text", "text": "."},
+        ]
+    )
+
+
+def test_ask_prints_the_passages_of_the_policy_the_reply_cites(api_key, capsys):
+    client = fake_client([cited_reply(), ticket_response()], [])
+
+    exit_code = main(["ask", QUESTION], client=client)
+
+    output = capsys.readouterr()
+    assert exit_code == 0
+    assert output.out == (
+        "Sorry, opened coffee cannot be returned[1][2]. A sealed bag can go back[1].\n"
+        "\n"
+        "Sources:\n"
+        '[1] Tostadero Norte returns policy: "Coffee can only be returned in its '
+        'unopened bag, with the seal intact."\n'
+        '[2] Tostadero Norte returns policy: "For reasons of hygiene, we cannot '
+        'take back coffee once its bag has been opened."\n'
+    )
+    assert output.err == ""
+
+
+def test_ask_files_the_ticket_with_the_reply_alone(api_key):
+    requests = []
+    client = fake_client([cited_reply(), ticket_response()], requests)
+
+    main(["ask", QUESTION], client=client)
+
+    ticket_request = json.loads(requests[1].content)
+    assert ticket_request["messages"][0]["content"].endswith(
+        f"<reply>\n{CITED_ANSWER}\n</reply>"
+    )
+    with closing(storage.connect()) as conn:
+        (reply,) = conn.execute("SELECT reply FROM tickets").fetchone()
+    assert reply == CITED_ANSWER
 
 
 def test_ask_files_a_ticket_for_the_conversation(api_key):
@@ -369,7 +464,7 @@ def test_ask_runs_the_tool_and_sends_the_result_back(api_key, capsys):
         "max_tokens": 16000,
         "system": SYSTEM_PROMPT,
         "messages": [
-            {"role": "user", "content": QUESTION},
+            FIRST_MESSAGE,
             {
                 "role": "assistant",
                 "content": [thinking, find_order_call("toolu_01A", 1042)],

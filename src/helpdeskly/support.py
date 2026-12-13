@@ -13,6 +13,7 @@ from anthropic.types.beta import (
     BetaToolUseBlock,
 )
 
+from helpdeskly.policy import returns_policy_document
 from helpdeskly.tickets import Ticket
 from helpdeskly.tools import TOOLS, run_tool
 
@@ -32,7 +33,11 @@ place it. If the customer has not given both, ask for the missing one. Never \
 guess them.
 Only give order details that come from your tools. Never invent order details, \
 dates or amounts. When your tools cannot answer, say that a person from the \
-team will check and reply by email."""
+team will check and reply by email.
+The shop's returns policy comes with the customer's message. Answer questions \
+about returns, refunds and their costs only from the policy, and never promise \
+anything it does not say. check_return only checks the dates: the policy says \
+which products can be returned and how."""
 TICKET_SYSTEM_PROMPT = f"""\
 You file a ticket for each conversation of {SHOP_NAME}'s customer support. You \
 get the customer's message and the reply they were sent. Fill in the ticket \
@@ -66,8 +71,19 @@ def ask_claude(
     Each round runs every tool of the reply and sends the results back, until
     Claude answers or MAX_TOOL_ROUNDS rounds have run. The last reply is
     returned either way, so its stop_reason says how it ended.
+
+    The returns policy goes before the question, as a document with
+    citations enabled, so Claude can quote the exact rule behind its answer.
     """
-    messages: list[BetaMessageParam] = [{"role": "user", "content": question}]
+    messages: list[BetaMessageParam] = [
+        {
+            "role": "user",
+            "content": [
+                returns_policy_document(),
+                {"type": "text", "text": question},
+            ],
+        }
+    ]
     message = call_claude(client, messages)
     for _ in range(MAX_TOOL_ROUNDS):
         if message.stop_reason != "tool_use":
@@ -212,6 +228,37 @@ def validation_problems(error: pydantic.ValidationError) -> str:
 def reply_text(message: BetaMessage) -> str:
     """Join the text blocks of a response, skipping thinking and fallback blocks."""
     return "".join(block.text for block in message.content if block.type == "text")
+
+
+def reply_with_sources(message: BetaMessage) -> str:
+    """The reply for the customer, with the passages of the policy it cites.
+
+    Each text block that cites the policy gets a mark such as [1] after it,
+    and the cited passages are listed at the end, each one once, so anyone can
+    check the rule behind the answer. A reply without citations is returned as
+    it is.
+    """
+    sources: list[str] = []
+    parts: list[str] = []
+    for block in message.content:
+        if block.type != "text":
+            continue
+        marks: list[str] = []
+        for citation in block.citations or []:
+            source = f'{citation.document_title}: "{citation.cited_text.strip()}"'
+            if source not in sources:
+                sources.append(source)
+            mark = f"[{sources.index(source) + 1}]"
+            if mark not in marks:
+                marks.append(mark)
+        parts.append(block.text + "".join(marks))
+    text = "".join(parts)
+    if not sources:
+        return text
+    listed = "\n".join(
+        f"[{number}] {source}" for number, source in enumerate(sources, 1)
+    )
+    return f"{text}\n\nSources:\n{listed}"
 
 
 def requested_tools(message: BetaMessage) -> list[str]:
