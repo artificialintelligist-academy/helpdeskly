@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and asks a person before it gives any money back.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers one customer message with a single call to Claude, and it copes with the API being slow, busy or unreachable. It cannot see orders yet, so it never makes up order details.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers one customer message with a single call to Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database, but Claude cannot look them up yet, so it never makes up order details.
 
 ## Run it
 
@@ -31,6 +31,25 @@ You need [uv](https://docs.astral.sh/uv/). It installs the right Python version 
    ```
 
    Each call is billed to your Anthropic account. If the reply is not complete, Helpdeskly says why on the error output and exits with code 1.
+
+## The shop's orders
+
+Helpdeskly keeps the orders in a SQLite file, `~/.helpdeskly/helpdeskly.db`. To use another file, set `HELPDESKLY_DB` to its path.
+
+Load the orders of the test shop, Tostadero Norte, with:
+
+```bash
+uv run helpdeskly seed
+```
+
+It only adds them to an empty database, so running it again changes nothing.
+
+| Order | Email | Placed on | Status | Total |
+| --- | --- | --- | --- | --- |
+| 1042 | lucia.martin@example.com | 2026-12-08 | shipped | 52.30 EUR |
+| 1043 | lucia.martin@example.com | 2026-11-20 | delivered | 15.90 EUR |
+| 1044 | marco.rossi@example.com | 2026-12-11 | processing | 311.50 EUR |
+| 1045 | marco.rossi@example.com | 2026-12-01 | cancelled | 9.50 EUR |
 
 ## When the API fails
 

@@ -1,0 +1,113 @@
+"""Where Helpdeskly keeps the shop's orders: a SQLite file on this computer."""
+
+import os
+import sqlite3
+from collections.abc import Iterable
+from datetime import date
+from pathlib import Path
+
+from helpdeskly.orders import Order, OrderLine, OrderStatus, normalize_email
+
+DB_VARIABLE = "HELPDESKLY_DB"
+DEFAULT_DB_PATH = Path.home() / ".helpdeskly" / "helpdeskly.db"
+
+STATUSES = ", ".join(f"'{status}'" for status in OrderStatus)
+SCHEMA = f"""
+CREATE TABLE IF NOT EXISTS orders (
+    number INTEGER PRIMARY KEY,
+    email TEXT NOT NULL,
+    placed_on TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ({STATUSES}))
+);
+
+CREATE TABLE IF NOT EXISTS order_lines (
+    order_number INTEGER NOT NULL REFERENCES orders (number),
+    position INTEGER NOT NULL,
+    product TEXT NOT NULL,
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents >= 0),
+    PRIMARY KEY (order_number, position)
+);
+"""
+
+
+def db_path() -> Path:
+    """The database file: HELPDESKLY_DB if it is set, the home folder if not."""
+    return Path(os.environ.get(DB_VARIABLE) or DEFAULT_DB_PATH)
+
+
+def connect() -> sqlite3.Connection:
+    """Open the database, creating the file and its tables the first time.
+
+    Close it when done, for example with contextlib.closing: leaving a
+    `with conn:` block commits or rolls back, but it does not close.
+    """
+    path = db_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, autocommit=False)
+    conn.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY, True)
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA)
+    conn.commit()
+    return conn
+
+
+def add_orders(conn: sqlite3.Connection, orders: Iterable[Order]) -> None:
+    """Save the orders and their lines, all of them or none."""
+    with conn:
+        for order in orders:
+            conn.execute(
+                "INSERT INTO orders (number, email, placed_on, status) "
+                "VALUES (?, ?, ?, ?)",
+                (
+                    order.number,
+                    normalize_email(order.email),
+                    order.placed_on.isoformat(),
+                    order.status,
+                ),
+            )
+            conn.executemany(
+                "INSERT INTO order_lines "
+                "(order_number, position, product, quantity, unit_price_cents) "
+                "VALUES (?, ?, ?, ?, ?)",
+                [
+                    (
+                        order.number,
+                        position,
+                        line.product,
+                        line.quantity,
+                        line.unit_price_cents,
+                    )
+                    for position, line in enumerate(order.lines, start=1)
+                ],
+            )
+
+
+def get_order(conn: sqlite3.Connection, number: int) -> Order | None:
+    """Read one order with its lines, in the order they were bought."""
+    row = conn.execute("SELECT * FROM orders WHERE number = ?", (number,)).fetchone()
+    if row is None:
+        return None
+    lines = conn.execute(
+        "SELECT product, quantity, unit_price_cents FROM order_lines "
+        "WHERE order_number = ? ORDER BY position",
+        (number,),
+    )
+    return Order(
+        number=row["number"],
+        email=row["email"],
+        placed_on=date.fromisoformat(row["placed_on"]),
+        status=OrderStatus(row["status"]),
+        lines=tuple(
+            OrderLine(
+                product=line["product"],
+                quantity=line["quantity"],
+                unit_price_cents=line["unit_price_cents"],
+            )
+            for line in lines
+        ),
+    )
+
+
+def count_orders(conn: sqlite3.Connection) -> int:
+    return conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0]

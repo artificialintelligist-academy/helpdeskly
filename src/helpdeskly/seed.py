@@ -1,0 +1,52 @@
+"""The orders of the test shop, Tostadero Norte."""
+
+import sqlite3
+from datetime import date
+
+from helpdeskly import storage
+from helpdeskly.orders import Order, OrderLine, OrderStatus
+
+TEST_ORDERS = (
+    Order(
+        number=1042,
+        email="lucia.martin@example.com",
+        placed_on=date(2026, 12, 8),
+        status=OrderStatus.SHIPPED,
+        lines=(
+            OrderLine("Colombia coffee beans 250 g", 2, 890),
+            OrderLine("Manual coffee grinder", 1, 3450),
+        ),
+    ),
+    Order(
+        number=1043,
+        email="lucia.martin@example.com",
+        placed_on=date(2026, 11, 20),
+        status=OrderStatus.DELIVERED,
+        lines=(OrderLine("Ethiopia coffee beans 500 g", 1, 1590),),
+    ),
+    Order(
+        number=1044,
+        email="marco.rossi@example.com",
+        placed_on=date(2026, 12, 11),
+        status=OrderStatus.PROCESSING,
+        lines=(
+            OrderLine("Espresso machine", 1, 29900),
+            OrderLine("Milk jug 350 ml", 1, 1250),
+        ),
+    ),
+    Order(
+        number=1045,
+        email="marco.rossi@example.com",
+        placed_on=date(2026, 12, 1),
+        status=OrderStatus.CANCELLED,
+        lines=(OrderLine("Decaf coffee beans 250 g", 1, 950),),
+    ),
+)
+
+
+def add_test_orders(conn: sqlite3.Connection) -> int:
+    """Add the test orders to an empty database and say how many were added."""
+    if storage.count_orders(conn):
+        return 0
+    storage.add_orders(conn, TEST_ORDERS)
+    return len(TEST_ORDERS)

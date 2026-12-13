@@ -1,0 +1,59 @@
+from contextlib import closing
+from datetime import date
+from pathlib import Path
+
+from helpdeskly import main, storage
+from helpdeskly.orders import OrderLine, OrderStatus
+
+
+def test_seed_adds_the_test_orders(database, capsys):
+    exit_code = main(["seed"])
+
+    assert exit_code == 0
+    assert capsys.readouterr().out == f"Added 4 test orders to {database}.\n"
+    with closing(storage.connect()) as conn:
+        assert storage.count_orders(conn) == 4
+
+
+def test_seed_does_nothing_when_there_are_orders(database, capsys):
+    main(["seed"])
+    capsys.readouterr()
+
+    exit_code = main(["seed"])
+
+    assert exit_code == 0
+    assert capsys.readouterr().out == (
+        f"{database} already has orders, nothing to add.\n"
+    )
+    with closing(storage.connect()) as conn:
+        assert storage.count_orders(conn) == 4
+
+
+def test_get_order_returns_its_lines_in_order_and_its_total():
+    main(["seed"])
+
+    with closing(storage.connect()) as conn:
+        order = storage.get_order(conn, 1042)
+
+    assert order is not None
+    assert order.email == "lucia.martin@example.com"
+    assert order.placed_on == date(2026, 12, 8)
+    assert order.status == OrderStatus.SHIPPED
+    assert order.lines == (
+        OrderLine("Colombia coffee beans 250 g", 2, 890),
+        OrderLine("Manual coffee grinder", 1, 3450),
+    )
+    assert order.total_cents == 5230
+
+
+def test_get_order_returns_none_for_an_unknown_number():
+    main(["seed"])
+
+    with closing(storage.connect()) as conn:
+        assert storage.get_order(conn, 9999) is None
+
+
+def test_the_database_lives_in_the_home_folder_by_default(monkeypatch):
+    monkeypatch.delenv("HELPDESKLY_DB")
+
+    assert storage.db_path() == Path.home() / ".helpdeskly" / "helpdeskly.db"
