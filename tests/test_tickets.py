@@ -31,6 +31,12 @@ def test_a_ticket_needs_a_two_letter_language_code():
         Ticket.model_validate({**RETURN_TICKET.model_dump(), "language": "Spanish"})
 
 
+def test_a_category_that_differs_only_in_case_is_accepted():
+    ticket = Ticket.model_validate({**RETURN_TICKET.model_dump(), "category": "Return"})
+
+    assert ticket.category is Category.RETURN
+
+
 def test_add_ticket_saves_each_order_number_once():
     with closing(storage.connect()) as conn:
         ticket_id = storage.add_ticket(conn, "¿Puedo devolverlo?", "Sí.", RETURN_TICKET)

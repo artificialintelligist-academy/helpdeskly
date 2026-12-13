@@ -11,6 +11,19 @@ class Category(StrEnum):
     RETURN = "return"
     OTHER = "other"
 
+    @classmethod
+    def _missing_(cls, value: object) -> Category | None:
+        """Accept a category that differs only in case, such as "Return".
+
+        Structured outputs do not guarantee the case of enum values, so a
+        ticket must not be lost because of a capital letter.
+        """
+        if isinstance(value, str):
+            for category in cls:
+                if category.value == value.lower():
+                    return category
+        return None
+
 
 class Ticket(BaseModel):
     """What a conversation was about, in fields a program can save and count.

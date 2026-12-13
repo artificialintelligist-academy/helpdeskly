@@ -14,6 +14,7 @@ from helpdeskly.support import (
     MAX_TOKENS,
     MAX_TOOL_ROUNDS,
     TIMEOUT_SECONDS,
+    TicketNotFiled,
     answered_by_fallback,
     ask_claude,
     make_client,
@@ -100,7 +101,9 @@ def explain_api_error(
 def ask(question: str, client: anthropic.Anthropic | None) -> int:
     """Answer one customer message and file a ticket for the conversation.
 
-    It warns and files no ticket when the reply is not complete.
+    It warns and files no ticket when the reply is not complete. When the
+    ticket cannot be filed, the customer keeps the reply already printed and
+    Helpdeskly says why on the error output.
     """
     if not api_key_is_set():
         return 1
@@ -123,6 +126,9 @@ def ask(question: str, client: anthropic.Anthropic | None) -> int:
             ticket = write_ticket(client, question, text)
         except (anthropic.APIStatusError, anthropic.APIConnectionError) as error:
             print(f"No ticket filed. {explain_api_error(error)}", file=sys.stderr)
+            return 1
+        except TicketNotFiled as error:
+            print(f"No ticket filed. {error}", file=sys.stderr)
             return 1
         storage.add_ticket(conn, question, text, ticket)
     return 0

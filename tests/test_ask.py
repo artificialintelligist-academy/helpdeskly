@@ -99,9 +99,15 @@ def streamed(message):
     return server_sent_events(events)
 
 
-def ticket_response(ticket=TICKET):
-    """Claude's answer to the request that files the ticket."""
-    return claude_response([{"type": "text", "text": json.dumps(ticket)}])
+def ticket_response(ticket=TICKET, stop_reason="end_turn", content=None):
+    """Claude's answer to the request that files the ticket, which is not streamed."""
+    if content is None:
+        content = [{"type": "text", "text": json.dumps(ticket)}]
+    return httpx2.Response(
+        200,
+        json=claude_response(content, stop_reason=stop_reason),
+        headers={"request-id": REQUEST_ID},
+    )
 
 
 def api_error(status, error_type, message):
@@ -207,7 +213,6 @@ def test_ask_files_a_ticket_for_the_conversation(api_key):
         ],
         "output_config": {"effort": "low", "format": TICKET_FORMAT},
         "fallbacks": "default",
-        "stream": True,
     }
     with closing(storage.connect()) as conn:
         row = conn.execute("SELECT * FROM tickets").fetchone()
@@ -225,6 +230,15 @@ def test_ask_files_a_ticket_for_the_conversation(api_key):
     }
 
 
+def assert_no_ticket_filed(capsys, exit_code, reason):
+    output = capsys.readouterr()
+    assert exit_code == 1
+    assert output.out == ANSWER + "\n"
+    assert output.err == f"No ticket filed. {reason}\n"
+    with closing(storage.connect()) as conn:
+        assert sum(storage.count_tickets(conn).values()) == 0
+
+
 def test_ask_keeps_the_reply_when_the_ticket_cannot_be_filed(api_key, capsys):
     requests = []
     reply = claude_response([{"type": "text", "text": ANSWER}])
@@ -233,16 +247,67 @@ def test_ask_keeps_the_reply_when_the_ticket_cannot_be_filed(api_key, capsys):
 
     exit_code = main(["ask", QUESTION], client=client)
 
-    output = capsys.readouterr()
-    assert exit_code == 1
     assert len(requests) == 2
-    assert output.out == ANSWER + "\n"
-    assert output.err == (
-        "No ticket filed. The API key was rejected. Check ANTHROPIC_API_KEY in "
-        f".env. Request id: {REQUEST_ID}\n"
+    reason = (
+        "The API key was rejected. Check ANTHROPIC_API_KEY in .env. "
+        f"Request id: {REQUEST_ID}"
     )
+    assert_no_ticket_filed(capsys, exit_code, reason)
+
+
+def test_ask_keeps_the_reply_when_claude_declines_the_ticket(api_key, capsys):
+    reply = claude_response([{"type": "text", "text": ANSWER}])
+    declined = ticket_response(stop_reason="refusal", content=[])
+    client = fake_client([reply, declined], [])
+
+    exit_code = main(["ask", QUESTION], client=client)
+
+    reason = "Claude did not finish the ticket (stop_reason: refusal)."
+    assert_no_ticket_filed(capsys, exit_code, reason)
+
+
+def test_ask_keeps_the_reply_when_the_ticket_is_cut_off(api_key, capsys):
+    reply = claude_response([{"type": "text", "text": ANSWER}])
+    content = [{"type": "text", "text": '{"category": "order", "order_nu'}]
+    cut_off = ticket_response(stop_reason="max_tokens", content=content)
+    client = fake_client([reply, cut_off], [])
+
+    exit_code = main(["ask", QUESTION], client=client)
+
+    reason = "The ticket was cut off: it reached the limit of 16000 tokens."
+    assert_no_ticket_filed(capsys, exit_code, reason)
+
+
+def test_ask_keeps_the_reply_when_the_ticket_is_not_valid(api_key, capsys):
+    reply = claude_response([{"type": "text", "text": ANSWER}])
+    invalid = ticket_response({**TICKET, "language": "English"})
+    client = fake_client([reply, invalid], [])
+
+    exit_code = main(["ask", QUESTION], client=client)
+
+    reason = (
+        "The ticket Claude wrote is not valid: language: String should match "
+        "pattern '^[a-z]{2}$'."
+    )
+    assert_no_ticket_filed(capsys, exit_code, reason)
+
+
+def test_ask_files_the_ticket_a_fallback_model_wrote(api_key):
+    reply = claude_response([{"type": "text", "text": ANSWER}])
+    fallback = {
+        "type": "fallback",
+        "from": {"model": "claude-opus-5-5"},
+        "to": {"model": "claude-opus-4-8"},
+        "trigger": {"type": "refusal", "category": "cyber"},
+    }
+    content = [fallback, {"type": "text", "text": json.dumps(TICKET)}]
+    client = fake_client([reply, ticket_response(content=content)], [])
+
+    exit_code = main(["ask", QUESTION], client=client)
+
+    assert exit_code == 0
     with closing(storage.connect()) as conn:
-        assert sum(storage.count_tickets(conn).values()) == 0
+        assert storage.count_tickets(conn)[Category.ORDER] == 1
 
 
 def test_ask_warns_and_files_no_ticket_when_the_reply_is_cut_off(api_key, capsys):
