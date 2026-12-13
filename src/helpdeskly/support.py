@@ -1,7 +1,9 @@
-"""Answer a customer of the shop with a single call to Claude."""
+"""Answer a customer of the shop with a call to Claude that offers its tools."""
 
 import anthropic
 from anthropic.types.beta import BetaMessage
+
+from helpdeskly.tools import TOOLS
 
 MODEL = "claude-opus-5-5"
 MAX_TOKENS = 16000
@@ -13,9 +15,12 @@ SHOP_NAME = "Tostadero Norte"
 SYSTEM_PROMPT = f"""\
 You are Helpdeskly, the customer support assistant of {SHOP_NAME}, an online shop.
 Reply in the customer's language, in a friendly and brief way.
-You cannot see orders, payments or stock yet. Never invent order details, dates \
-or amounts. When the customer needs them, say that a person from the team will \
-check and reply by email."""
+To look up an order you need its order number and the email address used to \
+place it. If the customer has not given both, ask for the missing one. Never \
+guess them.
+Only give order details that come from your tools. Never invent order details, \
+dates or amounts. When your tools cannot answer, say that a person from the \
+team will check and reply by email."""
 
 
 def make_client(
@@ -40,6 +45,7 @@ def ask_claude(client: anthropic.Anthropic, question: str) -> BetaMessage:
         max_tokens=MAX_TOKENS,
         system=SYSTEM_PROMPT,
         messages=[{"role": "user", "content": question}],
+        tools=TOOLS,
         fallbacks="default",
         betas=[FALLBACK_BETA],
     ) as stream:
@@ -49,6 +55,11 @@ def ask_claude(client: anthropic.Anthropic, question: str) -> BetaMessage:
 def reply_text(message: BetaMessage) -> str:
     """Join the text blocks of a response, skipping thinking and fallback blocks."""
     return "".join(block.text for block in message.content if block.type == "text")
+
+
+def requested_tools(message: BetaMessage) -> list[str]:
+    """Name the tools Claude asked to run, in the order it asked for them."""
+    return [block.name for block in message.content if block.type == "tool_use"]
 
 
 def answered_by_fallback(message: BetaMessage) -> bool:

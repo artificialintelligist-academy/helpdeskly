@@ -109,5 +109,17 @@ def get_order(conn: sqlite3.Connection, number: int) -> Order | None:
     )
 
 
+def find_order(conn: sqlite3.Connection, number: int, email: str) -> Order | None:
+    """Return the order only when the email is the one used to place it.
+
+    A wrong email gives the same answer as an unknown order, so nobody can
+    learn about someone else's orders by trying numbers.
+    """
+    order = get_order(conn, number)
+    if order is None or order.email != normalize_email(email):
+        return None
+    return order
+
+
 def count_orders(conn: sqlite3.Connection) -> int:
     return conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
