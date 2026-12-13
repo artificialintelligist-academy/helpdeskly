@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and asks a person before it gives any money back.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers one customer message with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy with every message and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. After each answer it files a ticket for the conversation, so the shop can count what its customers ask about.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, and summarizes it when it grows long. At the end of each conversation it files a ticket, so the shop can count what its customers ask about.
 
 ## Run it
 
@@ -38,7 +38,15 @@ You need [uv](https://docs.astral.sh/uv/). It installs the right Python version 
    uv run --env-file .env helpdeskly ask "Where is my order? My invoice is attached." --attach invoice-1042.pdf
    ```
 
-5. Count the tickets filed so far:
+5. Hold a conversation with a customer, who can ask one thing after another:
+
+   ```bash
+   uv run --env-file .env helpdeskly chat
+   ```
+
+   Write each message after the `>` prompt. To end the chat, write `exit` or press Ctrl+D.
+
+6. Count the tickets filed so far:
 
    ```bash
    uv run helpdeskly tickets
@@ -48,11 +56,24 @@ You need [uv](https://docs.astral.sh/uv/). It installs the right Python version 
 
 Helpdeskly works in rounds, which is what makes it an agent rather than a single call:
 
-1. It sends the customer's message to Claude, together with the shop's returns policy, the files the customer attached and the tools it can use.
+1. It sends the customer's message to Claude, together with the conversation so far, the files the customer attached and the tools it can use. The first message of a conversation also carries the shop's returns policy.
 2. If Claude asks for tools, Helpdeskly runs every one of them and sends all the results back in one message.
 3. It repeats step 2 until Claude answers the customer.
 
 To keep a confused conversation from running up the bill, it stops after 5 rounds of tools, says so on the error output and exits with code 1.
+
+## Long conversations
+
+`helpdeskly chat` keeps the conversation while it lasts, so the customer can ask "and when will it arrive?" without giving the order number and the email again. The API remembers nothing between requests, so Helpdeskly sends the whole conversation with every message. The conversation is kept in memory only: it is gone when the chat ends.
+
+A conversation that keeps growing makes every reply cost more and take longer, and it would end up outgrowing the context window, the most Claude can read in one request. So when a reply leaves the conversation at more than 150,000 tokens, Helpdeskly asks Claude to [summarize it](https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand) before it answers the next message:
+
+- The summary keeps the order numbers and email addresses the customer gave, what the tools found, what the customer was told or promised, what is still open and the customer's language.
+- From then on the summary goes first, in place of the messages it replaces, and the next messages follow it.
+- Documents do not survive a summary, so the returns policy goes again with the next message of the customer.
+- If Claude writes no summary, Helpdeskly says why on the error output, keeps the whole conversation and tries again after the next message.
+
+The chat does not take attachments yet: `ask --attach` does.
 
 ## Attachments
 
@@ -74,7 +95,7 @@ Claude then answers what it can and, for the rest, says that a person from the t
 
 ## Tickets
 
-Once Claude has answered, Helpdeskly asks Claude to fill in a ticket for the conversation. The ticket has fixed fields, so a program can save and count it:
+Once Claude has answered, Helpdeskly asks Claude to fill in a ticket for the conversation. `ask` files it after its one reply, and `chat` when the chat ends, with every message of the customer and every reply, even those a summary replaced. The ticket has fixed fields, so a program can save and count it:
 
 | Field | What it holds |
 | --- | --- |
@@ -84,7 +105,7 @@ Once Claude has answered, Helpdeskly asks Claude to fill in a ticket for the con
 | `needs_person` | whether the reply promised that a person will follow up |
 | `summary` | one sentence in English for the shop's team |
 
-The request sends the ticket's JSON schema as a structured output, so Claude's answer follows it. Helpdeskly then checks it again with [Pydantic](https://docs.pydantic.dev/) and saves it, with the customer's message and the reply, in the same database as the orders. `helpdeskly tickets` counts them by category and says how many need a person.
+The request sends the ticket's JSON schema as a structured output, so Claude's answer follows it. Helpdeskly then checks it again with [Pydantic](https://docs.pydantic.dev/) and saves it, with the customer's messages and the replies, in the same database as the orders. `helpdeskly tickets` counts them by category and says how many need a person.
 
 The ticket is filed only when the reply is complete. A ticket that does not fit is never saved half right. Helpdeskly files no ticket when:
 
@@ -92,7 +113,7 @@ The ticket is filed only when the reply is complete. A ticket that does not fit 
 - Claude declines to fill it in, or stops before finishing it, for example when it reaches the token limit;
 - the answer breaks a rule of the ticket, such as a language that is not a two-letter code.
 
-In all these cases the customer still gets the reply, Helpdeskly says why on the error output and exits with code 1. A category that differs only in case, such as `Return`, is accepted as `return`, because structured outputs do not guarantee the case of these values.
+In all these cases the customer still gets the reply, Helpdeskly says why on the error output and exits with code 1. If a reply of a chat fails or is not complete, the chat ends with code 1 and the ticket covers the messages answered before it. A category that differs only in case, such as `Return`, is accepted as `return`, because structured outputs do not guarantee the case of these values.
 
 The ticket request is the only one that is not streamed. Its answer is short, and when a fallback model takes over a request that is not streamed, the API leaves out what the declining model had written, so the answer is always one whole ticket.
 
@@ -121,7 +142,7 @@ Both parcels travel with Northline Express, a made-up carrier.
 
 An order can be returned up to 30 days after it was delivered, counting days in the shop's time zone, Europe/Madrid. Helpdeskly works the date out in code and gives Claude the answer, so Claude never has to count days itself. It only checks: starting a return and giving money back come later in the course.
 
-The rest of the rules, such as which products can go back and who pays for sending them, are in the shop's returns policy, [`returns_policy.md`](src/helpdeskly/returns_policy.md). Helpdeskly sends it to Claude with every customer message as a document with [citations](https://platform.claude.com/docs/en/build-with-claude/citations) turned on, so each claim about the policy comes with the exact sentences it is based on. The reply marks them with numbers and lists them at the end:
+The rest of the rules, such as which products can go back and who pays for sending them, are in the shop's returns policy, [`returns_policy.md`](src/helpdeskly/returns_policy.md). Helpdeskly sends it to Claude at the start of every conversation, and again after a summary, as a document with [citations](https://platform.claude.com/docs/en/build-with-claude/citations) turned on, so each claim about the policy comes with the exact sentences it is based on. The reply marks them with numbers and lists them at the end:
 
 ```text
 Sorry, opened coffee cannot be returned[1]. A sealed bag can go back[2].
