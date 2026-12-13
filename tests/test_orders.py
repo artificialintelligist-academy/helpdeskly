@@ -1,0 +1,60 @@
+from datetime import date
+
+from helpdeskly.orders import Order, OrderLine, OrderStatus, ReturnStatus, Shipment
+
+LINES = (OrderLine("Ethiopia coffee beans 500 g", 1, 1590),)
+
+
+def delivered_order(delivered_on):
+    return Order(
+        number=1043,
+        email="lucia.martin@example.com",
+        placed_on=date(2026, 11, 20),
+        status=OrderStatus.DELIVERED,
+        lines=LINES,
+        shipment=Shipment(
+            "Northline Express",
+            "NLX0381774",
+            shipped_on=date(2026, 11, 21),
+            delivered_on=delivered_on,
+        ),
+    )
+
+
+def test_an_order_can_be_returned_up_to_30_days_after_delivery():
+    order = delivered_order(date(2026, 11, 24))
+
+    assert order.return_by == date(2026, 12, 24)
+    assert order.return_status(date(2026, 12, 24)) == ReturnStatus.OPEN
+
+
+def test_an_order_cannot_be_returned_the_day_after_the_last_day():
+    order = delivered_order(date(2026, 11, 24))
+
+    assert order.return_status(date(2026, 12, 25)) == ReturnStatus.CLOSED
+
+
+def test_an_order_on_its_way_has_no_last_day_to_return_it():
+    order = Order(
+        number=1042,
+        email="lucia.martin@example.com",
+        placed_on=date(2026, 12, 8),
+        status=OrderStatus.SHIPPED,
+        lines=LINES,
+        shipment=Shipment("Northline Express", "NLX0428193", date(2026, 12, 9)),
+    )
+
+    assert order.return_by is None
+    assert order.return_status(date(2026, 12, 13)) == ReturnStatus.NOT_DELIVERED
+
+
+def test_a_cancelled_order_has_nothing_to_return():
+    order = Order(
+        number=1045,
+        email="marco.rossi@example.com",
+        placed_on=date(2026, 12, 1),
+        status=OrderStatus.CANCELLED,
+        lines=LINES,
+    )
+
+    assert order.return_status(date(2026, 12, 13)) == ReturnStatus.CANCELLED

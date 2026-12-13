@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and asks a person before it gives any money back.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers one customer message with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude a tool to look one up: when Claude asks for it, Helpdeskly runs it, sends the result back and lets Claude carry on, until Claude answers the customer.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers one customer message with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer.
 
 ## Run it
 
@@ -52,14 +52,20 @@ Load the orders of the test shop, Tostadero Norte, with:
 uv run helpdeskly seed
 ```
 
-It only adds them to an empty database, so running it again changes nothing. To look an order up, a customer must give its number and the email used to place it.
+It only adds them to an empty database, so running it again changes nothing. To start again from the test orders, delete the database file and run `seed` once more. To look an order up, a customer must give its number and the email used to place it.
 
-| Order | Email | Placed on | Status | Total |
-| --- | --- | --- | --- | --- |
-| 1042 | lucia.martin@example.com | 2026-12-08 | shipped | 52.30 EUR |
-| 1043 | lucia.martin@example.com | 2026-11-20 | delivered | 15.90 EUR |
-| 1044 | marco.rossi@example.com | 2026-12-11 | processing | 311.50 EUR |
-| 1045 | marco.rossi@example.com | 2026-12-01 | cancelled | 9.50 EUR |
+| Order | Email | Placed on | Status | Total | Shipped on | Delivered on |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1042 | lucia.martin@example.com | 2026-12-08 | shipped | 52.30 EUR | 2026-12-09 | |
+| 1043 | lucia.martin@example.com | 2026-11-20 | delivered | 15.90 EUR | 2026-11-21 | 2026-11-24 |
+| 1044 | marco.rossi@example.com | 2026-12-11 | processing | 311.50 EUR | | |
+| 1045 | marco.rossi@example.com | 2026-12-01 | cancelled | 9.50 EUR | | |
+
+Both parcels travel with Northline Express, a made-up carrier.
+
+## Returns
+
+An order can be returned up to 30 days after it was delivered, counting days in the shop's time zone, Europe/Madrid. Helpdeskly works the date out in code and gives Claude the answer, so Claude never has to count days itself. It only checks: starting a return and giving money back come later in the course.
 
 ## When the API fails
 

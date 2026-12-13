@@ -4,7 +4,7 @@ import sqlite3
 from datetime import date
 
 from helpdeskly import storage
-from helpdeskly.orders import Order, OrderLine, OrderStatus
+from helpdeskly.orders import Order, OrderLine, OrderStatus, Shipment
 
 TEST_ORDERS = (
     Order(
@@ -16,6 +16,7 @@ TEST_ORDERS = (
             OrderLine("Colombia coffee beans 250 g", 2, 890),
             OrderLine("Manual coffee grinder", 1, 3450),
         ),
+        shipment=Shipment("Northline Express", "NLX0428193", date(2026, 12, 9)),
     ),
     Order(
         number=1043,
@@ -23,6 +24,12 @@ TEST_ORDERS = (
         placed_on=date(2026, 11, 20),
         status=OrderStatus.DELIVERED,
         lines=(OrderLine("Ethiopia coffee beans 500 g", 1, 1590),),
+        shipment=Shipment(
+            "Northline Express",
+            "NLX0381774",
+            shipped_on=date(2026, 11, 21),
+            delivered_on=date(2026, 11, 24),
+        ),
     ),
     Order(
         number=1044,
