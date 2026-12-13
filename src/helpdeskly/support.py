@@ -2,15 +2,18 @@
 
 import logging
 import sqlite3
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 import anthropic
 import pydantic
 from anthropic.types.beta import (
+    BetaCacheControlEphemeralParam,
     BetaContentBlock,
     BetaMessage,
     BetaMessageParam,
+    BetaRequestDocumentBlockParam,
     BetaToolResultBlockParam,
     BetaToolUseBlock,
 )
@@ -29,6 +32,7 @@ MAX_TOOL_ROUNDS = 5
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 COMPACTION_BETA = "compact-2026-09-04"
 COMPACT_AT_TOKENS = 150_000
+CACHE_CONTROL: BetaCacheControlEphemeralParam = {"type": "ephemeral"}
 SHOP_NAME = "Tostadero Norte"
 SYSTEM_PROMPT = f"""\
 You are Helpdeskly, the customer support assistant of {SHOP_NAME}, an online shop.
@@ -110,7 +114,7 @@ def ask_claude(
     the messages that carried it. The files the customer attached go between
     the policy and the question.
     """
-    policy = [] if policy_was_sent(messages) else [returns_policy_document()]
+    policy = [] if policy_was_sent(messages) else [cached_policy_document()]
     messages.append(
         {
             "role": "user",
@@ -131,6 +135,19 @@ def ask_claude(
     return message
 
 
+def cached_policy_document() -> BetaRequestDocumentBlockParam:
+    """The returns policy, marked as the end of what every conversation starts with.
+
+    The tools, the system prompt and the policy are the same for every
+    customer. The mark asks the API to keep them in its cache, so the next
+    conversation reads them from there instead of paying for them again. Every
+    request also marks its last block, which caches the conversation so far,
+    but that mark falls on the customer's own words, which no other
+    conversation shares.
+    """
+    return {**returns_policy_document(), "cache_control": CACHE_CONTROL}
+
+
 def policy_was_sent(messages: list[BetaMessageParam]) -> bool:
     """Tell whether a message of the customer in the conversation carries the policy.
 
@@ -147,18 +164,49 @@ def call_claude(
     """Stream Claude's next reply to the conversation, with a fallback if it declines.
 
     Streaming keeps data flowing while Claude works, so the timeout measures
-    silence instead of the length of the whole reply.
+    silence instead of the length of the whole reply. The request marks its
+    last block for the cache, so the next round of tools and the next message
+    of the customer read the whole conversation so far from the cache.
     """
+    started = time.perf_counter()
     with client.beta.messages.stream(
         model=MODEL,
         max_tokens=MAX_TOKENS,
         system=SYSTEM_PROMPT,
         messages=messages,
         tools=TOOLS,
+        cache_control=CACHE_CONTROL,
         fallbacks="default",
         betas=[FALLBACK_BETA, COMPACTION_BETA],
     ) as stream:
-        return stream.get_final_message()
+        message = stream.get_final_message()
+    log_usage("Reply", message, started)
+    return message
+
+
+def log_usage(request: str, message: BetaMessage, started: float) -> None:
+    """Log the tokens a request to Claude used and how long it took.
+
+    The usage of each response is the only proof that the cache works: the
+    tokens read from the cache cost much less than the rest of the input,
+    and the tokens written to it cost a little more.
+
+    When a request runs more than one call, such as a summary or a fallback
+    model taking over, the API lists each call in usage.iterations and the
+    top-level counts leave some of them out. A summary, for example, reports
+    zero there, so the calls are added up instead.
+    """
+    calls = message.usage.iterations or [message.usage]
+    logger.info(
+        "%s request: %d input tokens, %d read from the cache, %d written to the "
+        "cache, %d output tokens, %.1f s",
+        request,
+        sum(call.input_tokens for call in calls),
+        sum(call.cache_read_input_tokens or 0 for call in calls),
+        sum(call.cache_creation_input_tokens or 0 for call in calls),
+        sum(call.output_tokens for call in calls),
+        time.perf_counter() - started,
+    )
 
 
 def conversation_tokens(message: BetaMessage) -> int:
@@ -188,20 +236,26 @@ def summarize_conversation(
     documents do not survive a summary, so the returns policy is sent again
     with the next message of the customer.
 
+    The request starts like the conversation's own requests, so it reads the
+    conversation from the cache instead of paying for all of it again.
+
     The request is streamed, so the timeout measures silence while Claude
     reads a long conversation. When Claude writes no summary, the
     conversation stays as it was and ConversationNotSummarized says why.
     """
+    started = time.perf_counter()
     with client.beta.messages.stream(
         model=MODEL,
         max_tokens=MAX_TOKENS,
         system=SYSTEM_PROMPT,
         messages=messages,
         tools=TOOLS,
+        cache_control=CACHE_CONTROL,
         compaction={"type": "summarize", "instructions": COMPACTION_INSTRUCTIONS},
         betas=[COMPACTION_BETA],
     ) as stream:
         message = stream.get_final_message()
+    log_usage("Summary", message, started)
     if message.stop_reason == "max_tokens":
         raise ConversationNotSummarized(
             f"The summary was cut off: it reached the limit of {MAX_TOKENS} tokens."
@@ -288,12 +342,17 @@ def write_ticket(client: anthropic.Anthropic, turns: Sequence[Turn]) -> Ticket:
     The request is not streamed. When a fallback model takes over a request
     that is not streamed, the API leaves out what the declining model had
     written, so the text of the response is the fallback model's whole answer.
+
+    The request does not use the cache. Almost all of it is the conversation,
+    which no other ticket shares, so it would be written to the cache and
+    never read back.
     """
     conversation = "\n\n".join(
         f"<customer_message>\n{turn.question}\n</customer_message>\n\n"
         f"<reply>\n{turn.reply}\n</reply>"
         for turn in turns
     )
+    started = time.perf_counter()
     message = client.beta.messages.create(
         model=MODEL,
         max_tokens=MAX_TOKENS,
@@ -303,6 +362,7 @@ def write_ticket(client: anthropic.Anthropic, turns: Sequence[Turn]) -> Ticket:
         fallbacks="default",
         betas=[FALLBACK_BETA],
     )
+    log_usage("Ticket", message, started)
     if message.stop_reason == "max_tokens":
         raise TicketNotFiled(
             f"The ticket was cut off: it reached the limit of {MAX_TOKENS} tokens."

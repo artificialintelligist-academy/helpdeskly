@@ -1,6 +1,7 @@
 """Helpdeskly: a customer support agent for an online shop."""
 
 import argparse
+import logging
 import os
 import sqlite3
 import sys
@@ -36,6 +37,8 @@ from helpdeskly.support import (
     summarize_conversation,
     write_ticket,
 )
+
+logger = logging.getLogger(__name__)
 
 API_KEY_VARIABLE = "ANTHROPIC_API_KEY"
 EXIT_WORD = "exit"
@@ -277,12 +280,27 @@ def tickets() -> int:
     return 0
 
 
+def configure_logging(verbose: bool) -> None:
+    """Send Helpdeskly's log to the error output.
+
+    Problems are always logged. Each request to Claude is logged only when
+    verbose is set.
+    """
+    logging.basicConfig(format="%(message)s")
+    logger.setLevel(logging.INFO if verbose else logging.WARNING)
+
+
 def main(
     argv: list[str] | None = None, client: anthropic.Anthropic | None = None
 ) -> int:
     parser = argparse.ArgumentParser(
         prog="helpdeskly",
         description="A customer support agent for an online shop.",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="log the tokens and the time of each request to Claude",
     )
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("doctor", help="check that Helpdeskly is configured")
@@ -303,6 +321,7 @@ def main(
     commands.add_parser("seed", help="load the test shop's orders")
     commands.add_parser("tickets", help="count the tickets filed so far")
     args = parser.parse_args(argv)
+    configure_logging(args.verbose)
     if args.command == "ask":
         return ask(args.question, args.attach, client)
     if args.command == "chat":

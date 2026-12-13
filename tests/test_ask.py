@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from contextlib import closing
 
 import anthropic
@@ -22,9 +23,11 @@ QUESTION = "Where is my order 1042?"
 ANSWER = "A person from the team will check order 1042 and reply by email."
 ORDER_ANSWER = "Your order 1042 was shipped. It has 2 bags of coffee and a grinder."
 REQUEST_ID = "req_011HelpdesklyTest"
+CACHE_CONTROL = {"type": "ephemeral"}
+CACHED_POLICY = {**returns_policy_document(), "cache_control": CACHE_CONTROL}
 FIRST_MESSAGE = {
     "role": "user",
-    "content": [returns_policy_document(), {"type": "text", "text": QUESTION}],
+    "content": [CACHED_POLICY, {"type": "text", "text": QUESTION}],
 }
 TICKET = {
     "category": "order",
@@ -191,6 +194,7 @@ def test_ask_sends_the_question_with_the_shop_instructions(api_key):
         "system": SYSTEM_PROMPT,
         "messages": [FIRST_MESSAGE],
         "tools": TOOLS,
+        "cache_control": CACHE_CONTROL,
         "fallbacks": "default",
         "stream": True,
     }
@@ -474,6 +478,7 @@ def test_ask_runs_the_tool_and_sends_the_result_back(api_key, capsys):
             {"role": "user", "content": [order_1042_result("toolu_01A")]},
         ],
         "tools": TOOLS,
+        "cache_control": CACHE_CONTROL,
         "fallbacks": "default",
         "stream": True,
     }
@@ -500,6 +505,54 @@ def test_ask_answers_every_tool_call_of_a_reply_in_one_message(api_key):
             },
         ],
     }
+
+
+def logged_requests(caplog):
+    """The requests Helpdeskly logged, with their time replaced by 0.0 s."""
+    return [re.sub(r"\d+\.\d s$", "0.0 s", message) for message in caplog.messages]
+
+
+def test_verbose_logs_the_tokens_and_time_of_each_request(api_key, caplog):
+    main(["seed"])
+    tool_call = claude_response(
+        [find_order_call("toolu_01A", 1042)], stop_reason="tool_use"
+    )
+    answer = claude_response([{"type": "text", "text": ORDER_ANSWER}])
+    answer["usage"] = {
+        "input_tokens": 85,
+        "cache_read_input_tokens": 1290,
+        "cache_creation_input_tokens": 230,
+        "output_tokens": 60,
+    }
+    client = fake_client([tool_call, answer, ticket_response()], [])
+
+    exit_code = main(["--verbose", "ask", QUESTION], client=client)
+
+    assert exit_code == 0
+    assert logged_requests(caplog) == [
+        (
+            "Reply request: 120 input tokens, 0 read from the cache, 0 written to "
+            "the cache, 40 output tokens, 0.0 s"
+        ),
+        (
+            "Reply request: 85 input tokens, 1290 read from the cache, 230 written "
+            "to the cache, 60 output tokens, 0.0 s"
+        ),
+        (
+            "Ticket request: 120 input tokens, 0 read from the cache, 0 written to "
+            "the cache, 40 output tokens, 0.0 s"
+        ),
+    ]
+
+
+def test_without_verbose_no_request_is_logged(api_key, caplog):
+    reply = claude_response([{"type": "text", "text": ANSWER}])
+    client = fake_client([reply, ticket_response()], [])
+
+    exit_code = main(["ask", QUESTION], client=client)
+
+    assert exit_code == 0
+    assert caplog.messages == []
 
 
 def test_ask_tells_claude_when_a_tool_fails_and_logs_why(api_key, capsys, caplog):
@@ -855,7 +908,7 @@ def test_ask_uploads_the_attachment_and_sends_it_before_the_question(
         {
             "role": "user",
             "content": [
-                returns_policy_document(),
+                CACHED_POLICY,
                 {
                     "type": "document",
                     "source": {"type": "file", "file_id": FILE_ID},

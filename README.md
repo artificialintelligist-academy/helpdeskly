@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and asks a person before it gives any money back.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, and summarizes it when it grows long. At the end of each conversation it files a ticket, so the shop can count what its customers ask about.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, and summarizes it when it grows long. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about.
 
 ## Run it
 
@@ -74,6 +74,25 @@ A conversation that keeps growing makes every reply cost more and take longer, a
 - If Claude writes no summary, Helpdeskly says why on the error output, keeps the whole conversation and tries again after the next message.
 
 The chat does not take attachments yet: `ask --attach` does.
+
+## Prompt caching
+
+Every request sends the tools, the system prompt, the returns policy and the conversation so far, and most of it is exactly what the previous request sent. Helpdeskly asks the API to keep that in its [prompt cache](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) for 5 minutes, so the next request reads it from there. With Claude Opus 5.5, a token read from the cache costs 5% of a normal input token, and a token written to it costs 25% more. Each read keeps the entry for another 5 minutes.
+
+The cache only works for the beginning of a request, and only when it is exactly the same as before: a change in one character means paying for everything after it again. So Helpdeskly puts what never changes first and marks two points:
+
+- the end of the returns policy, which closes the part every conversation starts with, so the next customer reads the tools, the system prompt and the policy from the cache;
+- the last block of each request, which moves forward as the conversation grows, so each round of tools, each message of a chat and each summary read the whole conversation so far from the cache.
+
+The ticket request does not use the cache. Almost all of it is the conversation, which no other ticket shares, so Helpdeskly would pay to write it to the cache and never read it back.
+
+To see what each request costs, add `--verbose` before the command:
+
+```bash
+uv run --env-file .env helpdeskly --verbose ask "Where is my order 1042? My email is lucia.martin@example.com"
+```
+
+For every request to Claude, it writes to the error output how many input tokens it paid in full, how many it read from the cache, how many it wrote to the cache, how many tokens Claude wrote and how many seconds it took.
 
 ## Attachments
 
