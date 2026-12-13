@@ -6,6 +6,7 @@ import sys
 from contextlib import closing
 
 import anthropic
+from anthropic.types.beta import BetaMessage
 
 from helpdeskly import storage
 from helpdeskly.seed import add_test_orders
@@ -18,6 +19,7 @@ from helpdeskly.support import (
     make_client,
     reply_text,
     requested_tools,
+    write_ticket,
 )
 
 API_KEY_VARIABLE = "ANTHROPIC_API_KEY"
@@ -86,43 +88,68 @@ def explain_connection_error(error: anthropic.APIConnectionError) -> str:
     return "Could not reach the Anthropic API. Check your internet connection."
 
 
+def explain_api_error(
+    error: anthropic.APIStatusError | anthropic.APIConnectionError,
+) -> str:
+    """Say in one line why a call to the API failed."""
+    if isinstance(error, anthropic.APIStatusError):
+        return explain_status_error(error)
+    return explain_connection_error(error)
+
+
 def ask(question: str, client: anthropic.Anthropic | None) -> int:
-    """Answer one customer message and warn when the reply is not complete."""
+    """Answer one customer message and file a ticket for the conversation.
+
+    It warns and files no ticket when the reply is not complete.
+    """
     if not api_key_is_set():
         return 1
-    try:
-        with closing(storage.connect()) as conn:
-            message = ask_claude(client or make_client(), conn, question)
-    except anthropic.APIStatusError as error:
-        print(explain_status_error(error), file=sys.stderr)
-        return 1
-    except anthropic.APIConnectionError as error:
-        print(explain_connection_error(error), file=sys.stderr)
-        return 1
-    text = reply_text(message)
-    if text:
-        print(text)
-    if answered_by_fallback(message):
-        print(f"Answered by the fallback model {message.model}.", file=sys.stderr)
-    if message.stop_reason == "end_turn":
-        return 0
+    client = client or make_client()
+    with closing(storage.connect()) as conn:
+        try:
+            message = ask_claude(client, conn, question)
+        except (anthropic.APIStatusError, anthropic.APIConnectionError) as error:
+            print(explain_api_error(error), file=sys.stderr)
+            return 1
+        text = reply_text(message)
+        if text:
+            print(text)
+        if answered_by_fallback(message):
+            print(f"Answered by the fallback model {message.model}.", file=sys.stderr)
+        if message.stop_reason != "end_turn":
+            print(explain_unfinished_reply(message), file=sys.stderr)
+            return 1
+        try:
+            ticket = write_ticket(client, question, text)
+        except (anthropic.APIStatusError, anthropic.APIConnectionError) as error:
+            print(f"No ticket filed. {explain_api_error(error)}", file=sys.stderr)
+            return 1
+        storage.add_ticket(conn, question, text, ticket)
+    return 0
+
+
+def explain_unfinished_reply(message: BetaMessage) -> str:
+    """Say in one line why Claude's reply is not complete."""
     if message.stop_reason == "tool_use":
-        print(
+        return (
             f"Claude still asked to run {', '.join(requested_tools(message))} "
-            f"after {MAX_TOOL_ROUNDS} rounds of tools, so Helpdeskly stopped.",
-            file=sys.stderr,
+            f"after {MAX_TOOL_ROUNDS} rounds of tools, so Helpdeskly stopped."
         )
-    elif message.stop_reason == "max_tokens":
-        print(
-            f"Reply cut off: it reached the limit of {MAX_TOKENS} tokens.",
-            file=sys.stderr,
-        )
-    else:
-        print(
-            f"Claude stopped without finishing (stop_reason: {message.stop_reason}).",
-            file=sys.stderr,
-        )
-    return 1
+    if message.stop_reason == "max_tokens":
+        return f"Reply cut off: it reached the limit of {MAX_TOKENS} tokens."
+    return f"Claude stopped without finishing (stop_reason: {message.stop_reason})."
+
+
+def tickets() -> int:
+    """Count the tickets filed so far, by category."""
+    with closing(storage.connect()) as conn:
+        counts = storage.count_tickets(conn)
+        needing_person = storage.count_tickets_needing_person(conn)
+    print(f"Tickets: {sum(counts.values())}")
+    for category, count in counts.items():
+        print(f"  {category}: {count}")
+    print(f"Need a person: {needing_person}")
+    return 0
 
 
 def main(
@@ -137,9 +164,12 @@ def main(
     ask_command = commands.add_parser("ask", help="answer one customer message")
     ask_command.add_argument("question", help="the customer's message")
     commands.add_parser("seed", help="load the test shop's orders")
+    commands.add_parser("tickets", help="count the tickets filed so far")
     args = parser.parse_args(argv)
     if args.command == "ask":
         return ask(args.question, client)
     if args.command == "seed":
         return seed()
+    if args.command == "tickets":
+        return tickets()
     return doctor()

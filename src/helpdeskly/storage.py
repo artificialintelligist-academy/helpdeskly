@@ -1,4 +1,4 @@
-"""Where Helpdeskly keeps the shop's orders: a SQLite file on this computer."""
+"""The SQLite file where Helpdeskly keeps the shop's orders and tickets."""
 
 import os
 import sqlite3
@@ -7,11 +7,13 @@ from datetime import date
 from pathlib import Path
 
 from helpdeskly.orders import Order, OrderLine, OrderStatus, Shipment, normalize_email
+from helpdeskly.tickets import Category, Ticket
 
 DB_VARIABLE = "HELPDESKLY_DB"
 DEFAULT_DB_PATH = Path.home() / ".helpdeskly" / "helpdeskly.db"
 
 STATUSES = ", ".join(f"'{status}'" for status in OrderStatus)
+CATEGORIES = ", ".join(f"'{category}'" for category in Category)
 SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS orders (
     number INTEGER PRIMARY KEY,
@@ -35,6 +37,23 @@ CREATE TABLE IF NOT EXISTS shipments (
     tracking_number TEXT NOT NULL,
     shipped_on TEXT NOT NULL,
     delivered_on TEXT CHECK (delivered_on IS NULL OR delivered_on >= shipped_on)
+);
+
+CREATE TABLE IF NOT EXISTS tickets (
+    id INTEGER PRIMARY KEY,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    question TEXT NOT NULL,
+    reply TEXT NOT NULL,
+    category TEXT NOT NULL CHECK (category IN ({CATEGORIES})),
+    language TEXT NOT NULL,
+    needs_person INTEGER NOT NULL CHECK (needs_person IN (0, 1)),
+    summary TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ticket_orders (
+    ticket_id INTEGER NOT NULL REFERENCES tickets (id),
+    order_number INTEGER NOT NULL,
+    PRIMARY KEY (ticket_id, order_number)
 );
 """
 
@@ -165,3 +184,47 @@ def find_order(conn: sqlite3.Connection, number: int, email: str) -> Order | Non
 
 def count_orders(conn: sqlite3.Connection) -> int:
     return conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0]
+
+
+def add_ticket(
+    conn: sqlite3.Connection, question: str, reply: str, ticket: Ticket
+) -> int:
+    """Save the ticket of a conversation with its order numbers, and return its id.
+
+    The order numbers are not checked against the orders table: a customer can
+    ask about a number that does not exist, and the ticket should still say so.
+    """
+    with conn:
+        cursor = conn.execute(
+            "INSERT INTO tickets "
+            "(question, reply, category, language, needs_person, summary) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                question,
+                reply,
+                ticket.category,
+                ticket.language,
+                ticket.needs_person,
+                ticket.summary,
+            ),
+        )
+        ticket_id = cursor.lastrowid
+        conn.executemany(
+            "INSERT INTO ticket_orders (ticket_id, order_number) VALUES (?, ?)",
+            [(ticket_id, number) for number in dict.fromkeys(ticket.order_numbers)],
+        )
+    return ticket_id
+
+
+def count_tickets(conn: sqlite3.Connection) -> dict[Category, int]:
+    """Count the tickets of each category, including the ones with none."""
+    counts = dict.fromkeys(Category, 0)
+    for row in conn.execute(
+        "SELECT category, COUNT(*) AS tickets FROM tickets GROUP BY category"
+    ):
+        counts[Category(row["category"])] = row["tickets"]
+    return counts
+
+
+def count_tickets_needing_person(conn: sqlite3.Connection) -> int:
+    return conn.execute("SELECT COUNT(*) FROM tickets WHERE needs_person").fetchone()[0]

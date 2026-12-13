@@ -7,7 +7,13 @@ import httpx2
 import pytest
 
 from helpdeskly import main, storage
-from helpdeskly.support import SYSTEM_PROMPT, make_client
+from helpdeskly.support import (
+    SYSTEM_PROMPT,
+    TICKET_FORMAT,
+    TICKET_SYSTEM_PROMPT,
+    make_client,
+)
+from helpdeskly.tickets import Category
 from helpdeskly.tools import TOOLS, find_order, track_shipment
 
 TEST_KEY = "sk-ant-a••••••••••••••••••••••"
@@ -15,6 +21,13 @@ QUESTION = "Where is my order 1042?"
 ANSWER = "A person from the team will check order 1042 and reply by email."
 ORDER_ANSWER = "Your order 1042 was shipped. It has 2 bags of coffee and a grinder."
 REQUEST_ID = "req_011HelpdesklyTest"
+TICKET = {
+    "category": "order",
+    "order_numbers": [1042],
+    "language": "en",
+    "needs_person": True,
+    "summary": "Asked where order 1042 is; told a person will reply by email.",
+}
 
 
 def claude_response(
@@ -86,6 +99,11 @@ def streamed(message):
     return server_sent_events(events)
 
 
+def ticket_response(ticket=TICKET):
+    """Claude's answer to the request that files the ticket."""
+    return claude_response([{"type": "text", "text": json.dumps(ticket)}])
+
+
 def api_error(status, error_type, message):
     """An error response as the API sends it, asking to retry after 1 ms."""
     return httpx2.Response(
@@ -127,11 +145,11 @@ def api_key(monkeypatch):
 def test_ask_sends_the_question_with_the_shop_instructions(api_key):
     requests = []
     reply = claude_response([{"type": "text", "text": ANSWER}])
-    client = fake_client([reply], requests)
+    client = fake_client([reply, ticket_response()], requests)
 
     main(["ask", QUESTION], client=client)
 
-    assert len(requests) == 1
+    assert len(requests) == 2
     assert requests[0].url == "https://api.anthropic.com/v1/messages"
     assert requests[0].headers["anthropic-beta"] == "server-side-fallback-2026-07-01"
     assert requests[0].extensions["timeout"] == {
@@ -156,7 +174,7 @@ def test_ask_prints_only_the_text_of_the_reply(api_key, capsys):
         {"type": "thinking", "thinking": "", "signature": "c2lnbmF0dXJl"},
         {"type": "text", "text": ANSWER},
     ]
-    client = fake_client([claude_response(content)], [])
+    client = fake_client([claude_response(content), ticket_response()], [])
 
     exit_code = main(["ask", QUESTION], client=client)
 
@@ -166,16 +184,82 @@ def test_ask_prints_only_the_text_of_the_reply(api_key, capsys):
     assert output.err == ""
 
 
-def test_ask_warns_when_the_reply_is_cut_off(api_key, capsys):
-    content = [{"type": "text", "text": "A person from the"}]
-    client = fake_client([claude_response(content, stop_reason="max_tokens")], [])
+def test_ask_files_a_ticket_for_the_conversation(api_key):
+    requests = []
+    reply = claude_response([{"type": "text", "text": ANSWER}])
+    client = fake_client([reply, ticket_response()], requests)
+
+    exit_code = main(["ask", QUESTION], client=client)
+
+    assert exit_code == 0
+    assert json.loads(requests[1].content) == {
+        "model": "claude-opus-5-5",
+        "max_tokens": 16000,
+        "system": TICKET_SYSTEM_PROMPT,
+        "messages": [
+            {
+                "role": "user",
+                "content": (
+                    f"<customer_message>\n{QUESTION}\n</customer_message>\n\n"
+                    f"<reply>\n{ANSWER}\n</reply>"
+                ),
+            }
+        ],
+        "output_config": {"effort": "low", "format": TICKET_FORMAT},
+        "fallbacks": "default",
+        "stream": True,
+    }
+    with closing(storage.connect()) as conn:
+        row = conn.execute("SELECT * FROM tickets").fetchone()
+        order_numbers = conn.execute("SELECT order_number FROM ticket_orders")
+        assert [number for (number,) in order_numbers] == [1042]
+    assert dict(row) | {"created_at": None} == {
+        "id": 1,
+        "created_at": None,
+        "question": QUESTION,
+        "reply": ANSWER,
+        "category": "order",
+        "language": "en",
+        "needs_person": 1,
+        "summary": TICKET["summary"],
+    }
+
+
+def test_ask_keeps_the_reply_when_the_ticket_cannot_be_filed(api_key, capsys):
+    requests = []
+    reply = claude_response([{"type": "text", "text": ANSWER}])
+    rejected = api_error(401, "authentication_error", "invalid x-api-key")
+    client = fake_client([reply, rejected], requests)
 
     exit_code = main(["ask", QUESTION], client=client)
 
     output = capsys.readouterr()
     assert exit_code == 1
+    assert len(requests) == 2
+    assert output.out == ANSWER + "\n"
+    assert output.err == (
+        "No ticket filed. The API key was rejected. Check ANTHROPIC_API_KEY in "
+        f".env. Request id: {REQUEST_ID}\n"
+    )
+    with closing(storage.connect()) as conn:
+        assert sum(storage.count_tickets(conn).values()) == 0
+
+
+def test_ask_warns_and_files_no_ticket_when_the_reply_is_cut_off(api_key, capsys):
+    requests = []
+    content = [{"type": "text", "text": "A person from the"}]
+    cut_off = claude_response(content, stop_reason="max_tokens")
+    client = fake_client([cut_off], requests)
+
+    exit_code = main(["ask", QUESTION], client=client)
+
+    output = capsys.readouterr()
+    assert exit_code == 1
+    assert len(requests) == 1
     assert output.out == "A person from the\n"
     assert output.err == "Reply cut off: it reached the limit of 16000 tokens.\n"
+    with closing(storage.connect()) as conn:
+        assert storage.count_tickets(conn) == dict.fromkeys(Category, 0)
 
 
 def find_order_call(tool_use_id, order_number, email="lucia.martin@example.com"):
@@ -206,7 +290,7 @@ def test_ask_runs_the_tool_and_sends_the_result_back(api_key, capsys):
         [thinking, find_order_call("toolu_01A", 1042)], stop_reason="tool_use"
     )
     answer = claude_response([{"type": "text", "text": ORDER_ANSWER}])
-    client = fake_client([tool_call, answer], requests)
+    client = fake_client([tool_call, answer, ticket_response()], requests)
 
     exit_code = main(["ask", QUESTION], client=client)
 
@@ -214,7 +298,7 @@ def test_ask_runs_the_tool_and_sends_the_result_back(api_key, capsys):
     assert exit_code == 0
     assert output.out == ORDER_ANSWER + "\n"
     assert output.err == ""
-    assert len(requests) == 2
+    assert len(requests) == 3
     assert json.loads(requests[1].content) == {
         "model": "claude-opus-5-5",
         "max_tokens": 16000,
@@ -239,7 +323,7 @@ def test_ask_answers_every_tool_call_of_a_reply_in_one_message(api_key):
     two_calls = [find_order_call("toolu_01A", 1042), find_order_call("toolu_01B", 9999)]
     tool_calls = claude_response(two_calls, stop_reason="tool_use")
     answer = claude_response([{"type": "text", "text": ORDER_ANSWER}])
-    client = fake_client([tool_calls, answer], requests)
+    client = fake_client([tool_calls, answer, ticket_response()], requests)
 
     main(["ask", QUESTION], client=client)
 
@@ -270,7 +354,7 @@ def test_ask_tells_claude_when_a_tool_fails_and_logs_why(api_key, capsys, caplog
     ]
     tool_calls = claude_response(two_calls, stop_reason="tool_use")
     answer = claude_response([{"type": "text", "text": ORDER_ANSWER}])
-    client = fake_client([tool_calls, answer], requests)
+    client = fake_client([tool_calls, answer, ticket_response()], requests)
 
     exit_code = main(["ask", QUESTION], client=client)
 
@@ -322,7 +406,7 @@ def test_ask_drops_what_the_declining_model_left_before_a_fallback(api_key):
         content, stop_reason="tool_use", model="claude-opus-4-8"
     )
     answer = claude_response([{"type": "text", "text": ORDER_ANSWER}])
-    client = fake_client([tool_calls, answer], requests)
+    client = fake_client([tool_calls, answer, ticket_response()], requests)
 
     main(["ask", QUESTION], client=client)
 
@@ -397,7 +481,7 @@ def test_ask_says_when_a_fallback_model_answered(api_key, capsys):
             "output_tokens": 40,
         },
     ]
-    client = fake_client([response], [])
+    client = fake_client([response, ticket_response()], [])
 
     exit_code = main(["ask", QUESTION], client=client)
 
@@ -411,12 +495,12 @@ def test_ask_retries_when_claude_is_overloaded(api_key, capsys):
     requests = []
     overloaded = api_error(529, "overloaded_error", "Overloaded")
     reply = claude_response([{"type": "text", "text": ANSWER}])
-    client = fake_client([overloaded, reply], requests)
+    client = fake_client([overloaded, reply, ticket_response()], requests)
 
     exit_code = main(["ask", QUESTION], client=client)
 
     assert exit_code == 0
-    assert len(requests) == 2
+    assert len(requests) == 3
     assert capsys.readouterr().out == ANSWER + "\n"
 
 
@@ -540,8 +624,8 @@ def test_ask_does_not_call_claude_without_a_key(monkeypatch, capsys):
     assert capsys.readouterr().err.startswith("ANTHROPIC_API_KEY: missing\n")
 
 
-def test_the_commands_are_doctor_ask_and_seed(capsys):
+def test_the_commands_are_doctor_ask_seed_and_tickets(capsys):
     with pytest.raises(SystemExit):
         main(["--help"])
 
-    assert "{doctor,ask,seed}" in capsys.readouterr().out
+    assert "{doctor,ask,seed,tickets}" in capsys.readouterr().out

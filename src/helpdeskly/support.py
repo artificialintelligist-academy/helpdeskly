@@ -1,4 +1,4 @@
-"""Answer a customer of the shop with Claude, running the tools it asks for."""
+"""Answer a customer of the shop with Claude, and file a ticket for the conversation."""
 
 import logging
 import sqlite3
@@ -12,6 +12,7 @@ from anthropic.types.beta import (
     BetaToolUseBlock,
 )
 
+from helpdeskly.tickets import Ticket
 from helpdeskly.tools import TOOLS, run_tool
 
 MODEL = "claude-opus-5-5"
@@ -31,6 +32,12 @@ guess them.
 Only give order details that come from your tools. Never invent order details, \
 dates or amounts. When your tools cannot answer, say that a person from the \
 team will check and reply by email."""
+TICKET_SYSTEM_PROMPT = f"""\
+You file a ticket for each conversation of {SHOP_NAME}'s customer support. You \
+get the customer's message and the reply they were sent. Fill in the ticket \
+only from what the two of them say: never guess."""
+TICKET_FORMAT = {"type": "json_schema", "schema": anthropic.transform_schema(Ticket)}
+TICKET_EFFORT = "low"
 
 logger = logging.getLogger(__name__)
 
@@ -144,6 +151,30 @@ def tool_failed_message(name: str) -> str:
         "problem is not the order number or the email, so do not ask the customer "
         f"for them again, and do not call {name} again in this conversation."
     )
+
+
+def write_ticket(client: anthropic.Anthropic, question: str, reply: str) -> Ticket:
+    """Ask Claude to fill in the ticket of a conversation, and check it.
+
+    The API makes Claude's answer follow the ticket's JSON schema. Pydantic
+    checks it again here, including the rules the SDK moved into the field
+    descriptions instead of sending them, such as the language code pattern.
+    """
+    conversation = (
+        f"<customer_message>\n{question}\n</customer_message>\n\n"
+        f"<reply>\n{reply}\n</reply>"
+    )
+    with client.beta.messages.stream(
+        model=MODEL,
+        max_tokens=MAX_TOKENS,
+        system=TICKET_SYSTEM_PROMPT,
+        messages=[{"role": "user", "content": conversation}],
+        output_config={"effort": TICKET_EFFORT, "format": TICKET_FORMAT},
+        fallbacks="default",
+        betas=[FALLBACK_BETA],
+    ) as stream:
+        message = stream.get_final_message()
+    return Ticket.model_validate_json(reply_text(message))
 
 
 def reply_text(message: BetaMessage) -> str:
