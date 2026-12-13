@@ -3,12 +3,19 @@
 import argparse
 import os
 import sys
+from collections.abc import Sequence
 from contextlib import closing
+from pathlib import Path
 
 import anthropic
 from anthropic.types.beta import BetaMessage
 
 from helpdeskly import storage
+from helpdeskly.attachments import (
+    AttachmentNotSupported,
+    check_attachments,
+    uploaded_attachments,
+)
 from helpdeskly.seed import add_test_orders
 from helpdeskly.support import (
     MAX_TOKENS,
@@ -99,19 +106,29 @@ def explain_api_error(
     return explain_connection_error(error)
 
 
-def ask(question: str, client: anthropic.Anthropic | None) -> int:
+def ask(
+    question: str, attachments: Sequence[Path], client: anthropic.Anthropic | None
+) -> int:
     """Answer one customer message and file a ticket for the conversation.
 
-    It warns and files no ticket when the reply is not complete. When the
-    ticket cannot be filed, the customer keeps the reply already printed and
-    Helpdeskly says why on the error output.
+    The files the customer attached are checked before anything is sent.
+    They are uploaded for this conversation only and deleted once Claude has
+    answered. It warns and files no ticket when the reply is not complete.
+    When the ticket cannot be filed, the customer keeps the reply already
+    printed and Helpdeskly says why on the error output.
     """
     if not api_key_is_set():
+        return 1
+    try:
+        check_attachments(attachments)
+    except AttachmentNotSupported as error:
+        print(error, file=sys.stderr)
         return 1
     client = client or make_client()
     with closing(storage.connect()) as conn:
         try:
-            message = ask_claude(client, conn, question)
+            with uploaded_attachments(client, attachments) as files:
+                message = ask_claude(client, conn, question, files)
         except (anthropic.APIStatusError, anthropic.APIConnectionError) as error:
             print(explain_api_error(error), file=sys.stderr)
             return 1
@@ -170,11 +187,22 @@ def main(
     commands.add_parser("doctor", help="check that Helpdeskly is configured")
     ask_command = commands.add_parser("ask", help="answer one customer message")
     ask_command.add_argument("question", help="the customer's message")
+    ask_command.add_argument(
+        "--attach",
+        action="append",
+        default=[],
+        type=Path,
+        metavar="FILE",
+        help=(
+            "a file the customer sent: a PDF or a JPEG, PNG, GIF or WebP image. "
+            "Repeat it to attach more files"
+        ),
+    )
     commands.add_parser("seed", help="load the test shop's orders")
     commands.add_parser("tickets", help="count the tickets filed so far")
     args = parser.parse_args(argv)
     if args.command == "ask":
-        return ask(args.question, client)
+        return ask(args.question, args.attach, client)
     if args.command == "seed":
         return seed()
     if args.command == "tickets":

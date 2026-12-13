@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and asks a person before it gives any money back.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers one customer message with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy with every message and quotes the exact rules behind its answer. After each answer it files a ticket for the conversation, so the shop can count what its customers ask about.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers one customer message with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy with every message and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. After each answer it files a ticket for the conversation, so the shop can count what its customers ask about.
 
 ## Run it
 
@@ -32,6 +32,12 @@ You need [uv](https://docs.astral.sh/uv/). It installs the right Python version 
 
    Each call is billed to your Anthropic account. If the reply is not complete, Helpdeskly says why on the error output and exits with code 1.
 
+   To attach a file the customer sent, add `--attach` with its path, once for each file:
+
+   ```bash
+   uv run --env-file .env helpdeskly ask "Where is my order? My invoice is attached." --attach invoice-1042.pdf
+   ```
+
 5. Count the tickets filed so far:
 
    ```bash
@@ -42,11 +48,19 @@ You need [uv](https://docs.astral.sh/uv/). It installs the right Python version 
 
 Helpdeskly works in rounds, which is what makes it an agent rather than a single call:
 
-1. It sends the customer's message to Claude, together with the shop's returns policy and the tools it can use.
+1. It sends the customer's message to Claude, together with the shop's returns policy, the files the customer attached and the tools it can use.
 2. If Claude asks for tools, Helpdeskly runs every one of them and sends all the results back in one message.
 3. It repeats step 2 until Claude answers the customer.
 
 To keep a confused conversation from running up the bill, it stops after 5 rounds of tools, says so on the error output and exits with code 1.
+
+## Attachments
+
+Customers often send a file with their question: the invoice of an order, or a photo of a product that arrived damaged. Helpdeskly reads PDF files and JPEG, PNG, GIF and WebP images. It checks every file before it sends anything, and refuses any other kind, such as the HEIC photos some phones take, saying which kinds it reads.
+
+Each file is uploaded once with the [Files API](https://platform.claude.com/docs/en/build-with-claude/files), and the conversation refers to it by its id. An agent sends the whole conversation again in every round, so a file sent inside the request would travel again each time Claude asks for a tool. A PDF goes to Claude as a document with citations, titled with its file name, so Claude can quote the lines of the invoice just as it quotes the policy. An image goes as an image.
+
+The files hold the customer's personal data, so Helpdeskly deletes them as soon as Claude has answered, even when the conversation fails. If a deletion fails, it says so on the error output and the file expires on its own one hour after it was uploaded. Uploaded files are not covered by zero data retention: they stay with Anthropic until they are deleted or expire.
 
 ## When a tool fails
 
