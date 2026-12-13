@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and asks a person before it gives any money back.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers one customer message with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers one customer message with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. After each answer it files a ticket for the conversation, so the shop can count what its customers ask about.
 
 ## Run it
 
@@ -32,6 +32,12 @@ You need [uv](https://docs.astral.sh/uv/). It installs the right Python version 
 
    Each call is billed to your Anthropic account. If the reply is not complete, Helpdeskly says why on the error output and exits with code 1.
 
+5. Count the tickets filed so far:
+
+   ```bash
+   uv run helpdeskly tickets
+   ```
+
 ## How it answers
 
 Helpdeskly works in rounds, which is what makes it an agent rather than a single call:
@@ -52,9 +58,25 @@ A tool can fail even when Claude calls it correctly, for example when an order i
 
 Claude then answers what it can and, for the rest, says that a person from the team will check and reply by email.
 
+## Tickets
+
+Once Claude has answered, Helpdeskly asks Claude to fill in a ticket for the conversation. The ticket has fixed fields, so a program can save and count it:
+
+| Field | What it holds |
+| --- | --- |
+| `category` | `order`, `shipping`, `return` or `other` |
+| `order_numbers` | the order numbers the customer asked about |
+| `language` | the customer's language, as a two-letter code such as `es` |
+| `needs_person` | whether the reply promised that a person will follow up |
+| `summary` | one sentence in English for the shop's team |
+
+The request sends the ticket's JSON schema as a structured output, so Claude's answer follows it. Helpdeskly then checks it again with [Pydantic](https://docs.pydantic.dev/) and saves it, with the customer's message and the reply, in the same database as the orders. `helpdeskly tickets` counts them by category and says how many need a person.
+
+The ticket is filed only when the reply is complete. If the API fails while filing it, the customer still gets the reply, Helpdeskly says why on the error output and exits with code 1.
+
 ## The shop's orders
 
-Helpdeskly keeps the orders in a SQLite file, `~/.helpdeskly/helpdeskly.db`. To use another file, set `HELPDESKLY_DB` to its path.
+Helpdeskly keeps the orders and the tickets in a SQLite file, `~/.helpdeskly/helpdeskly.db`. To use another file, set `HELPDESKLY_DB` to its path.
 
 Load the orders of the test shop, Tostadero Norte, with:
 
