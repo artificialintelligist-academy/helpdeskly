@@ -5,17 +5,19 @@ from contextlib import closing
 import pytest
 from test_ask import (
     ANSWER,
+    CACHE_CONTROL,
+    CACHED_POLICY,
     ORDER_ANSWER,
     QUESTION,
     TICKET,
     api_error,
     claude_response,
     fake_client,
+    logged_requests,
     ticket_response,
 )
 
 from helpdeskly import main, storage
-from helpdeskly.policy import returns_policy_document
 from helpdeskly.support import COMPACTION_INSTRUCTIONS, SYSTEM_PROMPT, TOOLS
 
 TEST_KEY = "sk-ant-a••••••••••••••••••••••"
@@ -62,7 +64,19 @@ def summary(stop_reason="compaction"):
     if stop_reason == "compaction":
         content = [COMPACTION_BLOCK]
     message = claude_response(content, stop_reason=stop_reason)
-    message["usage"] = {"input_tokens": 0, "output_tokens": 0}
+    message["usage"] = {
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "iterations": [
+            {
+                "type": "compaction",
+                "input_tokens": 4,
+                "cache_read_input_tokens": 2983,
+                "cache_creation_input_tokens": 0,
+                "output_tokens": 310,
+            }
+        ],
+    }
     return message
 
 
@@ -82,7 +96,7 @@ def test_chat_sends_the_whole_conversation_with_each_message(api_key, customer):
     assert sent_messages(requests[1]) == [
         {
             "role": "user",
-            "content": [returns_policy_document(), {"type": "text", "text": QUESTION}],
+            "content": [CACHED_POLICY, {"type": "text", "text": QUESTION}],
         },
         {"role": "assistant", "content": [{"type": "text", "text": ANSWER}]},
         {"role": "user", "content": [{"type": "text", "text": FOLLOW_UP}]},
@@ -175,11 +189,31 @@ def test_chat_summarizes_a_long_conversation_before_the_next_reply(
         "messages": sent_messages(requests[0])
         + [{"role": "assistant", "content": [{"type": "text", "text": ANSWER}]}],
         "tools": TOOLS,
+        "cache_control": CACHE_CONTROL,
         "compaction": {"type": "summarize", "instructions": COMPACTION_INSTRUCTIONS},
         "stream": True,
     }
     assert capsys.readouterr().err.endswith(
         "Summarized the conversation: it had grown past 150000 tokens.\n"
+    )
+
+
+def test_verbose_logs_the_request_that_summarizes_the_conversation(
+    api_key, customer, caplog
+):
+    customer(QUESTION, FOLLOW_UP)
+    responses = [
+        reply(ANSWER, LONG_CONVERSATION),
+        summary(),
+        reply(ORDER_ANSWER),
+        ticket_response(),
+    ]
+
+    main(["--verbose", "chat"], client=fake_client(responses, []))
+
+    assert logged_requests(caplog)[1] == (
+        "Summary request: 4 input tokens, 2983 read from the cache, 0 written to "
+        "the cache, 310 output tokens, 0.0 s"
     )
 
 
@@ -206,7 +240,7 @@ def test_chat_goes_on_from_the_summary_and_sends_the_policy_again(
         {
             "role": "user",
             "content": [
-                returns_policy_document(),
+                CACHED_POLICY,
                 {"type": "text", "text": FOLLOW_UP},
             ],
         },
