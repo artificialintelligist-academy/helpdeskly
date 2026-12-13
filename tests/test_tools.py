@@ -2,7 +2,8 @@ import json
 from contextlib import closing
 from datetime import date
 
-from helpdeskly import main, storage
+from helpdeskly import storage
+from helpdeskly.cli import main
 from helpdeskly.tools import TOOL_FUNCTIONS, TOOLS, check_return, run_tool
 
 

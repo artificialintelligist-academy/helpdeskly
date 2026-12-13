@@ -2,7 +2,8 @@ from contextlib import closing
 from datetime import date
 from pathlib import Path
 
-from helpdeskly import main, storage
+from helpdeskly import storage
+from helpdeskly.cli import main
 from helpdeskly.orders import OrderLine, OrderStatus, Shipment
 
 

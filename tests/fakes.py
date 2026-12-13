@@ -1,0 +1,222 @@
+"""A fake Anthropic API for the tests, answering Helpdeskly's real client locally."""
+
+import json
+import re
+from contextlib import closing
+
+import anthropic
+import httpx2
+
+from helpdeskly import storage
+from helpdeskly.client import make_client
+from helpdeskly.policy import RETURNS_POLICY_TITLE, returns_policy_document
+from helpdeskly.tools import find_order
+
+QUESTION = "Where is my order 1042?"
+ANSWER = "A person from the team will check order 1042 and reply by email."
+ORDER_ANSWER = "Your order 1042 was shipped. It has 2 bags of coffee and a grinder."
+REQUEST_ID = "req_011HelpdesklyTest"
+UNOPENED = "Coffee can only be returned in its unopened bag, with the seal intact. "
+HYGIENE = (
+    "For reasons of hygiene, we cannot take back coffee once its bag has been "
+    "opened.\n\n"
+)
+CITED_ANSWER = "Sorry, opened coffee cannot be returned. A sealed bag can go back."
+CACHE_CONTROL = {"type": "ephemeral"}
+CACHED_POLICY = {**returns_policy_document(), "cache_control": CACHE_CONTROL}
+FIRST_MESSAGE = {
+    "role": "user",
+    "content": [CACHED_POLICY, {"type": "text", "text": QUESTION}],
+}
+TICKET = {
+    "category": "order",
+    "order_numbers": [1042],
+    "language": "en",
+    "needs_person": True,
+    "summary": "Asked where order 1042 is; told a person will reply by email.",
+}
+
+
+def claude_response(
+    content, stop_reason="end_turn", stop_details=None, model="claude-opus-5-5"
+):
+    return {
+        "id": "msg_01HelpdesklyTest",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": content,
+        "stop_reason": stop_reason,
+        "stop_sequence": None,
+        "stop_details": stop_details,
+        "usage": {"input_tokens": 120, "output_tokens": 40},
+    }
+
+
+def server_sent_events(events):
+    """A streamed API response carrying these events."""
+    body = "".join(
+        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
+    )
+    return httpx2.Response(
+        200,
+        text=body,
+        headers={"content-type": "text/event-stream", "request-id": REQUEST_ID},
+    )
+
+
+def message_start(message):
+    start = {**message, "content": [], "stop_reason": None, "stop_details": None}
+    return {"type": "message_start", "message": start}
+
+
+def streamed(message):
+    """The events the API streams to deliver this message."""
+    events = [message_start(message), {"type": "ping"}]
+    for index, block in enumerate(message["content"]):
+        if block["type"] == "tool_use":
+            start = {**block, "input": {}}
+            delta = {
+                "type": "input_json_delta",
+                "partial_json": json.dumps(block["input"]),
+            }
+            events.append(
+                {"type": "content_block_start", "index": index, "content_block": start}
+            )
+            events.append(
+                {"type": "content_block_delta", "index": index, "delta": delta}
+            )
+        elif block["type"] == "text" and block.get("citations"):
+            start = {"type": "text", "text": "", "citations": []}
+            events.append(
+                {"type": "content_block_start", "index": index, "content_block": start}
+            )
+            text_delta = {"type": "text_delta", "text": block["text"]}
+            events.append(
+                {"type": "content_block_delta", "index": index, "delta": text_delta}
+            )
+            for citation in block["citations"]:
+                delta = {"type": "citations_delta", "citation": citation}
+                events.append(
+                    {"type": "content_block_delta", "index": index, "delta": delta}
+                )
+        else:
+            events.append(
+                {"type": "content_block_start", "index": index, "content_block": block}
+            )
+        events.append({"type": "content_block_stop", "index": index})
+    events.append(
+        {
+            "type": "message_delta",
+            "delta": {
+                "stop_reason": message["stop_reason"],
+                "stop_sequence": None,
+                "stop_details": message["stop_details"],
+            },
+            "usage": message["usage"],
+        }
+    )
+    events.append({"type": "message_stop"})
+    return server_sent_events(events)
+
+
+def ticket_response(ticket=TICKET, stop_reason="end_turn", content=None):
+    """Claude's answer to the request that files the ticket, which is not streamed."""
+    if content is None:
+        content = [{"type": "text", "text": json.dumps(ticket)}]
+    return httpx2.Response(
+        200,
+        json=claude_response(content, stop_reason=stop_reason),
+        headers={"request-id": REQUEST_ID},
+    )
+
+
+def api_error(status, error_type, message):
+    """An error response as the API sends it, asking to retry after 1 ms."""
+    return httpx2.Response(
+        status,
+        json={
+            "type": "error",
+            "error": {"type": error_type, "message": message},
+            "request_id": REQUEST_ID,
+        },
+        headers={"request-id": REQUEST_ID, "retry-after-ms": "1"},
+    )
+
+
+def fake_client(responses, requests):
+    """Helpdeskly's real client whose HTTP calls are answered locally, in order."""
+    pending = list(responses)
+
+    def handler(request):
+        requests.append(request)
+        response = pending.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        if isinstance(response, httpx2.Response):
+            return response
+        return streamed(response)
+
+    return make_client(
+        http_client=anthropic.DefaultHttpxClient(
+            transport=httpx2.MockTransport(handler)
+        )
+    )
+
+
+def find_order_call(tool_use_id, order_number, email="lucia.martin@example.com"):
+    return {
+        "type": "tool_use",
+        "id": tool_use_id,
+        "name": "find_order",
+        "input": {"order_number": order_number, "email": email},
+    }
+
+
+def track_shipment_call(tool_use_id, order_number):
+    return {**find_order_call(tool_use_id, order_number), "name": "track_shipment"}
+
+
+def order_1042_result(tool_use_id):
+    with closing(storage.connect()) as conn:
+        content = find_order(conn, 1042, "lucia.martin@example.com")
+    return {"type": "tool_result", "tool_use_id": tool_use_id, "content": content}
+
+
+def logged_requests(caplog):
+    """The requests Helpdeskly logged, with their time replaced by 0.0 s."""
+    return [re.sub(r"\d+\.\d s$", "0.0 s", message) for message in caplog.messages]
+
+
+def policy_citation(cited_text):
+    """A citation of a passage of the returns policy, as the API sends it."""
+    start = returns_policy_document()["source"]["data"].index(cited_text)
+    return {
+        "type": "char_location",
+        "cited_text": cited_text,
+        "document_index": 0,
+        "document_title": RETURNS_POLICY_TITLE,
+        "start_char_index": start,
+        "end_char_index": start + len(cited_text),
+    }
+
+
+def cited_reply():
+    """A reply that cites two passages of the policy, one of them twice."""
+    return claude_response(
+        [
+            {"type": "text", "text": "Sorry, "},
+            {
+                "type": "text",
+                "text": "opened coffee cannot be returned",
+                "citations": [policy_citation(UNOPENED), policy_citation(HYGIENE)],
+            },
+            {"type": "text", "text": ". "},
+            {
+                "type": "text",
+                "text": "A sealed bag can go back",
+                "citations": [policy_citation(UNOPENED)],
+            },
+            {"type": "text", "text": "."},
+        ]
+    )

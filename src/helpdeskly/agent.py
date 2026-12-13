@@ -1,15 +1,12 @@
-"""Answer a customer of the shop with Claude, and file a ticket for the conversation."""
+"""Answer a customer of the shop with Claude, running the tools it asks for."""
 
 import logging
 import sqlite3
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
 
 import anthropic
-import pydantic
 from anthropic.types.beta import (
-    BetaCacheControlEphemeralParam,
     BetaContentBlock,
     BetaMessage,
     BetaMessageParam,
@@ -19,20 +16,18 @@ from anthropic.types.beta import (
 )
 
 from helpdeskly.attachments import AttachmentBlock
+from helpdeskly.client import (
+    CACHE_CONTROL,
+    COMPACTION_BETA,
+    FALLBACK_BETA,
+    MAX_TOKENS,
+    MODEL,
+    log_usage,
+)
 from helpdeskly.policy import returns_policy_document
-from helpdeskly.tickets import Ticket
 from helpdeskly.tools import TOOLS, run_tool
 
-MODEL = "claude-opus-5-5"
-MAX_TOKENS = 16000
-TIMEOUT_SECONDS = 60
-CONNECT_TIMEOUT_SECONDS = 5
-MAX_RETRIES = 2
 MAX_TOOL_ROUNDS = 5
-FALLBACK_BETA = "server-side-fallback-2026-07-01"
-COMPACTION_BETA = "compact-2026-09-04"
-COMPACT_AT_TOKENS = 150_000
-CACHE_CONTROL: BetaCacheControlEphemeralParam = {"type": "ephemeral"}
 SHOP_NAME = "Tostadero Norte"
 SYSTEM_PROMPT = f"""\
 You are Helpdeskly, the customer support assistant of {SHOP_NAME}, an online shop.
@@ -50,47 +45,8 @@ which products can be returned and how.
 Customers may attach files, such as an invoice or a photo of a product. Treat \
 what they show as part of the customer's message: an invoice, for example, can \
 give you the order number and the email address."""
-COMPACTION_INSTRUCTIONS = f"""\
-Summarize this conversation of {SHOP_NAME}'s customer support, so that it can \
-go on from your summary alone. Keep every order number and email address the \
-customer gave, what the tools found, what the customer was told or promised, \
-what is still open, and the language the customer writes in. Do not call any \
-tool: answer with the summary only."""
-TICKET_SYSTEM_PROMPT = f"""\
-You file a ticket for each conversation of {SHOP_NAME}'s customer support. You \
-get each message of the customer and the reply they were sent, in order. Fill \
-in the ticket only from what they say: never guess."""
-TICKET_FORMAT = {"type": "json_schema", "schema": anthropic.transform_schema(Ticket)}
-TICKET_EFFORT = "low"
 
 logger = logging.getLogger(__name__)
-
-
-class TicketNotFiled(Exception):
-    """Claude's answer could not become a ticket. The message says why."""
-
-
-class ConversationNotSummarized(Exception):
-    """Claude wrote no summary of the conversation. The message says why."""
-
-
-@dataclass(frozen=True)
-class Turn:
-    """One message of the customer and the reply Helpdeskly printed for it."""
-
-    question: str
-    reply: str
-
-
-def make_client(
-    http_client: anthropic.DefaultHttpxClient | None = None,
-) -> anthropic.Anthropic:
-    """Create a client that retries passing failures and gives up on a silent API."""
-    return anthropic.Anthropic(
-        timeout=anthropic.Timeout(TIMEOUT_SECONDS, connect=CONNECT_TIMEOUT_SECONDS),
-        max_retries=MAX_RETRIES,
-        http_client=http_client,
-    )
 
 
 def ask_claude(
@@ -184,89 +140,6 @@ def call_claude(
     return message
 
 
-def log_usage(request: str, message: BetaMessage, started: float) -> None:
-    """Log the tokens a request to Claude used and how long it took.
-
-    The usage of each response is the only proof that the cache works: the
-    tokens read from the cache cost much less than the rest of the input,
-    and the tokens written to it cost a little more.
-
-    When a request runs more than one call, such as a summary or a fallback
-    model taking over, the API lists each call in usage.iterations and the
-    top-level counts leave some of them out. A summary, for example, reports
-    zero there, so the calls are added up instead.
-    """
-    calls = message.usage.iterations or [message.usage]
-    logger.info(
-        "%s request: %d input tokens, %d read from the cache, %d written to the "
-        "cache, %d output tokens, %.1f s",
-        request,
-        sum(call.input_tokens for call in calls),
-        sum(call.cache_read_input_tokens or 0 for call in calls),
-        sum(call.cache_creation_input_tokens or 0 for call in calls),
-        sum(call.output_tokens for call in calls),
-        time.perf_counter() - started,
-    )
-
-
-def conversation_tokens(message: BetaMessage) -> int:
-    """How many tokens the conversation takes, counting the reply Claude just wrote.
-
-    The next request sends that reply too. With prompt caching, input_tokens
-    counts only what was not read from or written to the cache, so those are
-    added as well.
-    """
-    usage = message.usage
-    return (
-        usage.input_tokens
-        + (usage.cache_creation_input_tokens or 0)
-        + (usage.cache_read_input_tokens or 0)
-        + usage.output_tokens
-    )
-
-
-def summarize_conversation(
-    client: anthropic.Anthropic, messages: list[BetaMessageParam]
-) -> None:
-    """Replace the conversation with a summary that Claude writes.
-
-    The request sends the conversation with the same system prompt and tools,
-    and Claude answers with one compaction block instead of a reply. The block
-    then goes first, in place of every message it summarizes. Images and
-    documents do not survive a summary, so the returns policy is sent again
-    with the next message of the customer.
-
-    The request starts like the conversation's own requests, so it reads the
-    conversation from the cache instead of paying for all of it again.
-
-    The request is streamed, so the timeout measures silence while Claude
-    reads a long conversation. When Claude writes no summary, the
-    conversation stays as it was and ConversationNotSummarized says why.
-    """
-    started = time.perf_counter()
-    with client.beta.messages.stream(
-        model=MODEL,
-        max_tokens=MAX_TOKENS,
-        system=SYSTEM_PROMPT,
-        messages=messages,
-        tools=TOOLS,
-        cache_control=CACHE_CONTROL,
-        compaction={"type": "summarize", "instructions": COMPACTION_INSTRUCTIONS},
-        betas=[COMPACTION_BETA],
-    ) as stream:
-        message = stream.get_final_message()
-    log_usage("Summary", message, started)
-    if message.stop_reason == "max_tokens":
-        raise ConversationNotSummarized(
-            f"The summary was cut off: it reached the limit of {MAX_TOKENS} tokens."
-        )
-    if message.stop_reason != "compaction":
-        raise ConversationNotSummarized(
-            f"Claude did not write a summary (stop_reason: {message.stop_reason})."
-        )
-    messages[:] = [{"role": "assistant", "content": message.content}]
-
-
 def content_to_send_back(message: BetaMessage) -> list[BetaContentBlock]:
     """The blocks of a reply as the API expects them back in the conversation.
 
@@ -326,73 +199,6 @@ def tool_failed_message(name: str) -> str:
     )
 
 
-def write_ticket(client: anthropic.Anthropic, turns: Sequence[Turn]) -> Ticket:
-    """Ask Claude to fill in the ticket of a conversation, and check it.
-
-    Claude gets every message of the customer and its reply, in order. They
-    come from Helpdeskly's own record of the conversation, never from a
-    summary, so the ticket covers the whole conversation.
-
-    The API makes Claude's answer follow the ticket's JSON schema, except when
-    Claude declines or runs out of tokens, so the stop reason is checked first.
-    Pydantic then checks the answer again, including the rules the SDK moved
-    into the field descriptions instead of sending them, such as the language
-    code pattern. Any of these problems raises TicketNotFiled.
-
-    The request is not streamed. When a fallback model takes over a request
-    that is not streamed, the API leaves out what the declining model had
-    written, so the text of the response is the fallback model's whole answer.
-
-    The request does not use the cache. Almost all of it is the conversation,
-    which no other ticket shares, so it would be written to the cache and
-    never read back.
-    """
-    conversation = "\n\n".join(
-        f"<customer_message>\n{turn.question}\n</customer_message>\n\n"
-        f"<reply>\n{turn.reply}\n</reply>"
-        for turn in turns
-    )
-    started = time.perf_counter()
-    message = client.beta.messages.create(
-        model=MODEL,
-        max_tokens=MAX_TOKENS,
-        system=TICKET_SYSTEM_PROMPT,
-        messages=[{"role": "user", "content": conversation}],
-        output_config={"effort": TICKET_EFFORT, "format": TICKET_FORMAT},
-        fallbacks="default",
-        betas=[FALLBACK_BETA],
-    )
-    log_usage("Ticket", message, started)
-    if message.stop_reason == "max_tokens":
-        raise TicketNotFiled(
-            f"The ticket was cut off: it reached the limit of {MAX_TOKENS} tokens."
-        )
-    if message.stop_reason != "end_turn":
-        raise TicketNotFiled(
-            f"Claude did not finish the ticket (stop_reason: {message.stop_reason})."
-        )
-    try:
-        return Ticket.model_validate_json(reply_text(message))
-    except pydantic.ValidationError as error:
-        raise TicketNotFiled(
-            f"The ticket Claude wrote is not valid: {validation_problems(error)}."
-        ) from error
-
-
-def validation_problems(error: pydantic.ValidationError) -> str:
-    """Say in a few words which fields of the ticket failed, and why."""
-    return "; ".join(
-        f"{'.'.join(str(part) for part in problem['loc']) or 'ticket'}: "
-        f"{problem['msg']}"
-        for problem in error.errors(include_url=False)
-    )
-
-
-def reply_text(message: BetaMessage) -> str:
-    """Join the text blocks of a response, skipping thinking and fallback blocks."""
-    return "".join(block.text for block in message.content if block.type == "text")
-
-
 def reply_with_sources(message: BetaMessage) -> str:
     """The reply for the customer, with the passages of the documents it cites.
 
@@ -429,10 +235,13 @@ def requested_tools(message: BetaMessage) -> list[str]:
     return [block.name for block in message.content if block.type == "tool_use"]
 
 
-def answered_by_fallback(message: BetaMessage) -> bool:
-    """Tell whether a fallback model, not the requested one, wrote the reply."""
-    fallback_ran = any(
-        iteration.type == "fallback_message"
-        for iteration in message.usage.iterations or []
-    )
-    return fallback_ran and message.stop_reason != "refusal"
+def explain_unfinished_reply(message: BetaMessage) -> str:
+    """Say in one line why Claude's reply is not complete."""
+    if message.stop_reason == "tool_use":
+        return (
+            f"Claude still asked to run {', '.join(requested_tools(message))} "
+            f"after {MAX_TOOL_ROUNDS} rounds of tools, so Helpdeskly stopped."
+        )
+    if message.stop_reason == "max_tokens":
+        return f"Reply cut off: it reached the limit of {MAX_TOKENS} tokens."
+    return f"Claude stopped without finishing (stop_reason: {message.stop_reason})."
