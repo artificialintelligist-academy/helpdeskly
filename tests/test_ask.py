@@ -1,4 +1,5 @@
 import json
+import logging
 from contextlib import closing
 
 import anthropic
@@ -7,7 +8,7 @@ import pytest
 
 from helpdeskly import main, storage
 from helpdeskly.support import SYSTEM_PROMPT, make_client
-from helpdeskly.tools import TOOLS, find_order
+from helpdeskly.tools import TOOLS, find_order, track_shipment
 
 TEST_KEY = "sk-ant-a••••••••••••••••••••••"
 QUESTION = "Where is my order 1042?"
@@ -186,6 +187,10 @@ def find_order_call(tool_use_id, order_number, email="lucia.martin@example.com")
     }
 
 
+def track_shipment_call(tool_use_id, order_number):
+    return {**find_order_call(tool_use_id, order_number), "name": "track_shipment"}
+
+
 def order_1042_result(tool_use_id):
     with closing(storage.connect()) as conn:
         content = find_order(conn, 1042, "lucia.martin@example.com")
@@ -249,6 +254,51 @@ def test_ask_answers_every_tool_call_of_a_reply_in_one_message(api_key):
             },
         ],
     }
+
+
+def test_ask_tells_claude_when_a_tool_fails_and_logs_why(api_key, capsys, caplog):
+    main(["seed"])
+    capsys.readouterr()
+    with closing(storage.connect()) as conn, conn:
+        conn.execute(
+            "UPDATE shipments SET shipped_on = '09/12/2026' WHERE order_number = 1042"
+        )
+    requests = []
+    two_calls = [
+        track_shipment_call("toolu_01A", 1042),
+        track_shipment_call("toolu_01B", 1043),
+    ]
+    tool_calls = claude_response(two_calls, stop_reason="tool_use")
+    answer = claude_response([{"type": "text", "text": ORDER_ANSWER}])
+    client = fake_client([tool_calls, answer], requests)
+
+    exit_code = main(["ask", QUESTION], client=client)
+
+    assert exit_code == 0
+    assert capsys.readouterr().out == ORDER_ANSWER + "\n"
+    with closing(storage.connect()) as conn:
+        order_1043 = track_shipment(conn, 1043, "lucia.martin@example.com")
+    assert json.loads(requests[1].content)["messages"][2] == {
+        "role": "user",
+        "content": [
+            {
+                "type": "tool_result",
+                "tool_use_id": "toolu_01A",
+                "content": (
+                    "track_shipment could not run because of a problem in the "
+                    "shop's systems. The problem is not the order number or the "
+                    "email, so do not ask the customer for them again, and do not "
+                    "call track_shipment again in this conversation."
+                ),
+                "is_error": True,
+            },
+            {"type": "tool_result", "tool_use_id": "toolu_01B", "content": order_1043},
+        ],
+    }
+    [record] = caplog.records
+    assert record.levelno == logging.ERROR
+    assert record.getMessage() == "Tool track_shipment failed"
+    assert str(record.exc_info[1]) == "Invalid isoformat string: '09/12/2026'"
 
 
 def test_ask_drops_what_the_declining_model_left_before_a_fallback(api_key):

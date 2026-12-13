@@ -3,15 +3,13 @@ from contextlib import closing
 from datetime import date
 
 from helpdeskly import main, storage
-from helpdeskly.tools import TOOLS, check_return, run_tool
+from helpdeskly.tools import TOOL_FUNCTIONS, TOOLS, check_return, run_tool
 
 
-def test_claude_gets_exactly_these_strict_tools():
-    assert [tool["name"] for tool in TOOLS] == [
-        "find_order",
-        "track_shipment",
-        "check_return",
-    ]
+def test_claude_gets_exactly_these_strict_tools_and_each_one_runs():
+    names = ["find_order", "track_shipment", "check_return"]
+    assert [tool["name"] for tool in TOOLS] == names
+    assert list(TOOL_FUNCTIONS) == names
     assert all(tool["strict"] for tool in TOOLS)
     assert all(not tool["input_schema"]["additionalProperties"] for tool in TOOLS)
 
