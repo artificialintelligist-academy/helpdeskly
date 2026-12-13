@@ -6,7 +6,7 @@ from collections.abc import Iterable
 from datetime import date
 from pathlib import Path
 
-from helpdeskly.orders import Order, OrderLine, OrderStatus, normalize_email
+from helpdeskly.orders import Order, OrderLine, OrderStatus, Shipment, normalize_email
 
 DB_VARIABLE = "HELPDESKLY_DB"
 DEFAULT_DB_PATH = Path.home() / ".helpdeskly" / "helpdeskly.db"
@@ -27,6 +27,14 @@ CREATE TABLE IF NOT EXISTS order_lines (
     quantity INTEGER NOT NULL CHECK (quantity > 0),
     unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents >= 0),
     PRIMARY KEY (order_number, position)
+);
+
+CREATE TABLE IF NOT EXISTS shipments (
+    order_number INTEGER PRIMARY KEY REFERENCES orders (number),
+    carrier TEXT NOT NULL,
+    tracking_number TEXT NOT NULL,
+    shipped_on TEXT NOT NULL,
+    delivered_on TEXT CHECK (delivered_on IS NULL OR delivered_on >= shipped_on)
 );
 """
 
@@ -53,7 +61,7 @@ def connect() -> sqlite3.Connection:
 
 
 def add_orders(conn: sqlite3.Connection, orders: Iterable[Order]) -> None:
-    """Save the orders and their lines, all of them or none."""
+    """Save the orders with their lines and shipments, all of them or none."""
     with conn:
         for order in orders:
             conn.execute(
@@ -81,10 +89,27 @@ def add_orders(conn: sqlite3.Connection, orders: Iterable[Order]) -> None:
                     for position, line in enumerate(order.lines, start=1)
                 ],
             )
+            if order.shipment is not None:
+                conn.execute(
+                    "INSERT INTO shipments "
+                    "(order_number, carrier, tracking_number, shipped_on, delivered_on) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (
+                        order.number,
+                        order.shipment.carrier,
+                        order.shipment.tracking_number,
+                        order.shipment.shipped_on.isoformat(),
+                        (
+                            order.shipment.delivered_on.isoformat()
+                            if order.shipment.delivered_on
+                            else None
+                        ),
+                    ),
+                )
 
 
 def get_order(conn: sqlite3.Connection, number: int) -> Order | None:
-    """Read one order with its lines, in the order they were bought."""
+    """Read one order, its shipment and its lines in the order they were bought."""
     row = conn.execute("SELECT * FROM orders WHERE number = ?", (number,)).fetchone()
     if row is None:
         return None
@@ -93,6 +118,9 @@ def get_order(conn: sqlite3.Connection, number: int) -> Order | None:
         "WHERE order_number = ? ORDER BY position",
         (number,),
     )
+    shipment_row = conn.execute(
+        "SELECT * FROM shipments WHERE order_number = ?", (number,)
+    ).fetchone()
     return Order(
         number=row["number"],
         email=row["email"],
@@ -105,6 +133,20 @@ def get_order(conn: sqlite3.Connection, number: int) -> Order | None:
                 unit_price_cents=line["unit_price_cents"],
             )
             for line in lines
+        ),
+        shipment=_shipment_from_row(shipment_row),
+    )
+
+
+def _shipment_from_row(row: sqlite3.Row | None) -> Shipment | None:
+    if row is None:
+        return None
+    return Shipment(
+        carrier=row["carrier"],
+        tracking_number=row["tracking_number"],
+        shipped_on=date.fromisoformat(row["shipped_on"]),
+        delivered_on=(
+            date.fromisoformat(row["delivered_on"]) if row["delivered_on"] else None
         ),
     )
 

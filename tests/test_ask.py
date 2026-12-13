@@ -7,7 +7,7 @@ import pytest
 
 from helpdeskly import main, storage
 from helpdeskly.support import SYSTEM_PROMPT, make_client
-from helpdeskly.tools import FIND_ORDER_TOOL, find_order
+from helpdeskly.tools import TOOLS, find_order
 
 TEST_KEY = "sk-ant-a••••••••••••••••••••••"
 QUESTION = "Where is my order 1042?"
@@ -144,7 +144,7 @@ def test_ask_sends_the_question_with_the_shop_instructions(api_key):
         "max_tokens": 16000,
         "system": SYSTEM_PROMPT,
         "messages": [{"role": "user", "content": QUESTION}],
-        "tools": [FIND_ORDER_TOOL],
+        "tools": TOOLS,
         "fallbacks": "default",
         "stream": True,
     }
@@ -222,7 +222,7 @@ def test_ask_runs_the_tool_and_sends_the_result_back(api_key, capsys):
             },
             {"role": "user", "content": [order_1042_result("toolu_01A")]},
         ],
-        "tools": [FIND_ORDER_TOOL],
+        "tools": TOOLS,
         "fallbacks": "default",
         "stream": True,
     }

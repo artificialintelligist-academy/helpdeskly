@@ -3,7 +3,7 @@ from datetime import date
 from pathlib import Path
 
 from helpdeskly import main, storage
-from helpdeskly.orders import OrderLine, OrderStatus
+from helpdeskly.orders import OrderLine, OrderStatus, Shipment
 
 
 def test_seed_adds_the_test_orders(database, capsys):
@@ -44,6 +44,21 @@ def test_get_order_returns_its_lines_in_order_and_its_total():
         OrderLine("Manual coffee grinder", 1, 3450),
     )
     assert order.total_cents == 5230
+
+
+def test_get_order_returns_its_shipment():
+    main(["seed"])
+
+    with closing(storage.connect()) as conn:
+        order = storage.get_order(conn, 1043)
+
+    assert order is not None
+    assert order.shipment == Shipment(
+        "Northline Express",
+        "NLX0381774",
+        shipped_on=date(2026, 11, 21),
+        delivered_on=date(2026, 11, 24),
+    )
 
 
 def test_get_order_returns_none_for_an_unknown_number():
