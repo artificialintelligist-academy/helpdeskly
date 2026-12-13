@@ -176,7 +176,9 @@ def test_ask_sends_the_question_with_the_shop_instructions(api_key):
 
     assert len(requests) == 2
     assert requests[0].url == "https://api.anthropic.com/v1/messages"
-    assert requests[0].headers["anthropic-beta"] == "server-side-fallback-2026-07-01"
+    assert requests[0].headers["anthropic-beta"] == (
+        "server-side-fallback-2026-07-01,compact-2026-09-04"
+    )
     assert requests[0].extensions["timeout"] == {
         "connect": 5,
         "read": 60,
@@ -784,11 +786,11 @@ def test_ask_does_not_call_claude_without_a_key(monkeypatch, capsys):
     assert capsys.readouterr().err.startswith("ANTHROPIC_API_KEY: missing\n")
 
 
-def test_the_commands_are_doctor_ask_seed_and_tickets(capsys):
+def test_the_commands_are_doctor_ask_chat_seed_and_tickets(capsys):
     with pytest.raises(SystemExit):
         main(["--help"])
 
-    assert "{doctor,ask,seed,tickets}" in capsys.readouterr().out
+    assert "{doctor,ask,chat,seed,tickets}" in capsys.readouterr().out
 
 
 FILE_ID = "file_011HelpdesklyInvoice"

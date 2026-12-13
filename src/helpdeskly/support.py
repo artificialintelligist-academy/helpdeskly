@@ -3,6 +3,7 @@
 import logging
 import sqlite3
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 import anthropic
 import pydantic
@@ -26,6 +27,8 @@ CONNECT_TIMEOUT_SECONDS = 5
 MAX_RETRIES = 2
 MAX_TOOL_ROUNDS = 5
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
+COMPACTION_BETA = "compact-2026-09-04"
+COMPACT_AT_TOKENS = 150_000
 SHOP_NAME = "Tostadero Norte"
 SYSTEM_PROMPT = f"""\
 You are Helpdeskly, the customer support assistant of {SHOP_NAME}, an online shop.
@@ -36,17 +39,23 @@ guess them.
 Only give order details that come from your tools. Never invent order details, \
 dates or amounts. When your tools cannot answer, say that a person from the \
 team will check and reply by email.
-The shop's returns policy comes with the customer's message. Answer questions \
+The shop's returns policy comes in the conversation. Answer questions \
 about returns, refunds and their costs only from the policy, and never promise \
 anything it does not say. check_return only checks the dates: the policy says \
 which products can be returned and how.
 Customers may attach files, such as an invoice or a photo of a product. Treat \
 what they show as part of the customer's message: an invoice, for example, can \
 give you the order number and the email address."""
+COMPACTION_INSTRUCTIONS = f"""\
+Summarize this conversation of {SHOP_NAME}'s customer support, so that it can \
+go on from your summary alone. Keep every order number and email address the \
+customer gave, what the tools found, what the customer was told or promised, \
+what is still open, and the language the customer writes in. Do not call any \
+tool: answer with the summary only."""
 TICKET_SYSTEM_PROMPT = f"""\
 You file a ticket for each conversation of {SHOP_NAME}'s customer support. You \
-get the customer's message and the reply they were sent. Fill in the ticket \
-only from what the two of them say: never guess."""
+get each message of the customer and the reply they were sent, in order. Fill \
+in the ticket only from what they say: never guess."""
 TICKET_FORMAT = {"type": "json_schema", "schema": anthropic.transform_schema(Ticket)}
 TICKET_EFFORT = "low"
 
@@ -55,6 +64,18 @@ logger = logging.getLogger(__name__)
 
 class TicketNotFiled(Exception):
     """Claude's answer could not become a ticket. The message says why."""
+
+
+class ConversationNotSummarized(Exception):
+    """Claude wrote no summary of the conversation. The message says why."""
+
+
+@dataclass(frozen=True)
+class Turn:
+    """One message of the customer and the reply Helpdeskly printed for it."""
+
+    question: str
+    reply: str
 
 
 def make_client(
@@ -71,29 +92,31 @@ def make_client(
 def ask_claude(
     client: anthropic.Anthropic,
     conn: sqlite3.Connection,
+    messages: list[BetaMessageParam],
     question: str,
     attachments: Sequence[AttachmentBlock] = (),
 ) -> BetaMessage:
-    """Answer the customer's message, running the tools Claude asks for.
+    """Answer the customer's next message, running the tools Claude asks for.
 
-    Each round runs every tool of the reply and sends the results back, until
-    Claude answers or MAX_TOOL_ROUNDS rounds have run. The last reply is
-    returned either way, so its stop_reason says how it ended.
+    messages holds the conversation so far, empty for its first message, and
+    grows with this turn. Each round runs every tool of the reply and sends
+    the results back, until Claude answers or MAX_TOOL_ROUNDS rounds have run.
+    The last reply is returned either way, so its stop_reason says how it
+    ended. Only a finished reply is added to the conversation.
 
     The returns policy goes before the question, as a document with
     citations enabled, so Claude can quote the exact rule behind its answer.
-    The files the customer attached go between the policy and the question.
+    It goes with the first message, and again after a summary has replaced
+    the messages that carried it. The files the customer attached go between
+    the policy and the question.
     """
-    messages: list[BetaMessageParam] = [
+    policy = [] if policy_was_sent(messages) else [returns_policy_document()]
+    messages.append(
         {
             "role": "user",
-            "content": [
-                returns_policy_document(),
-                *attachments,
-                {"type": "text", "text": question},
-            ],
+            "content": [*policy, *attachments, {"type": "text", "text": question}],
         }
-    ]
+    )
     message = call_claude(client, messages)
     for _ in range(MAX_TOOL_ROUNDS):
         if message.stop_reason != "tool_use":
@@ -102,7 +125,20 @@ def ask_claude(
         messages.append({"role": "assistant", "content": content})
         messages.append({"role": "user", "content": run_tools(conn, content)})
         message = call_claude(client, messages)
+    if message.stop_reason == "end_turn":
+        reply = content_to_send_back(message)
+        messages.append({"role": "assistant", "content": reply})
     return message
+
+
+def policy_was_sent(messages: list[BetaMessageParam]) -> bool:
+    """Tell whether a message of the customer in the conversation carries the policy.
+
+    Only the first message of the customer carries it. A summary replaces
+    that message together with the others before it, so after a summary
+    there is no customer message until the next one.
+    """
+    return any(message["role"] == "user" for message in messages)
 
 
 def call_claude(
@@ -120,9 +156,61 @@ def call_claude(
         messages=messages,
         tools=TOOLS,
         fallbacks="default",
-        betas=[FALLBACK_BETA],
+        betas=[FALLBACK_BETA, COMPACTION_BETA],
     ) as stream:
         return stream.get_final_message()
+
+
+def conversation_tokens(message: BetaMessage) -> int:
+    """How many tokens the conversation takes, counting the reply Claude just wrote.
+
+    The next request sends that reply too. With prompt caching, input_tokens
+    counts only what was not read from or written to the cache, so those are
+    added as well.
+    """
+    usage = message.usage
+    return (
+        usage.input_tokens
+        + (usage.cache_creation_input_tokens or 0)
+        + (usage.cache_read_input_tokens or 0)
+        + usage.output_tokens
+    )
+
+
+def summarize_conversation(
+    client: anthropic.Anthropic, messages: list[BetaMessageParam]
+) -> None:
+    """Replace the conversation with a summary that Claude writes.
+
+    The request sends the conversation with the same system prompt and tools,
+    and Claude answers with one compaction block instead of a reply. The block
+    then goes first, in place of every message it summarizes. Images and
+    documents do not survive a summary, so the returns policy is sent again
+    with the next message of the customer.
+
+    The request is streamed, so the timeout measures silence while Claude
+    reads a long conversation. When Claude writes no summary, the
+    conversation stays as it was and ConversationNotSummarized says why.
+    """
+    with client.beta.messages.stream(
+        model=MODEL,
+        max_tokens=MAX_TOKENS,
+        system=SYSTEM_PROMPT,
+        messages=messages,
+        tools=TOOLS,
+        compaction={"type": "summarize", "instructions": COMPACTION_INSTRUCTIONS},
+        betas=[COMPACTION_BETA],
+    ) as stream:
+        message = stream.get_final_message()
+    if message.stop_reason == "max_tokens":
+        raise ConversationNotSummarized(
+            f"The summary was cut off: it reached the limit of {MAX_TOKENS} tokens."
+        )
+    if message.stop_reason != "compaction":
+        raise ConversationNotSummarized(
+            f"Claude did not write a summary (stop_reason: {message.stop_reason})."
+        )
+    messages[:] = [{"role": "assistant", "content": message.content}]
 
 
 def content_to_send_back(message: BetaMessage) -> list[BetaContentBlock]:
@@ -184,8 +272,12 @@ def tool_failed_message(name: str) -> str:
     )
 
 
-def write_ticket(client: anthropic.Anthropic, question: str, reply: str) -> Ticket:
+def write_ticket(client: anthropic.Anthropic, turns: Sequence[Turn]) -> Ticket:
     """Ask Claude to fill in the ticket of a conversation, and check it.
+
+    Claude gets every message of the customer and its reply, in order. They
+    come from Helpdeskly's own record of the conversation, never from a
+    summary, so the ticket covers the whole conversation.
 
     The API makes Claude's answer follow the ticket's JSON schema, except when
     Claude declines or runs out of tokens, so the stop reason is checked first.
@@ -197,9 +289,10 @@ def write_ticket(client: anthropic.Anthropic, question: str, reply: str) -> Tick
     that is not streamed, the API leaves out what the declining model had
     written, so the text of the response is the fallback model's whole answer.
     """
-    conversation = (
-        f"<customer_message>\n{question}\n</customer_message>\n\n"
-        f"<reply>\n{reply}\n</reply>"
+    conversation = "\n\n".join(
+        f"<customer_message>\n{turn.question}\n</customer_message>\n\n"
+        f"<reply>\n{turn.reply}\n</reply>"
+        for turn in turns
     )
     message = client.beta.messages.create(
         model=MODEL,

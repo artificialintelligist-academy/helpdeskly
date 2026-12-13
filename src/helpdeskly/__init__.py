@@ -2,13 +2,14 @@
 
 import argparse
 import os
+import sqlite3
 import sys
 from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
 
 import anthropic
-from anthropic.types.beta import BetaMessage
+from anthropic.types.beta import BetaMessage, BetaMessageParam
 
 from helpdeskly import storage
 from helpdeskly.attachments import (
@@ -18,20 +19,27 @@ from helpdeskly.attachments import (
 )
 from helpdeskly.seed import add_test_orders
 from helpdeskly.support import (
+    COMPACT_AT_TOKENS,
     MAX_TOKENS,
     MAX_TOOL_ROUNDS,
     TIMEOUT_SECONDS,
+    ConversationNotSummarized,
     TicketNotFiled,
+    Turn,
     answered_by_fallback,
     ask_claude,
+    conversation_tokens,
     make_client,
     reply_text,
     reply_with_sources,
     requested_tools,
+    summarize_conversation,
     write_ticket,
 )
 
 API_KEY_VARIABLE = "ANTHROPIC_API_KEY"
+EXIT_WORD = "exit"
+PROMPT = "> "
 
 
 def api_key_is_set() -> bool:
@@ -128,27 +136,120 @@ def ask(
     with closing(storage.connect()) as conn:
         try:
             with uploaded_attachments(client, attachments) as files:
-                message = ask_claude(client, conn, question, files)
+                message = ask_claude(client, conn, [], question, files)
         except (anthropic.APIStatusError, anthropic.APIConnectionError) as error:
             print(explain_api_error(error), file=sys.stderr)
             return 1
-        text = reply_text(message)
-        if text:
-            print(reply_with_sources(message))
-        if answered_by_fallback(message):
-            print(f"Answered by the fallback model {message.model}.", file=sys.stderr)
-        if message.stop_reason != "end_turn":
-            print(explain_unfinished_reply(message), file=sys.stderr)
+        if not show_reply(message):
             return 1
+        return file_ticket(client, conn, [Turn(question, reply_text(message))])
+
+
+def chat(client: anthropic.Anthropic | None) -> int:
+    """Hold a conversation with a customer until they write exit or press Ctrl+D.
+
+    Claude gets the whole conversation with every message. When it has grown
+    past COMPACT_AT_TOKENS, Helpdeskly asks Claude to summarize it before it
+    answers the next message, so the conversation never outgrows the context
+    window. If a reply fails or is not complete, the chat ends with code 1.
+    Either way, the turns answered so far get one ticket.
+    """
+    if not api_key_is_set():
+        return 1
+    client = client or make_client()
+    print(f"Write {EXIT_WORD} or press Ctrl+D to end the chat.", file=sys.stderr)
+    messages: list[BetaMessageParam] = []
+    turns: list[Turn] = []
+    tokens = 0
+    exit_code = 0
+    with closing(storage.connect()) as conn:
+        while (question := read_customer_message()) is not None:
+            if tokens > COMPACT_AT_TOKENS:
+                summarize(client, messages)
+            try:
+                message = ask_claude(client, conn, messages, question)
+            except (anthropic.APIStatusError, anthropic.APIConnectionError) as error:
+                print(explain_api_error(error), file=sys.stderr)
+                exit_code = 1
+                break
+            if not show_reply(message):
+                exit_code = 1
+                break
+            turns.append(Turn(question, reply_text(message)))
+            tokens = conversation_tokens(message)
+        if not turns:
+            return exit_code
+        return file_ticket(client, conn, turns) or exit_code
+
+
+def read_customer_message() -> str | None:
+    """Wait for the customer's next message, or None when they end the chat."""
+    while True:
         try:
-            ticket = write_ticket(client, question, text)
-        except (anthropic.APIStatusError, anthropic.APIConnectionError) as error:
-            print(f"No ticket filed. {explain_api_error(error)}", file=sys.stderr)
-            return 1
-        except TicketNotFiled as error:
-            print(f"No ticket filed. {error}", file=sys.stderr)
-            return 1
-        storage.add_ticket(conn, question, text, ticket)
+            message = input(PROMPT).strip()
+        except EOFError:
+            print()
+            return None
+        if message.lower() == EXIT_WORD:
+            return None
+        if message:
+            return message
+
+
+def summarize(client: anthropic.Anthropic, messages: list[BetaMessageParam]) -> None:
+    """Summarize the conversation, or keep it whole and say why not.
+
+    A summary that fails does not end the chat: the conversation still fits
+    the context window, and Helpdeskly tries again after the next message.
+    """
+    try:
+        summarize_conversation(client, messages)
+    except (anthropic.APIStatusError, anthropic.APIConnectionError) as error:
+        reason = explain_api_error(error)
+    except ConversationNotSummarized as error:
+        reason = str(error)
+    else:
+        print(
+            f"Summarized the conversation: it had grown past {COMPACT_AT_TOKENS} "
+            "tokens.",
+            file=sys.stderr,
+        )
+        return
+    print(f"Conversation not summarized. {reason}", file=sys.stderr)
+
+
+def show_reply(message: BetaMessage) -> bool:
+    """Print Claude's reply and tell whether it is complete, warning when it is not."""
+    if reply_text(message):
+        print(reply_with_sources(message))
+    if answered_by_fallback(message):
+        print(f"Answered by the fallback model {message.model}.", file=sys.stderr)
+    if message.stop_reason != "end_turn":
+        print(explain_unfinished_reply(message), file=sys.stderr)
+        return False
+    return True
+
+
+def file_ticket(
+    client: anthropic.Anthropic, conn: sqlite3.Connection, turns: Sequence[Turn]
+) -> int:
+    """File one ticket for the conversation and return the exit code.
+
+    When the ticket cannot be filed, Helpdeskly says why on the error output.
+    The ticket keeps the customer's messages and the replies, each set
+    separated by blank lines.
+    """
+    try:
+        ticket = write_ticket(client, turns)
+    except (anthropic.APIStatusError, anthropic.APIConnectionError) as error:
+        print(f"No ticket filed. {explain_api_error(error)}", file=sys.stderr)
+        return 1
+    except TicketNotFiled as error:
+        print(f"No ticket filed. {error}", file=sys.stderr)
+        return 1
+    questions = "\n\n".join(turn.question for turn in turns)
+    replies = "\n\n".join(turn.reply for turn in turns)
+    storage.add_ticket(conn, questions, replies, ticket)
     return 0
 
 
@@ -198,11 +299,14 @@ def main(
             "Repeat it to attach more files"
         ),
     )
+    commands.add_parser("chat", help="hold a conversation with a customer")
     commands.add_parser("seed", help="load the test shop's orders")
     commands.add_parser("tickets", help="count the tickets filed so far")
     args = parser.parse_args(argv)
     if args.command == "ask":
         return ask(args.question, args.attach, client)
+    if args.command == "chat":
+        return chat(client)
     if args.command == "seed":
         return seed()
     if args.command == "tickets":
