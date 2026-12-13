@@ -19,6 +19,7 @@ from helpdeskly.support import (
     ask_claude,
     make_client,
     reply_text,
+    reply_with_sources,
     requested_tools,
     write_ticket,
 )
@@ -116,7 +117,7 @@ def ask(question: str, client: anthropic.Anthropic | None) -> int:
             return 1
         text = reply_text(message)
         if text:
-            print(text)
+            print(reply_with_sources(message))
         if answered_by_fallback(message):
             print(f"Answered by the fallback model {message.model}.", file=sys.stderr)
         if message.stop_reason != "end_turn":

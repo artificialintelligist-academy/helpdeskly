@@ -79,8 +79,10 @@ CHECK_RETURN_TOOL: BetaToolParam = {
         "(that day has passed), not_delivered (the order has not arrived yet, so "
         "there is no last day) or cancelled (there is nothing to return). It "
         "says that no order matches when the number is unknown or the email "
-        "does not belong to that order. It only checks: it does not start a "
-        "return or give any money back."
+        "does not belong to that order. It only checks the dates: it does not "
+        "know whether the products were opened or damaged, and it does not start "
+        "a return or give any money back. The returns policy says which products "
+        "can be returned."
     ),
     "input_schema": ORDER_INPUT_SCHEMA,
     "strict": True,

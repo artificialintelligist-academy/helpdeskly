@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and asks a person before it gives any money back.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers one customer message with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. After each answer it files a ticket for the conversation, so the shop can count what its customers ask about.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers one customer message with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy with every message and quotes the exact rules behind its answer. After each answer it files a ticket for the conversation, so the shop can count what its customers ask about.
 
 ## Run it
 
@@ -42,7 +42,7 @@ You need [uv](https://docs.astral.sh/uv/). It installs the right Python version 
 
 Helpdeskly works in rounds, which is what makes it an agent rather than a single call:
 
-1. It sends the customer's message to Claude, together with the tools it can use.
+1. It sends the customer's message to Claude, together with the shop's returns policy and the tools it can use.
 2. If Claude asks for tools, Helpdeskly runs every one of them and sends all the results back in one message.
 3. It repeats step 2 until Claude answers the customer.
 
@@ -106,6 +106,18 @@ Both parcels travel with Northline Express, a made-up carrier.
 ## Returns
 
 An order can be returned up to 30 days after it was delivered, counting days in the shop's time zone, Europe/Madrid. Helpdeskly works the date out in code and gives Claude the answer, so Claude never has to count days itself. It only checks: starting a return and giving money back come later in the course.
+
+The rest of the rules, such as which products can go back and who pays for sending them, are in the shop's returns policy, [`returns_policy.md`](src/helpdeskly/returns_policy.md). Helpdeskly sends it to Claude with every customer message as a document with [citations](https://platform.claude.com/docs/en/build-with-claude/citations) turned on, so each claim about the policy comes with the exact sentences it is based on. The reply marks them with numbers and lists them at the end:
+
+```text
+Sorry, opened coffee cannot be returned[1]. A sealed bag can go back[2].
+
+Sources:
+[1] Tostadero Norte returns policy: "For reasons of hygiene, we cannot take back coffee once its bag has been opened."
+[2] Tostadero Norte returns policy: "Coffee can only be returned in its unopened bag, with the seal intact."
+```
+
+The return window in the policy is not written in the file: it is filled in from the same rule that Helpdeskly uses to check the dates, so the two can never disagree. The ticket stores the reply without the sources.
 
 ## When the API fails
 
