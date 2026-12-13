@@ -346,8 +346,8 @@ def test_ask_does_not_call_claude_without_a_key(monkeypatch, capsys):
     assert capsys.readouterr().err.startswith("ANTHROPIC_API_KEY: missing\n")
 
 
-def test_the_commands_are_doctor_and_ask(capsys):
+def test_the_commands_are_doctor_ask_and_seed(capsys):
     with pytest.raises(SystemExit):
         main(["--help"])
 
-    assert "{doctor,ask}" in capsys.readouterr().out
+    assert "{doctor,ask,seed}" in capsys.readouterr().out

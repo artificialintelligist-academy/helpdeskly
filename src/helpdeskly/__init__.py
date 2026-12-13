@@ -3,9 +3,12 @@
 import argparse
 import os
 import sys
+from contextlib import closing
 
 import anthropic
 
+from helpdeskly import storage
+from helpdeskly.seed import add_test_orders
 from helpdeskly.support import (
     MAX_TOKENS,
     TIMEOUT_SECONDS,
@@ -37,6 +40,17 @@ def doctor() -> int:
         return 1
     api_key = os.environ[API_KEY_VARIABLE]
     print(f"{API_KEY_VARIABLE}: set ({len(api_key)} characters)")
+    return 0
+
+
+def seed() -> int:
+    """Load the test shop's orders into an empty database."""
+    with closing(storage.connect()) as conn:
+        added = add_test_orders(conn)
+    if added:
+        print(f"Added {added} test orders to {storage.db_path()}.")
+    else:
+        print(f"{storage.db_path()} already has orders, nothing to add.")
     return 0
 
 
@@ -113,7 +127,10 @@ def main(
     commands.add_parser("doctor", help="check that Helpdeskly is configured")
     ask_command = commands.add_parser("ask", help="answer one customer message")
     ask_command.add_argument("question", help="the customer's message")
+    commands.add_parser("seed", help="load the test shop's orders")
     args = parser.parse_args(argv)
     if args.command == "ask":
         return ask(args.question, client)
+    if args.command == "seed":
+        return seed()
     return doctor()
