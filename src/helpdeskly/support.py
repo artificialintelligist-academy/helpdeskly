@@ -1,5 +1,6 @@
 """Answer a customer of the shop with Claude, running the tools it asks for."""
 
+import logging
 import sqlite3
 
 import anthropic
@@ -8,6 +9,7 @@ from anthropic.types.beta import (
     BetaMessage,
     BetaMessageParam,
     BetaToolResultBlockParam,
+    BetaToolUseBlock,
 )
 
 from helpdeskly.tools import TOOLS, run_tool
@@ -29,6 +31,8 @@ guess them.
 Only give order details that come from your tools. Never invent order details, \
 dates or amounts. When your tools cannot answer, say that a person from the \
 team will check and reply by email."""
+
+logger = logging.getLogger(__name__)
 
 
 def make_client(
@@ -107,14 +111,39 @@ def run_tools(
 ) -> list[BetaToolResultBlockParam]:
     """Run every tool call of a reply and answer each one, all in one message."""
     return [
-        {
-            "type": "tool_result",
-            "tool_use_id": block.id,
-            "content": run_tool(conn, block.name, block.input),
-        }
-        for block in content
-        if block.type == "tool_use"
+        answer_tool_call(conn, block) for block in content if block.type == "tool_use"
     ]
+
+
+def answer_tool_call(
+    conn: sqlite3.Connection, call: BetaToolUseBlock
+) -> BetaToolResultBlockParam:
+    """Run one tool call and answer it, even when the tool fails.
+
+    A failing tool must not end the conversation. Claude gets an error result
+    that says what it can and cannot do next, and the details of the failure go
+    to the log for the shop's team, never to Claude or the customer.
+    """
+    try:
+        content = run_tool(conn, call.name, call.input)
+    except Exception:
+        logger.exception("Tool %s failed", call.name)
+        return {
+            "type": "tool_result",
+            "tool_use_id": call.id,
+            "content": tool_failed_message(call.name),
+            "is_error": True,
+        }
+    return {"type": "tool_result", "tool_use_id": call.id, "content": content}
+
+
+def tool_failed_message(name: str) -> str:
+    """Tell Claude that a tool failed on the shop's side, and what not to do next."""
+    return (
+        f"{name} could not run because of a problem in the shop's systems. The "
+        "problem is not the order number or the email, so do not ask the customer "
+        f"for them again, and do not call {name} again in this conversation."
+    )
 
 
 def reply_text(message: BetaMessage) -> str:

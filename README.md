@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and asks a person before it gives any money back.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers one customer message with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers one customer message with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on.
 
 ## Run it
 
@@ -41,6 +41,16 @@ Helpdeskly works in rounds, which is what makes it an agent rather than a single
 3. It repeats step 2 until Claude answers the customer.
 
 To keep a confused conversation from running up the bill, it stops after 5 rounds of tools, says so on the error output and exits with code 1.
+
+## When a tool fails
+
+A tool can fail even when Claude calls it correctly, for example when an order in the database holds a date in a format the code does not expect. Helpdeskly then:
+
+- answers that call with an error result (`is_error`), telling Claude that the problem is on the shop's side and that it should not ask the customer again or call the tool again;
+- runs the other tools of the same reply as usual, so one broken order does not stop the rest;
+- writes `Tool <name> failed` and the full error to the error output, for the shop's team. Claude and the customer never see those details.
+
+Claude then answers what it can and, for the rest, says that a person from the team will check and reply by email.
 
 ## The shop's orders
 
