@@ -1,16 +1,18 @@
 import json
+from contextlib import closing
 
 import anthropic
 import httpx2
 import pytest
 
-from helpdeskly import main
+from helpdeskly import main, storage
 from helpdeskly.support import SYSTEM_PROMPT, make_client
-from helpdeskly.tools import FIND_ORDER_TOOL
+from helpdeskly.tools import FIND_ORDER_TOOL, find_order
 
 TEST_KEY = "sk-ant-a••••••••••••••••••••••"
 QUESTION = "Where is my order 1042?"
 ANSWER = "A person from the team will check order 1042 and reply by email."
+ORDER_ANSWER = "Your order 1042 was shipped. It has 2 bags of coffee and a grinder."
 REQUEST_ID = "req_011HelpdesklyTest"
 
 
@@ -175,25 +177,130 @@ def test_ask_warns_when_the_reply_is_cut_off(api_key, capsys):
     assert output.err == "Reply cut off: it reached the limit of 16000 tokens.\n"
 
 
-def test_ask_names_the_tool_it_cannot_run_yet(api_key, capsys):
+def find_order_call(tool_use_id, order_number, email="lucia.martin@example.com"):
+    return {
+        "type": "tool_use",
+        "id": tool_use_id,
+        "name": "find_order",
+        "input": {"order_number": order_number, "email": email},
+    }
+
+
+def order_1042_result(tool_use_id):
+    with closing(storage.connect()) as conn:
+        content = find_order(conn, 1042, "lucia.martin@example.com")
+    return {"type": "tool_result", "tool_use_id": tool_use_id, "content": content}
+
+
+def test_ask_runs_the_tool_and_sends_the_result_back(api_key, capsys):
+    main(["seed"])
+    capsys.readouterr()
+    requests = []
+    thinking = {"type": "thinking", "thinking": "", "signature": "c2lnbmF0dXJl"}
+    tool_call = claude_response(
+        [thinking, find_order_call("toolu_01A", 1042)], stop_reason="tool_use"
+    )
+    answer = claude_response([{"type": "text", "text": ORDER_ANSWER}])
+    client = fake_client([tool_call, answer], requests)
+
+    exit_code = main(["ask", QUESTION], client=client)
+
+    output = capsys.readouterr()
+    assert exit_code == 0
+    assert output.out == ORDER_ANSWER + "\n"
+    assert output.err == ""
+    assert len(requests) == 2
+    assert json.loads(requests[1].content) == {
+        "model": "claude-opus-5-5",
+        "max_tokens": 16000,
+        "system": SYSTEM_PROMPT,
+        "messages": [
+            {"role": "user", "content": QUESTION},
+            {
+                "role": "assistant",
+                "content": [thinking, find_order_call("toolu_01A", 1042)],
+            },
+            {"role": "user", "content": [order_1042_result("toolu_01A")]},
+        ],
+        "tools": [FIND_ORDER_TOOL],
+        "fallbacks": "default",
+        "stream": True,
+    }
+
+
+def test_ask_answers_every_tool_call_of_a_reply_in_one_message(api_key):
+    main(["seed"])
+    requests = []
+    two_calls = [find_order_call("toolu_01A", 1042), find_order_call("toolu_01B", 9999)]
+    tool_calls = claude_response(two_calls, stop_reason="tool_use")
+    answer = claude_response([{"type": "text", "text": ORDER_ANSWER}])
+    client = fake_client([tool_calls, answer], requests)
+
+    main(["ask", QUESTION], client=client)
+
+    assert json.loads(requests[1].content)["messages"][2] == {
+        "role": "user",
+        "content": [
+            order_1042_result("toolu_01A"),
+            {
+                "type": "tool_result",
+                "tool_use_id": "toolu_01B",
+                "content": '{"found": false}',
+            },
+        ],
+    }
+
+
+def test_ask_drops_what_the_declining_model_left_before_a_fallback(api_key):
+    main(["seed"])
+    requests = []
+    fallback = {
+        "type": "fallback",
+        "from": {"model": "claude-opus-5-5"},
+        "to": {"model": "claude-opus-4-8"},
+        "trigger": {"type": "refusal", "category": "cyber"},
+    }
+    text = {"type": "text", "text": "Let me look up your order."}
     content = [
-        {"type": "text", "text": "Let me look up your order."},
-        {
-            "type": "tool_use",
-            "id": "toolu_01HelpdesklyTest",
-            "name": "find_order",
-            "input": {"order_number": 1042, "email": "lucia.martin@example.com"},
-        },
+        {"type": "thinking", "thinking": "", "signature": "c2lnbmF0dXJl"},
+        text,
+        find_order_call("toolu_01A", 1042),
+        fallback,
+        find_order_call("toolu_01B", 1042),
     ]
-    client = fake_client([claude_response(content, stop_reason="tool_use")], [])
+    tool_calls = claude_response(
+        content, stop_reason="tool_use", model="claude-opus-4-8"
+    )
+    answer = claude_response([{"type": "text", "text": ORDER_ANSWER}])
+    client = fake_client([tool_calls, answer], requests)
+
+    main(["ask", QUESTION], client=client)
+
+    assert json.loads(requests[1].content)["messages"][1:] == [
+        {
+            "role": "assistant",
+            "content": [text, fallback, find_order_call("toolu_01B", 1042)],
+        },
+        {"role": "user", "content": [order_1042_result("toolu_01B")]},
+    ]
+
+
+def test_ask_stops_after_five_rounds_of_tools(api_key, capsys):
+    requests = []
+    tool_call = claude_response(
+        [find_order_call("toolu_01A", 1042)], stop_reason="tool_use"
+    )
+    client = fake_client([tool_call] * 6, requests)
 
     exit_code = main(["ask", QUESTION], client=client)
 
     output = capsys.readouterr()
     assert exit_code == 1
-    assert output.out == "Let me look up your order.\n"
+    assert len(requests) == 6
+    assert output.out == ""
     assert output.err == (
-        "Claude asked to run find_order, but Helpdeskly cannot run tools yet.\n"
+        "Claude still asked to run find_order after 5 rounds of tools, "
+        "so Helpdeskly stopped.\n"
     )
 
 

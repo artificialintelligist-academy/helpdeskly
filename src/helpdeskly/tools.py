@@ -1,6 +1,14 @@
-"""The tools Helpdeskly offers to Claude."""
+"""The tools Helpdeskly offers to Claude, and the code that runs them."""
+
+import json
+import sqlite3
+from collections.abc import Callable
+from typing import Any
 
 from anthropic.types.beta import BetaToolParam
+
+from helpdeskly import storage
+from helpdeskly.orders import format_price
 
 FIND_ORDER_TOOL: BetaToolParam = {
     "name": "find_order",
@@ -34,3 +42,37 @@ FIND_ORDER_TOOL: BetaToolParam = {
 }
 
 TOOLS = [FIND_ORDER_TOOL]
+
+
+def find_order(conn: sqlite3.Connection, order_number: int, email: str) -> str:
+    """Describe the order for Claude as JSON, or say that none matches."""
+    order = storage.find_order(conn, order_number, email)
+    if order is None:
+        return json.dumps({"found": False})
+    return json.dumps(
+        {
+            "found": True,
+            "order": {
+                "number": order.number,
+                "placed_on": order.placed_on.isoformat(),
+                "status": order.status,
+                "lines": [
+                    {
+                        "product": line.product,
+                        "quantity": line.quantity,
+                        "unit_price": format_price(line.unit_price_cents),
+                    }
+                    for line in order.lines
+                ],
+                "total": format_price(order.total_cents),
+            },
+        }
+    )
+
+
+TOOL_FUNCTIONS: dict[str, Callable[..., str]] = {"find_order": find_order}
+
+
+def run_tool(conn: sqlite3.Connection, name: str, tool_input: Any) -> str:
+    """Run the tool Claude asked for with the input it gave."""
+    return TOOL_FUNCTIONS[name](conn, **tool_input)
