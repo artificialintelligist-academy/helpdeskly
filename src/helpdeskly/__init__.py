@@ -16,6 +16,7 @@ from helpdeskly.support import (
     ask_claude,
     make_client,
     reply_text,
+    requested_tools,
 )
 
 API_KEY_VARIABLE = "ANTHROPIC_API_KEY"
@@ -103,7 +104,13 @@ def ask(question: str, client: anthropic.Anthropic | None) -> int:
         print(f"Answered by the fallback model {message.model}.", file=sys.stderr)
     if message.stop_reason == "end_turn":
         return 0
-    if message.stop_reason == "max_tokens":
+    if message.stop_reason == "tool_use":
+        print(
+            f"Claude asked to run {', '.join(requested_tools(message))}, "
+            "but Helpdeskly cannot run tools yet.",
+            file=sys.stderr,
+        )
+    elif message.stop_reason == "max_tokens":
         print(
             f"Reply cut off: it reached the limit of {MAX_TOKENS} tokens.",
             file=sys.stderr,

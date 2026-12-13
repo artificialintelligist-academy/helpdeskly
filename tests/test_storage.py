@@ -53,6 +53,33 @@ def test_get_order_returns_none_for_an_unknown_number():
         assert storage.get_order(conn, 9999) is None
 
 
+def test_find_order_returns_the_order_when_the_email_matches():
+    main(["seed"])
+
+    with closing(storage.connect()) as conn:
+        order = storage.find_order(conn, 1042, "lucia.martin@example.com")
+
+    assert order is not None
+    assert order.number == 1042
+
+
+def test_find_order_ignores_case_and_spaces_in_the_email():
+    main(["seed"])
+
+    with closing(storage.connect()) as conn:
+        order = storage.find_order(conn, 1042, "  Lucia.Martin@Example.com ")
+
+    assert order is not None
+    assert order.number == 1042
+
+
+def test_find_order_hides_an_order_placed_with_another_email():
+    main(["seed"])
+
+    with closing(storage.connect()) as conn:
+        assert storage.find_order(conn, 1042, "marco.rossi@example.com") is None
+
+
 def test_the_database_lives_in_the_home_folder_by_default(monkeypatch):
     monkeypatch.delenv("HELPDESKLY_DB")
 

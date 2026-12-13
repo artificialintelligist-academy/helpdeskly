@@ -6,6 +6,7 @@ import pytest
 
 from helpdeskly import main
 from helpdeskly.support import SYSTEM_PROMPT, make_client
+from helpdeskly.tools import FIND_ORDER_TOOL
 
 TEST_KEY = "sk-ant-a••••••••••••••••••••••"
 QUESTION = "Where is my order 1042?"
@@ -50,9 +51,22 @@ def streamed(message):
     """The events the API streams to deliver this message."""
     events = [message_start(message), {"type": "ping"}]
     for index, block in enumerate(message["content"]):
-        events.append(
-            {"type": "content_block_start", "index": index, "content_block": block}
-        )
+        if block["type"] == "tool_use":
+            start = {**block, "input": {}}
+            delta = {
+                "type": "input_json_delta",
+                "partial_json": json.dumps(block["input"]),
+            }
+            events.append(
+                {"type": "content_block_start", "index": index, "content_block": start}
+            )
+            events.append(
+                {"type": "content_block_delta", "index": index, "delta": delta}
+            )
+        else:
+            events.append(
+                {"type": "content_block_start", "index": index, "content_block": block}
+            )
         events.append({"type": "content_block_stop", "index": index})
     events.append(
         {
@@ -128,6 +142,7 @@ def test_ask_sends_the_question_with_the_shop_instructions(api_key):
         "max_tokens": 16000,
         "system": SYSTEM_PROMPT,
         "messages": [{"role": "user", "content": QUESTION}],
+        "tools": [FIND_ORDER_TOOL],
         "fallbacks": "default",
         "stream": True,
     }
@@ -158,6 +173,28 @@ def test_ask_warns_when_the_reply_is_cut_off(api_key, capsys):
     assert exit_code == 1
     assert output.out == "A person from the\n"
     assert output.err == "Reply cut off: it reached the limit of 16000 tokens.\n"
+
+
+def test_ask_names_the_tool_it_cannot_run_yet(api_key, capsys):
+    content = [
+        {"type": "text", "text": "Let me look up your order."},
+        {
+            "type": "tool_use",
+            "id": "toolu_01HelpdesklyTest",
+            "name": "find_order",
+            "input": {"order_number": 1042, "email": "lucia.martin@example.com"},
+        },
+    ]
+    client = fake_client([claude_response(content, stop_reason="tool_use")], [])
+
+    exit_code = main(["ask", QUESTION], client=client)
+
+    output = capsys.readouterr()
+    assert exit_code == 1
+    assert output.out == "Let me look up your order.\n"
+    assert output.err == (
+        "Claude asked to run find_order, but Helpdeskly cannot run tools yet.\n"
+    )
 
 
 def test_ask_warns_when_claude_stops_for_another_reason(api_key, capsys):

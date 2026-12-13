@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and asks a person before it gives any money back.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers one customer message with a single call to Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database, but Claude cannot look them up yet, so it never makes up order details.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers one customer message with a call to Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and offers Claude a tool to look one up, but it cannot run that tool yet: when Claude asks for it, Helpdeskly says which tool it wanted and stops.
 
 ## Run it
 
@@ -42,7 +42,7 @@ Load the orders of the test shop, Tostadero Norte, with:
 uv run helpdeskly seed
 ```
 
-It only adds them to an empty database, so running it again changes nothing.
+It only adds them to an empty database, so running it again changes nothing. To look an order up, a customer must give its number and the email used to place it.
 
 | Order | Email | Placed on | Status | Total |
 | --- | --- | --- | --- | --- |
