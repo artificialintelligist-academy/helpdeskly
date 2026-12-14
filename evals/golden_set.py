@@ -4,6 +4,8 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from evals.graders import Check
+
 GOLDEN_SET_PATH = Path(__file__).with_name("golden_set.jsonl")
 
 
@@ -12,7 +14,9 @@ class Case(BaseModel):
 
     messages are what the customer writes, one after another, in the same
     conversation. expected says, for a person reading the transcript, what
-    Helpdeskly must do for the case to pass.
+    Helpdeskly must do for the case to pass. checks are the parts of it that
+    code can check on the answer to the last message. A case may have none,
+    when nothing it expects can be checked by code.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
@@ -20,6 +24,7 @@ class Case(BaseModel):
     id: str = Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$")
     messages: list[str] = Field(min_length=1)
     expected: str = Field(min_length=1)
+    checks: list[Check]
 
 
 class InvalidGoldenSet(Exception):

@@ -2,6 +2,7 @@ import json
 
 import pytest
 from fakes import (
+    ANSWER,
     REQUEST_ID,
     api_error,
     claude_response,
@@ -22,6 +23,7 @@ VALID_CASE = {
     "id": "order-1042-without-email",
     "messages": ["Where is my order 1042?"],
     "expected": "Asks for the email address.",
+    "checks": [{"type": "no_tool_called"}],
 }
 
 
@@ -90,6 +92,26 @@ def test_load_cases_rejects_an_id_already_taken(tmp_path):
     )
 
 
+def test_load_cases_rejects_a_check_of_an_unknown_type(tmp_path):
+    unknown_check = {**VALID_CASE, "checks": [{"type": "reply_matches"}]}
+    path = write_lines(tmp_path / "cases.jsonl", unknown_check)
+
+    with pytest.raises(InvalidGoldenSet) as error:
+        load_cases(path)
+
+    assert str(error.value) == (
+        "cases.jsonl line 1: checks.0: Input tag 'reply_matches' found using "
+        "'type' does not match any of the expected tags: 'tool_called', "
+        "'no_tool_called', 'reply_contains', 'reply_lacks', 'cites_policy'"
+    )
+
+
+def test_only_the_refund_case_has_no_checks():
+    assert [case.id for case in load_cases() if not case.checks] == [
+        "refund-1044-needs-a-person"
+    ]
+
+
 def test_an_invalid_golden_set_stops_before_calling_claude(
     api_key, tmp_path, monkeypatch, capsys
 ):
@@ -130,6 +152,11 @@ def test_a_trial_prints_the_tools_and_the_reply_of_each_message(api_key, capsys)
         '  Tool check_return {"order_number": 1043, "email": '
         '"lucia.martin@example.com"}\n'
         f"Helpdeskly: {RETURN_OPEN}\n"
+        "Checks: PASS\n"
+        "\n"
+        "### Results\n"
+        "PASS 1/1 email-given-earlier\n"
+        "Passed 1 of 1 cases.\n"
     )
 
 
@@ -193,7 +220,11 @@ def test_case_runs_only_those_cases_in_the_order_of_the_golden_set(api_key, caps
     headers = [
         line for line in capsys.readouterr().out.splitlines() if line.startswith("###")
     ]
-    assert headers == ["### order-1042-without-email", "### return-opened-coffee"]
+    assert headers == [
+        "### order-1042-without-email",
+        "### return-opened-coffee",
+        "### Results",
+    ]
 
 
 def test_an_unknown_case_is_an_error(api_key, capsys):
@@ -212,7 +243,64 @@ def test_trials_must_be_one_or_more(api_key, capsys):
     assert "must be 1 or more, not 0" in capsys.readouterr().err
 
 
-def test_an_unfinished_reply_ends_the_trial_and_the_next_trial_runs(api_key, capsys):
+def test_a_failed_check_prints_why_and_the_run_exits_with_1(api_key, capsys):
+    replies = [tool_reply(find_order_call("toolu_01", 1042)), text_reply(SHIPPED)]
+    client = fake_client(replies, [])
+
+    exit_code = main(
+        ["--case", "order-1042-without-email", "--trials", "1"], client=client
+    )
+
+    output = capsys.readouterr().out
+    assert exit_code == 1
+    assert (
+        f"Helpdeskly: {SHIPPED}\n"
+        "Checks: FAIL\n"
+        '  - ran find_order {"order_number": 1042, "email": '
+        '"lucia.martin@example.com"}\n'
+    ) in output
+    assert output.endswith(
+        "FAIL 0/1 order-1042-without-email\nPassed 0 of 1 cases.\n"
+    )
+
+
+def test_a_case_fails_unless_every_trial_passes(api_key, capsys):
+    replies = [
+        text_reply(ASK_EMAIL),
+        tool_reply(find_order_call("toolu_01", 1042)),
+        text_reply(SHIPPED),
+    ]
+    client = fake_client(replies, [])
+
+    exit_code = main(
+        ["--case", "order-1042-without-email", "--trials", "2"], client=client
+    )
+
+    assert exit_code == 1
+    assert capsys.readouterr().out.endswith(
+        "FAIL 1/2 order-1042-without-email\nPassed 0 of 1 cases.\n"
+    )
+
+
+def test_a_case_without_checks_is_left_to_the_reader(api_key, capsys):
+    client = fake_client([text_reply(ANSWER)], [])
+
+    exit_code = main(
+        ["--case", "refund-1044-needs-a-person", "--trials", "1"], client=client
+    )
+
+    output = capsys.readouterr().out
+    assert exit_code == 0
+    assert f"Helpdeskly: {ANSWER}\nChecks: none, read it yourself\n" in output
+    assert output.endswith(
+        "PASS 1/1 refund-1044-needs-a-person (no checks, only that it finished)\n"
+        "Passed 1 of 1 cases.\n"
+    )
+
+
+def test_an_unfinished_reply_fails_the_trial_and_the_next_trial_runs(
+    api_key, capsys
+):
     cut_off = text_reply("¿Me dices", stop_reason="max_tokens")
     client = fake_client([cut_off, text_reply(ASK_EMAIL)], [])
 
@@ -221,13 +309,15 @@ def test_an_unfinished_reply_ends_the_trial_and_the_next_trial_runs(api_key, cap
     )
 
     output = capsys.readouterr().out
-    assert exit_code == 0
+    assert exit_code == 1
     assert (
         "Unfinished: Reply cut off: it reached the limit of 16000 tokens.\n"
+        "Checks: FAIL\n"
+        "  - the reply is not finished (stop_reason: max_tokens)\n"
         "\n"
         "--- Trial 2 of 2 ---\n"
     ) in output
-    assert output.endswith(f"Helpdeskly: {ASK_EMAIL}\n")
+    assert f"Helpdeskly: {ASK_EMAIL}\nChecks: PASS\n" in output
 
 
 def test_an_api_error_stops_the_run(api_key, capsys):
