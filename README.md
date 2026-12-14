@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and asks a person before it gives any money back.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, and summarizes it when it grows long. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, and summarizes it when it grows long. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. And a golden set of conversations, run against Claude, shows how a change to the prompt or the code affects the way it answers.
 
 ## Run it
 
@@ -181,6 +181,32 @@ Helpdeskly streams each reply, so it notices quickly when the API goes silent.
 - If no data arrives for 60 seconds, it gives up on that attempt.
 - If it still fails, it prints one line on the error output saying why and exits with code 1. When the API answered, the line ends with the request id to give to Anthropic support.
 - If Claude declines a message for safety reasons, the API passes it to a fallback model chosen by Anthropic. Helpdeskly then prints the answer and notes on the error output which model wrote it.
+
+## Evals
+
+The tests answer with a fake API, so they prove that the code works but say nothing about how Claude answers a real customer. The golden set does. [`evals/golden_set.jsonl`](evals/golden_set.jsonl) holds the conversations Helpdeskly must handle well, one case per line:
+
+| Field | What it holds |
+| --- | --- |
+| `id` | a short name for the case, such as `email-given-earlier` |
+| `messages` | what the customer writes, one message after another, in the same conversation |
+| `expected` | what a good answer does, for the person who reads the result |
+
+Most cases come from mistakes seen while building Helpdeskly. Some check that it does something and others that it does not, such as using one customer's email address for an order someone else placed, so a fix for one case cannot quietly break another.
+
+Run them against Claude:
+
+```bash
+uv run --env-file .env python -m evals
+```
+
+Claude does not answer the same way every time, and a customer needs a good answer every time, so each case runs 3 times. Each run of a case, a trial, starts from its own new database with the test orders, so no trial can change the next one. For each trial it prints the customer's messages, the tools Claude ran with the input it gave and the replies, and a person compares them with `expected`. A whole run sends about 60 requests to Claude, billed to your account.
+
+- `--case email-given-earlier` runs only that case. Repeat it to run more cases.
+- `--trials 1` sets how many times each case runs.
+- `--verbose` logs the tokens and the time of each request.
+
+The cases do not depend on the date, but some answers do: order 1043 can be returned until 24 December 2026, and from then on the right answer is that it no longer can. The evals are not part of the `helpdeskly` package, and the tests check the code that runs them with the fake API.
 
 ## Development
 
