@@ -1,0 +1,1 @@
+"""Helpdeskly's evals: run real conversations with Claude to see how the agent behaves."""

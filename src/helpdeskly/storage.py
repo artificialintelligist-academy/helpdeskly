@@ -63,13 +63,15 @@ def db_path() -> Path:
     return Path(os.environ.get(DB_VARIABLE) or DEFAULT_DB_PATH)
 
 
-def connect() -> sqlite3.Connection:
+def connect(path: Path | None = None) -> sqlite3.Connection:
     """Open the database, creating the file and its tables the first time.
 
-    Close it when done, for example with contextlib.closing: leaving a
-    `with conn:` block commits or rolls back, but it does not close.
+    It opens db_path() unless it is given another file, as the evals do to
+    give every trial a database of its own. Close it when done, for example
+    with contextlib.closing: leaving a `with conn:` block commits or rolls
+    back, but it does not close.
     """
-    path = db_path()
+    path = path or db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, autocommit=False)
     conn.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_FKEY, True)
