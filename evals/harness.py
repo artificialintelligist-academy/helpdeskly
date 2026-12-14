@@ -1,19 +1,20 @@
-"""Run the golden set against Claude and show every conversation, to be read by a person."""
+"""Run the golden set against Claude, show every conversation and grade it with code."""
 
 import argparse
-import json
 import logging
 import os
 import sys
 import tempfile
 from collections.abc import Sequence
 from contextlib import closing
+from dataclasses import dataclass
 from pathlib import Path
 
 import anthropic
 from anthropic.types.beta import BetaMessageParam
 
 from evals.golden_set import Case, InvalidGoldenSet, load_cases
+from evals.graders import ToolCall, Turn, grade
 from helpdeskly import storage
 from helpdeskly.agent import ask_claude, explain_unfinished_reply, reply_with_sources
 from helpdeskly.client import API_KEY_VARIABLE, MODEL, explain_api_error, make_client
@@ -22,14 +23,16 @@ from helpdeskly.seed import add_test_orders
 DEFAULT_TRIALS = 3
 
 
-def run_trial(client: anthropic.Anthropic, case: Case) -> None:
-    """Hold the conversation of a case once and print its transcript.
+def run_trial(client: anthropic.Anthropic, case: Case) -> list[Turn]:
+    """Hold the conversation of a case once, printing its transcript as it goes.
 
     Every trial starts from its own new database with the test orders, so
     nothing a trial does can change the next one. Each message of the
     customer is followed by the tools Claude ran for it and the reply. A
-    reply that is not complete ends the trial, saying why.
+    reply that is not complete ends the trial, saying why. It returns the
+    turns of the conversation, for the checks to grade.
     """
+    turns: list[Turn] = []
     with (
         tempfile.TemporaryDirectory() as folder,
         closing(storage.connect(Path(folder) / "helpdeskly.db")) as conn,
@@ -40,35 +43,74 @@ def run_trial(client: anthropic.Anthropic, case: Case) -> None:
             print(f"Customer: {question}")
             start = len(messages)
             message = ask_claude(client, conn, messages, question)
-            for line in tool_calls(messages[start:]):
-                print(f"  {line}")
-            if message.stop_reason != "end_turn":
+            turn = Turn(question, tool_calls(messages[start:]), message)
+            turns.append(turn)
+            for call in turn.tool_calls:
+                print(f"  Tool {call}")
+            if not turn.finished:
                 print(f"Unfinished: {explain_unfinished_reply(message)}")
-                return
+                break
             print(f"Helpdeskly: {reply_with_sources(message)}")
+    return turns
 
 
-def tool_calls(messages: Sequence[BetaMessageParam]) -> list[str]:
-    """Describe the tools Claude ran in these messages, with the input it gave."""
-    return [
-        f"Tool {block.name} {json.dumps(block.input, ensure_ascii=False)}"
+def tool_calls(messages: Sequence[BetaMessageParam]) -> tuple[ToolCall, ...]:
+    """The tools Claude ran in these messages, with the input it gave."""
+    return tuple(
+        ToolCall(block.name, block.input)
         for message in messages
         if message["role"] == "assistant"
         for block in message["content"]
         if not isinstance(block, dict) and block.type == "tool_use"
-    ]
+    )
+
+
+@dataclass(frozen=True)
+class CaseResult:
+    """How many trials of a case passed its checks."""
+
+    case: Case
+    passed: int
+    trials: int
+
+    @property
+    def verdict(self) -> str:
+        """A case passes only when every trial passes: a customer needs it every time."""
+        return "PASS" if self.passed == self.trials else "FAIL"
+
+
+def run_case(client: anthropic.Anthropic, case: Case, trials: int) -> CaseResult:
+    """Run a case the given number of times, grading each trial after its transcript."""
+    print(f"\n### {case.id}\nExpected: {case.expected}")
+    passed = 0
+    for trial in range(1, trials + 1):
+        print(f"\n--- Trial {trial} of {trials} ---")
+        failures = grade(case.checks, run_trial(client, case))
+        if failures:
+            print("Checks: FAIL")
+            for failure in failures:
+                print(f"  - {failure}")
+        else:
+            passed += 1
+            print("Checks: PASS" if case.checks else "Checks: none, read it yourself")
+    return CaseResult(case, passed, trials)
 
 
 def run_golden_set(
     client: anthropic.Anthropic, cases: Sequence[Case], trials: int
-) -> None:
-    """Run every case the given number of times, printing each transcript."""
+) -> list[CaseResult]:
+    """Run and grade every case, then print a line for each one and the total."""
     print(f"Cases: {len(cases)}. Trials per case: {trials}. Model: {MODEL}.")
-    for case in cases:
-        print(f"\n### {case.id}\nExpected: {case.expected}")
-        for trial in range(1, trials + 1):
-            print(f"\n--- Trial {trial} of {trials} ---")
-            run_trial(client, case)
+    results = [run_case(client, case, trials) for case in cases]
+    print("\n### Results")
+    for result in results:
+        note = "" if result.case.checks else " (no checks, only that it finished)"
+        print(
+            f"{result.verdict} {result.passed}/{result.trials} {result.case.id}{note}"
+        )
+    passed = sum(result.verdict == "PASS" for result in results)
+    print(f"Passed {passed} of {len(results)} cases.")
+    return results
 
 
 def selected_cases(cases: list[Case], ids: Sequence[str]) -> list[Case]:
@@ -100,8 +142,8 @@ def main(
     parser = argparse.ArgumentParser(
         prog="python -m evals",
         description=(
-            "Run Helpdeskly's golden set against Claude and print every "
-            "conversation, to be read by a person."
+            "Run Helpdeskly's golden set against Claude, print every "
+            "conversation and grade it with code. Exits with 1 when a case fails."
         ),
     )
     parser.add_argument(
@@ -139,10 +181,10 @@ def main(
         return 1
     configure_logging(args.verbose)
     try:
-        run_golden_set(
+        results = run_golden_set(
             client or make_client(), selected_cases(cases, args.case), args.trials
         )
     except (anthropic.APIStatusError, anthropic.APIConnectionError) as error:
         print(explain_api_error(error), file=sys.stderr)
         return 1
-    return 0
+    return 0 if all(result.verdict == "PASS" for result in results) else 1

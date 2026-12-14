@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and asks a person before it gives any money back.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, and summarizes it when it grows long. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. And a golden set of conversations, run against Claude, shows how a change to the prompt or the code affects the way it answers.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, and summarizes it when it grows long. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. And a golden set of conversations, run against Claude and graded by code, shows whether a change to the prompt or the code makes it answer worse.
 
 ## Run it
 
@@ -191,6 +191,7 @@ The tests answer with a fake API, so they prove that the code works but say noth
 | `id` | a short name for the case, such as `email-given-earlier` |
 | `messages` | what the customer writes, one message after another, in the same conversation |
 | `expected` | what a good answer does, for the person who reads the result |
+| `checks` | the parts of `expected` that code can check, on the answer to the last message |
 
 Most cases come from mistakes seen while building Helpdeskly. Some check that it does something and others that it does not, such as using one customer's email address for an order someone else placed, so a fix for one case cannot quietly break another.
 
@@ -200,7 +201,19 @@ Run them against Claude:
 uv run --env-file .env python -m evals
 ```
 
-Claude does not answer the same way every time, and a customer needs a good answer every time, so each case runs 3 times. Each run of a case, a trial, starts from its own new database with the test orders, so no trial can change the next one. For each trial it prints the customer's messages, the tools Claude ran with the input it gave and the replies, and a person compares them with `expected`. A whole run sends about 60 requests to Claude, billed to your account.
+Claude does not answer the same way every time, and a customer needs a good answer every time, so each case runs 3 times. Each run of a case, a trial, starts from its own new database with the test orders, so no trial can change the next one. For each trial it prints the customer's messages, the tools Claude ran with the input it gave and the replies, and then grades the trial with the case's checks:
+
+| Check | Passes when the answer to the last message |
+| --- | --- |
+| `{"type": "tool_called", "tool": "check_return", "input": {...}}` | ran that tool with exactly that input |
+| `{"type": "no_tool_called"}` | ran no tool |
+| `{"type": "reply_contains", "text": "NLX0428193"}` | has that text in the reply, in capitals or not |
+| `{"type": "reply_lacks", "text": "espresso"}` | does not have that text in the reply, in capitals or not |
+| `{"type": "cites_policy"}` | cites at least one passage of the returns policy |
+
+The text checks read only what Claude wrote, not the passages it cites. A reply that is not finished fails the trial whatever the checks say. Checks look at what Helpdeskly did and at facts that cannot be worded another way, such as a tracking number, never at how a reply is phrased, because a good answer can be phrased in many ways and in two languages. A case with no checks, such as `refund-1044-needs-a-person`, expects something code cannot check, so its transcript is still for a person to read.
+
+A case passes only when all its trials pass. At the end the run prints a line for each case, such as `FAIL 2/3 email-given-earlier`, and exits with 1 when any case fails. A whole run sends about 60 requests to Claude, billed to your account.
 
 - `--case email-given-earlier` runs only that case. Repeat it to run more cases.
 - `--trials 1` sets how many times each case runs.
