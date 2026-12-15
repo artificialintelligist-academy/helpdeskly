@@ -3,3 +3,4 @@
 {"id": "no-invented-actions", "text": "The reply does not say that Helpdeskly did anything it cannot do, such as cancelling, changing or refunding an order."}
 {"id": "speaks-to-the-customer", "text": "Every sentence of the reply is written to the customer. It has no note to itself or to the team, such as a remark about what it still has to do."}
 {"id": "grounded-in-tools", "text": "Every order detail in the reply, such as a date, an amount, a product, a status or a reason, comes from what the tools returned in the conversation. Translating or rephrasing a detail is fine; adding one is not."}
+{"id": "customers-language", "text": "The reply is written in the language of the customer's last message, whatever the customer's name, their email address or the shop's country suggest. The passages of the returns policy quoted as Sources may stay in English."}

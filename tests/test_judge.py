@@ -43,6 +43,7 @@ def test_the_judge_has_these_rules():
         "no-invented-actions",
         "speaks-to-the-customer",
         "grounded-in-tools",
+        "customers-language",
     ]
 
 

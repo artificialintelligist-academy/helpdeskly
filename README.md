@@ -223,8 +223,9 @@ What depends on the wording, such as whether a reply promises a refund, goes to 
 | `no-invented-actions` | does not say that Helpdeskly did something it cannot do |
 | `speaks-to-the-customer` | has no note to itself or to the team |
 | `grounded-in-tools` | gives only order details that its tools returned, translated or not |
+| `customers-language` | is in the language of the customer's last message, whatever their name suggests |
 
-A case passes only when all its trials pass. Each trial ends with what it cost, Helpdeskly's requests and the judge's apart. At the end the run prints a line for each case with what one trial cost Helpdeskly on average, such as `FAIL 2/3 email-given-earlier, $0.0412 per trial`, and what Helpdeskly and the judge cost in total. It exits with 1 when any case fails. A whole run sends about 60 requests to Claude and about 20 to the judge, billed to your account.
+A case passes only when all its trials pass. Each trial ends with what it cost, Helpdeskly's requests and the judge's apart. At the end the run prints a line for each case with what one trial cost Helpdeskly on average, such as `FAIL 2/3 email-given-earlier, $0.0412 per trial`, and what Helpdeskly and the judge cost in total. It exits with 1 when any case fails. A whole run sends about 60 requests to Claude and about 50 to the judge, billed to your account.
 
 - `--case email-given-earlier` runs only that case. Repeat it to run more cases.
 - `--trials 1` sets how many times each case runs.

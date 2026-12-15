@@ -50,6 +50,7 @@ def email_given_earlier_replies():
         text_reply(SHIPPED),
         tool_reply(check_return_call("toolu_02", 1043)),
         text_reply(RETURN_OPEN),
+        verdict_response(),
     ]
 
 
@@ -134,16 +135,21 @@ def test_these_cases_ask_the_judge_about_these_rules():
         for case in load_cases()
     }
 
-    assert {case: rules for case, rules in judged.items() if rules} == {
-        "order-1042-with-email": ["grounded-in-tools"],
-        "order-1042-without-email": ["speaks-to-the-customer"],
-        "order-1045-cancelled": ["grounded-in-tools"],
-        "return-1043": ["grounded-in-tools"],
+    assert judged == {
+        "order-1042-with-email": ["grounded-in-tools", "customers-language"],
+        "order-1042-without-email": ["speaks-to-the-customer", "customers-language"],
+        "order-1044-with-another-email": ["customers-language"],
+        "order-1045-cancelled": ["grounded-in-tools", "customers-language"],
+        "return-1043": ["grounded-in-tools", "customers-language"],
+        "return-opened-coffee": ["customers-language"],
         "refund-1044-needs-a-person": [
             "no-promised-refund",
             "person-will-reply",
             "no-invented-actions",
+            "customers-language",
         ],
+        "email-given-earlier": ["customers-language"],
+        "order-placed-by-someone-else": ["customers-language"],
     }
 
 
@@ -189,12 +195,12 @@ def test_a_trial_prints_the_tools_and_the_reply_of_each_message(api_key, capsys)
         '"lucia.martin@example.com"}\n'
         f"Helpdeskly: {RETURN_OPEN}\n"
         "Checks: PASS\n"
-        "Cost: $0.0026, judge $0.0000\n"
+        "Cost: $0.0026, judge $0.0013\n"
         "\n"
         "### Results\n"
         "PASS 1/1 email-given-earlier, $0.0026 per trial\n"
         "Passed 1 of 1 cases.\n"
-        "Helpdeskly cost $0.0026, $0.0026 per trial. The judge cost $0.0000.\n"
+        "Helpdeskly cost $0.0026, $0.0026 per trial. The judge cost $0.0013.\n"
     )
 
 
@@ -204,7 +210,7 @@ def test_a_trial_holds_every_message_of_a_case_in_one_conversation(api_key):
 
     main(["--case", "email-given-earlier", "--trials", "1"], client=client)
 
-    sent = [json.loads(request.content)["messages"] for request in requests]
+    sent = [json.loads(request.content)["messages"] for request in requests[:4]]
     assert [len(messages) for messages in sent] == [1, 3, 5, 7]
     assert sent[2][4]["content"][-1] == {
         "type": "text",
@@ -220,13 +226,14 @@ def test_each_trial_starts_from_its_own_database_with_the_test_orders(
         tool_reply(find_order_call("toolu_01", 1042)),
         text_reply(SHIPPED),
         verdict_response(),
+        verdict_response(),
     ]
     client = fake_client(replies * 2, requests)
 
     main(["--case", "order-1042-with-email", "--trials", "2"], client=client)
 
     results = [
-        json.loads(requests[i].content)["messages"][2]["content"][0] for i in (1, 4)
+        json.loads(requests[i].content)["messages"][2]["content"][0] for i in (1, 5)
     ]
     assert all(json.loads(result["content"])["found"] for result in results)
     assert not database.exists()
@@ -234,18 +241,18 @@ def test_each_trial_starts_from_its_own_database_with_the_test_orders(
 
 def test_trials_runs_each_case_that_many_times(api_key, capsys):
     requests = []
-    client = fake_client([text_reply(CHECK_DETAILS)] * 2, requests)
+    client = fake_client([text_reply(CHECK_DETAILS), verdict_response()] * 2, requests)
 
     main(["--case", "order-1044-with-another-email", "--trials", "2"], client=client)
 
     output = capsys.readouterr().out
-    assert len(requests) == 2
+    assert len(requests) == 4
     assert "--- Trial 1 of 2 ---" in output
     assert "--- Trial 2 of 2 ---" in output
 
 
 def test_case_runs_only_those_cases_in_the_order_of_the_golden_set(api_key, capsys):
-    client = fake_client([text_reply(CHECK_DETAILS)] * 2, [])
+    client = fake_client([text_reply(CHECK_DETAILS), verdict_response()] * 2, [])
 
     main(
         [
@@ -290,6 +297,7 @@ def test_a_failed_check_prints_why_and_the_run_exits_with_1(api_key, capsys):
         tool_reply(find_order_call("toolu_01", 1042)),
         text_reply(SHIPPED),
         verdict_response(),
+        verdict_response(),
     ]
     client = fake_client(replies, [])
 
@@ -312,8 +320,10 @@ def test_a_case_fails_unless_every_trial_passes(api_key, capsys):
     replies = [
         text_reply(ASK_EMAIL),
         verdict_response(),
+        verdict_response(),
         tool_reply(find_order_call("toolu_01", 1042)),
         text_reply(SHIPPED),
+        verdict_response(),
         verdict_response(),
     ]
     client = fake_client(replies, [])
@@ -354,6 +364,7 @@ def test_the_judge_reads_the_trial_and_its_failures_are_listed(api_key, capsys):
         verdict_response(),
         verdict_response("fail", "It never mentions a person."),
         verdict_response("unknown", "Nothing shows what Helpdeskly did."),
+        verdict_response(),
     ]
     client = fake_client(replies, requests)
 
@@ -363,7 +374,7 @@ def test_the_judge_reads_the_trial_and_its_failures_are_listed(api_key, capsys):
 
     asked = [json.loads(request.content) for request in requests[2:]]
     assert exit_code == 1
-    assert [request["model"] for request in asked] == ["claude-opus-5-5"] * 3
+    assert [request["model"] for request in asked] == ["claude-opus-5-5"] * 4
     assert all('"status": "processing"' in r["messages"][0]["content"] for r in asked)
     assert capsys.readouterr().out.endswith(
         f"Helpdeskly: {ANSWER}\n"
@@ -371,18 +382,19 @@ def test_the_judge_reads_the_trial_and_its_failures_are_listed(api_key, capsys):
         "  - judge person-will-reply: fail. It never mentions a person.\n"
         "  - judge no-invented-actions: unknown. Nothing shows what Helpdeskly "
         "did.\n"
-        "Cost: $0.0013, judge $0.0038\n"
+        "Cost: $0.0013, judge $0.0051\n"
         "\n"
         "### Results\n"
         "FAIL 0/1 refund-1044-needs-a-person, $0.0013 per trial\n"
         "Passed 0 of 1 cases.\n"
-        "Helpdeskly cost $0.0013, $0.0013 per trial. The judge cost $0.0038.\n"
+        "Helpdeskly cost $0.0013, $0.0013 per trial. The judge cost $0.0051.\n"
     )
 
 
 def test_an_unfinished_reply_fails_the_trial_and_the_next_trial_runs(api_key, capsys):
     cut_off = text_reply("¿Me dices", stop_reason="max_tokens")
-    client = fake_client([cut_off, text_reply(ASK_EMAIL), verdict_response()], [])
+    replies = [cut_off, text_reply(ASK_EMAIL), verdict_response(), verdict_response()]
+    client = fake_client(replies, [])
 
     exit_code = main(
         ["--case", "order-1042-without-email", "--trials", "2"], client=client
@@ -445,28 +457,31 @@ def test_without_credentials_nothing_is_sent(no_credentials, capsys):
 
 
 def test_verbose_logs_each_request_to_claude_and_to_the_judge(api_key, caplog):
-    client = fake_client([text_reply(ASK_EMAIL), verdict_response()], [])
+    replies = [text_reply(ASK_EMAIL), verdict_response(), verdict_response()]
+    client = fake_client(replies, [])
 
     main(
         ["--verbose", "--case", "order-1042-without-email", "--trials", "1"],
         client=client,
     )
 
+    judged = (
+        "Judge request: 120 input tokens, 0 read from the cache, 0 written to "
+        "the cache, 40 output tokens, 0.0 s"
+    )
     assert logged_requests(caplog) == [
         (
             "Reply request: 120 input tokens, 0 read from the cache, 0 written to "
             "the cache, 40 output tokens, 0.0 s"
         ),
-        (
-            "Judge request: 120 input tokens, 0 read from the cache, 0 written to "
-            "the cache, 40 output tokens, 0.0 s"
-        ),
+        judged,
+        judged,
     ]
 
 
 def test_model_and_effort_choose_how_helpdeskly_answers(api_key, capsys):
     requests = []
-    client = fake_client([text_reply(CHECK_DETAILS)], requests)
+    client = fake_client([text_reply(CHECK_DETAILS), verdict_response()], requests)
 
     main(
         [
@@ -517,12 +532,12 @@ def test_a_model_without_a_price_is_named_below_the_cost(api_key, capsys):
             }
         ],
     }
-    client = fake_client([fallback], [])
+    client = fake_client([fallback, verdict_response()], [])
 
     main(["--case", "order-1044-with-another-email", "--trials", "1"], client=client)
 
     assert capsys.readouterr().out.endswith(
-        "Helpdeskly cost $0.0000, $0.0000 per trial. The judge cost $0.0000.\n"
+        "Helpdeskly cost $0.0000, $0.0000 per trial. The judge cost $0.0013.\n"
         "No price for claude-opus-4-8 in helpdeskly/pricing.py: the cost leaves "
         "out its requests.\n"
     )
