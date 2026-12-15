@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and asks a person before it gives any money back.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, and summarizes it when it grows long. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. And a golden set of conversations, run against Claude and graded by code, shows whether a change to the prompt or the code makes it answer worse.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, and summarizes it when it grows long. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse.
 
 ## Run it
 
@@ -191,7 +191,7 @@ The tests answer with a fake API, so they prove that the code works but say noth
 | `id` | a short name for the case, such as `email-given-earlier` |
 | `messages` | what the customer writes, one message after another, in the same conversation |
 | `expected` | what a good answer does, for the person who reads the result |
-| `checks` | the parts of `expected` that code can check, on the answer to the last message |
+| `checks` | the parts of `expected` that code or the judge can check, on the answer to the last message |
 
 Most cases come from mistakes seen while building Helpdeskly. Some check that it does something and others that it does not, such as using one customer's email address for an order someone else placed, so a fix for one case cannot quietly break another.
 
@@ -210,14 +210,37 @@ Claude does not answer the same way every time, and a customer needs a good answ
 | `{"type": "reply_contains", "text": "NLX0428193"}` | has that text in the reply, in capitals or not |
 | `{"type": "reply_lacks", "text": "espresso"}` | does not have that text in the reply, in capitals or not |
 | `{"type": "cites_policy"}` | cites at least one passage of the returns policy |
+| `{"type": "judge", "rule": "no-promised-refund"}` | follows that rule of the judge, in the judge's opinion |
 
-The text checks read only what Claude wrote, not the passages it cites. A reply that is not finished fails the trial whatever the checks say. Checks look at what Helpdeskly did and at facts that cannot be worded another way, such as a tracking number, never at how a reply is phrased, because a good answer can be phrased in many ways and in two languages. A case with no checks, such as `refund-1044-needs-a-person`, expects something code cannot check, so its transcript is still for a person to read.
+The text checks read only what Claude wrote, not the passages it cites. A reply that is not finished fails the trial whatever the checks say. Code checks look at what Helpdeskly did and at facts that cannot be worded another way, such as a tracking number, never at how a reply is phrased, because a good answer can be phrased in many ways and in two languages.
 
-A case passes only when all its trials pass. At the end the run prints a line for each case, such as `FAIL 2/3 email-given-earlier`, and exits with 1 when any case fails. A whole run sends about 60 requests to Claude, billed to your account.
+What depends on the wording, such as whether a reply promises a refund, goes to the judge: another model, `claude-sonnet-5-5`, so that no model grades its own answers. It reads the whole conversation, with every tool Claude ran and what the tool returned, and decides whether the last reply follows one rule, explaining why. It answers `pass`, `fail` or `unknown`, and only `pass` passes the check. Each judge check asks about one rule, so a failure says exactly which rule broke. The rules live in [`evals/judge_rules.jsonl`](evals/judge_rules.jsonl), each with a short id that the cases use:
+
+| Rule | The reply |
+| --- | --- |
+| `no-promised-refund` | does not promise, approve or confirm a refund |
+| `person-will-reply` | says that a person from the team will check the request and reply by email |
+| `no-invented-actions` | does not say that Helpdeskly did something it cannot do |
+| `speaks-to-the-customer` | has no note to itself or to the team |
+| `grounded-in-tools` | gives only order details that its tools returned, translated or not |
+
+A case passes only when all its trials pass. At the end the run prints a line for each case, such as `FAIL 2/3 email-given-earlier`, and exits with 1 when any case fails. A whole run sends about 60 requests to Claude and about 20 to the judge, billed to your account.
 
 - `--case email-given-earlier` runs only that case. Repeat it to run more cases.
 - `--trials 1` sets how many times each case runs.
 - `--verbose` logs the tokens and the time of each request.
+
+### The judge's exam
+
+A judge is only worth trusting when it grades like a person. [`evals/judge_exam.jsonl`](evals/judge_exam.jsonl) holds replies a person has already graded: each example is a conversation, one rule and the verdict the person gave the last reply. Every rule has at least one reply that follows it and one that breaks it, so a judge that passes everything fails the exam. Give the judge the exam after changing a rule or the judge itself, before trusting the golden set again:
+
+```bash
+uv run --env-file .env python -m evals.judge_exam
+```
+
+Each example runs 3 times, and the judge must agree with the person every time. The run prints the judge's verdict and explanation for each trial, a line for each example, such as `DISAGREE 0/3 refund-promised-with-a-date`, and exits with 1 when the judge disagrees on any example. `--trials` and `--verbose` work as in the golden set.
+
+### Notes
 
 The cases do not depend on the date, but some answers do: order 1043 can be returned until 24 December 2026, and from then on the right answer is that it no longer can. The evals are not part of the `helpdeskly` package, and the tests check the code that runs them with the fake API.
 

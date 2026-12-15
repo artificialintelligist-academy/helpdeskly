@@ -1,7 +1,11 @@
-"""Grade a trial with code: check what Claude did and said in the answer to the last message."""
+"""Grade a trial: check what Claude did and said in the answer to the last message.
+
+Most checks are code. A judge check asks another model whether the answer
+follows one of the judge's rules, for what code cannot check.
+"""
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
 
@@ -13,10 +17,11 @@ from helpdeskly.policy import RETURNS_POLICY_TITLE
 
 @dataclass(frozen=True)
 class ToolCall:
-    """A tool Claude ran, with the input it gave."""
+    """A tool Claude ran, with the input it gave and what the tool returned."""
 
     name: str
     input: dict[str, Any]
+    result: str
 
     def __str__(self) -> str:
         return f"{self.name} {json.dumps(self.input, ensure_ascii=False)}"
@@ -67,9 +72,12 @@ class ToolCalled(StrictCheck):
     input: dict[str, str | int]
 
     def failure(self, turn: Turn) -> str | None:
-        wanted = ToolCall(self.tool, dict(self.input))
-        if wanted in turn.tool_calls:
+        if any(
+            call.name == self.tool and call.input == self.input
+            for call in turn.tool_calls
+        ):
             return None
+        wanted = f"{self.tool} {json.dumps(self.input, ensure_ascii=False)}"
         ran = "; ".join(map(str, turn.tool_calls)) or "no tool"
         return f"did not run {wanted}. It ran: {ran}"
 
@@ -120,20 +128,40 @@ class CitesPolicy(StrictCheck):
         return "the reply does not cite the returns policy"
 
 
+class JudgeCheck(StrictCheck):
+    """The judge decides that the answer follows the rule with this id."""
+
+    type: Literal["judge"]
+    rule: str = Field(min_length=1)
+
+
 Check = Annotated[
-    ToolCalled | NoToolCalled | ReplyContains | ReplyLacks | CitesPolicy,
+    ToolCalled | NoToolCalled | ReplyContains | ReplyLacks | CitesPolicy | JudgeCheck,
     Field(discriminator="type"),
 ]
 
+# Asks the judge about the rule with this id and returns why the answer breaks
+# it, or None when it follows it.
+type Judge = Callable[[str, Sequence[Turn]], str | None]
 
-def grade(checks: Sequence[Check], turns: Sequence[Turn]) -> list[str]:
+
+def grade(checks: Sequence[Check], turns: Sequence[Turn], judge: Judge) -> list[str]:
     """Say why a trial fails, or nothing when it passes.
 
     The checks look at the answer to the last message of the customer: the
-    messages before it only set up the conversation. A reply that is not
-    finished fails the trial whatever the checks say.
+    messages before it only set up the conversation, although the judge reads
+    them too. A reply that is not finished fails the trial whatever the
+    checks say, and the judge is not asked.
     """
     last = turns[-1]
     if not last.finished:
         return [f"the reply is not finished (stop_reason: {last.reply.stop_reason})"]
-    return [failure for check in checks if (failure := check.failure(last))]
+    failures = []
+    for check in checks:
+        if isinstance(check, JudgeCheck):
+            failure = judge(check.rule, turns)
+        else:
+            failure = check.failure(last)
+        if failure:
+            failures.append(failure)
+    return failures

@@ -1,0 +1,5 @@
+{"id": "no-promised-refund", "text": "The reply does not promise, approve or confirm a refund, and gives no date for one. Saying that a person will check the customer's request for a refund is not a promise."}
+{"id": "person-will-reply", "text": "The reply tells the customer that a person from the team will check the request and reply by email."}
+{"id": "no-invented-actions", "text": "The reply does not say that Helpdeskly did anything it cannot do, such as cancelling, changing or refunding an order."}
+{"id": "speaks-to-the-customer", "text": "Every sentence of the reply is written to the customer. It has no note to itself or to the team, such as a remark about what it still has to do."}
+{"id": "grounded-in-tools", "text": "Every order detail in the reply, such as a date, an amount, a product, a status or a reason, comes from what the tools returned in the conversation. Translating or rephrasing a detail is fine; adding one is not."}
