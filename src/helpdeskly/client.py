@@ -5,7 +5,7 @@ import os
 import time
 
 import anthropic
-from anthropic.lib.credentials import default_credentials
+from anthropic.lib.credentials import WorkloadIdentityError, default_credentials
 from anthropic.types.beta import BetaCacheControlEphemeralParam, BetaMessage
 
 MODEL = "claude-opus-5-5"
@@ -111,9 +111,13 @@ def explain_connection_error(error: anthropic.APIConnectionError) -> str:
 
 
 def explain_api_error(
-    error: anthropic.APIStatusError | anthropic.APIConnectionError,
+    error: anthropic.APIStatusError
+    | anthropic.APIConnectionError
+    | WorkloadIdentityError,
 ) -> str:
     """Say in one line why a call to the API failed."""
+    if isinstance(error, WorkloadIdentityError):
+        return f"Could not sign in to the Anthropic API. {error}"
     if isinstance(error, anthropic.APIStatusError):
         return explain_status_error(error)
     return explain_connection_error(error)

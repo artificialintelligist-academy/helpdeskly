@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import anthropic
+from anthropic.lib.credentials import WorkloadIdentityError
 from anthropic.types.beta import BetaMessageParam
 
 from evals.golden_set import Case, load_cases
@@ -204,7 +205,11 @@ def main(
         results = run_golden_set(
             client or make_client(), selected_cases(cases, args.case), args.trials
         )
-    except (anthropic.APIStatusError, anthropic.APIConnectionError) as error:
+    except (
+        anthropic.APIStatusError,
+        anthropic.APIConnectionError,
+        WorkloadIdentityError,
+    ) as error:
         print(explain_api_error(error), file=sys.stderr)
         return 1
     return 0 if all(result.verdict == "PASS" for result in results) else 1

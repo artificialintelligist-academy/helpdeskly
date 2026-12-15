@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import anthropic
+from anthropic.lib.credentials import WorkloadIdentityError
 from anthropic.types.beta import BetaMessage
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -186,7 +187,11 @@ def main(
     configure_logging(args.verbose)
     try:
         results = take_exam(client or make_client(), examples, args.trials)
-    except (anthropic.APIStatusError, anthropic.APIConnectionError) as error:
+    except (
+        anthropic.APIStatusError,
+        anthropic.APIConnectionError,
+        WorkloadIdentityError,
+    ) as error:
         print(explain_api_error(error), file=sys.stderr)
         return 1
     return 0 if all(result.verdict == "AGREE" for result in results) else 1

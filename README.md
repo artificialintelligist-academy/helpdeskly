@@ -249,7 +249,7 @@ GitHub holds no Anthropic API key. The jobs sign in with workload identity feder
 How this repository is set up:
 
 1. In the Claude Console, the workspace `helpdeskly-ci` has a monthly spend limit.
-2. In the Console's workload identity settings, a GitHub Actions rule for that workspace accepts only tokens with the subject `repo:artificialintelligist-academy/helpdeskly:pull_request`, the audience `https://api.anthropic.com`, and this repository, its owner and the owner's numeric id as claims.
+2. In the Console's workload identity settings, a GitHub Actions rule for that workspace accepts only tokens with the subject `repo:artificialintelligist-academy@357960447/helpdeskly@1494184563:pull_request`, the audience `https://api.anthropic.com`, and this repository, its owner and the owner's numeric id as claims. GitHub puts the numeric ids of the owner and of the repository in the subject, so a new repository that took the same name would not match.
 3. The repository variables `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID` and `ANTHROPIC_SERVICE_ACCOUNT_ID` hold the ids the Console gave. They name the rule and are not secrets.
 4. The ruleset of `main` requires the checks `Tests` and `Golden set`.
 
