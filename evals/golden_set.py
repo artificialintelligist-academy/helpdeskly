@@ -2,9 +2,11 @@
 
 from pathlib import Path
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field
 
-from evals.graders import Check
+from evals.graders import Check, JudgeCheck
+from evals.jsonl import ID_PATTERN, InvalidEvalFile, read_items
+from evals.judge import load_rules
 
 GOLDEN_SET_PATH = Path(__file__).with_name("golden_set.jsonl")
 
@@ -15,44 +17,32 @@ class Case(BaseModel):
     messages are what the customer writes, one after another, in the same
     conversation. expected says, for a person reading the transcript, what
     Helpdeskly must do for the case to pass. checks are the parts of it that
-    code can check on the answer to the last message. A case may have none,
-    when nothing it expects can be checked by code.
+    can be checked on the answer to the last message, by code or by the
+    judge. A case may have none, when nothing it expects can be checked.
     """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    id: str = Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$")
+    id: str = Field(pattern=ID_PATTERN)
     messages: list[str] = Field(min_length=1)
     expected: str = Field(min_length=1)
     checks: list[Check]
 
 
-class InvalidGoldenSet(Exception):
-    """The golden set file has a line that is not a valid case."""
-
-
 def load_cases(path: Path | None = None) -> list[Case]:
-    """Read the cases of a JSON Lines file, one case per line, in order.
+    """Read the cases of the golden set, or of another file, in order.
 
-    It reads the golden set unless it is given another file. A line that is
-    not a valid case, or whose id is already taken, stops the load with the
-    number of that line.
+    Every judge check must name a rule of the judge, so a mistyped rule stops
+    the load instead of failing every trial.
     """
     path = path or GOLDEN_SET_PATH
-    cases: list[Case] = []
-    lines = path.read_text(encoding="utf-8").splitlines()
-    for number, line in enumerate(lines, 1):
-        try:
-            case = Case.model_validate_json(line)
-        except ValidationError as error:
-            reasons = "; ".join(
-                f"{'.'.join(map(str, problem['loc'])) or 'case'}: {problem['msg']}"
-                for problem in error.errors()
-            )
-            raise InvalidGoldenSet(f"{path.name} line {number}: {reasons}") from error
-        if any(other.id == case.id for other in cases):
-            raise InvalidGoldenSet(
-                f"{path.name} line {number}: the id {case.id} is already taken"
-            )
-        cases.append(case)
+    cases = read_items(path, Case)
+    rules = {rule.id for rule in load_rules()}
+    for case in cases:
+        for check in case.checks:
+            if isinstance(check, JudgeCheck) and check.rule not in rules:
+                raise InvalidEvalFile(
+                    f"{path.name}: the case {case.id} uses the rule {check.rule}, "
+                    "which the judge does not have"
+                )
     return cases

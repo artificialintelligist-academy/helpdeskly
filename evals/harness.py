@@ -1,4 +1,4 @@
-"""Run the golden set against Claude, show every conversation and grade it with code."""
+"""Run the golden set against Claude, show every conversation and grade it."""
 
 import argparse
 import logging
@@ -13,8 +13,10 @@ from pathlib import Path
 import anthropic
 from anthropic.types.beta import BetaMessageParam
 
-from evals.golden_set import Case, InvalidGoldenSet, load_cases
-from evals.graders import ToolCall, Turn, grade
+from evals.golden_set import Case, load_cases
+from evals.graders import Judge, ToolCall, Turn, grade
+from evals.jsonl import InvalidEvalFile
+from evals.judge import JUDGE_MODEL, make_judge
 from helpdeskly import storage
 from helpdeskly.agent import ask_claude, explain_unfinished_reply, reply_with_sources
 from helpdeskly.client import API_KEY_VARIABLE, MODEL, explain_api_error, make_client
@@ -55,9 +57,20 @@ def run_trial(client: anthropic.Anthropic, case: Case) -> list[Turn]:
 
 
 def tool_calls(messages: Sequence[BetaMessageParam]) -> tuple[ToolCall, ...]:
-    """The tools Claude ran in these messages, with the input it gave."""
+    """The tools Claude ran in these messages, with the input it gave and the result.
+
+    Claude's calls are blocks of its replies, and Helpdeskly answers each one
+    with a result in the next message, which names the call it answers.
+    """
+    results = {
+        block["tool_use_id"]: block["content"]
+        for message in messages
+        if message["role"] == "user"
+        for block in message["content"]
+        if isinstance(block, dict) and block["type"] == "tool_result"
+    }
     return tuple(
-        ToolCall(block.name, block.input)
+        ToolCall(block.name, block.input, results[block.id])
         for message in messages
         if message["role"] == "assistant"
         for block in message["content"]
@@ -79,13 +92,15 @@ class CaseResult:
         return "PASS" if self.passed == self.trials else "FAIL"
 
 
-def run_case(client: anthropic.Anthropic, case: Case, trials: int) -> CaseResult:
+def run_case(
+    client: anthropic.Anthropic, judge: Judge, case: Case, trials: int
+) -> CaseResult:
     """Run a case the given number of times, grading each trial after its transcript."""
     print(f"\n### {case.id}\nExpected: {case.expected}")
     passed = 0
     for trial in range(1, trials + 1):
         print(f"\n--- Trial {trial} of {trials} ---")
-        failures = grade(case.checks, run_trial(client, case))
+        failures = grade(case.checks, run_trial(client, case), judge)
         if failures:
             print("Checks: FAIL")
             for failure in failures:
@@ -100,8 +115,12 @@ def run_golden_set(
     client: anthropic.Anthropic, cases: Sequence[Case], trials: int
 ) -> list[CaseResult]:
     """Run and grade every case, then print a line for each one and the total."""
-    print(f"Cases: {len(cases)}. Trials per case: {trials}. Model: {MODEL}.")
-    results = [run_case(client, case, trials) for case in cases]
+    print(
+        f"Cases: {len(cases)}. Trials per case: {trials}. Model: {MODEL}. "
+        f"Judge: {JUDGE_MODEL}."
+    )
+    judge = make_judge(client)
+    results = [run_case(client, judge, case, trials) for case in cases]
     print("\n### Results")
     for result in results:
         note = "" if result.case.checks else " (no checks, only that it finished)"
@@ -143,7 +162,8 @@ def main(
         prog="python -m evals",
         description=(
             "Run Helpdeskly's golden set against Claude, print every "
-            "conversation and grade it with code. Exits with 1 when a case fails."
+            "conversation and grade it with code and a judge. Exits with 1 when "
+            "a case fails."
         ),
     )
     parser.add_argument(
@@ -167,7 +187,7 @@ def main(
     args = parser.parse_args(argv)
     try:
         cases = load_cases()
-    except InvalidGoldenSet as error:
+    except InvalidEvalFile as error:
         print(error, file=sys.stderr)
         return 1
     unknown = sorted(set(args.case) - {case.id for case in cases})

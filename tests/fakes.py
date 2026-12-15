@@ -131,6 +131,12 @@ def ticket_response(ticket=TICKET, stop_reason="end_turn", content=None):
     )
 
 
+def verdict_response(verdict="pass", explanation="It follows the rule."):
+    """The judge's answer about one rule, which is not streamed."""
+    answer = {"explanation": explanation, "verdict": verdict}
+    return ticket_response(content=[{"type": "text", "text": json.dumps(answer)}])
+
+
 def api_error(status, error_type, message):
     """An error response as the API sends it, asking to retry after 1 ms."""
     return httpx2.Response(
