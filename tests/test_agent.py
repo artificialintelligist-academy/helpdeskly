@@ -49,6 +49,7 @@ def test_ask_sends_the_question_with_the_shop_instructions(api_key):
         "messages": [FIRST_MESSAGE],
         "tools": TOOLS,
         "cache_control": CACHE_CONTROL,
+        "output_config": {"effort": "medium"},
         "fallbacks": "default",
         "stream": True,
     }
@@ -137,6 +138,7 @@ def test_ask_runs_the_tool_and_sends_the_result_back(api_key, capsys):
         ],
         "tools": TOOLS,
         "cache_control": CACHE_CONTROL,
+        "output_config": {"effort": "medium"},
         "fallbacks": "default",
         "stream": True,
     }

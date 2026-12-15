@@ -224,11 +224,33 @@ What depends on the wording, such as whether a reply promises a refund, goes to 
 | `speaks-to-the-customer` | has no note to itself or to the team |
 | `grounded-in-tools` | gives only order details that its tools returned, translated or not |
 
-A case passes only when all its trials pass. At the end the run prints a line for each case, such as `FAIL 2/3 email-given-earlier`, and exits with 1 when any case fails. A whole run sends about 60 requests to Claude and about 20 to the judge, billed to your account.
+A case passes only when all its trials pass. Each trial ends with what it cost, Helpdeskly's requests and the judge's apart. At the end the run prints a line for each case with what one trial cost Helpdeskly on average, such as `FAIL 2/3 email-given-earlier, $0.0412 per trial`, and what Helpdeskly and the judge cost in total. It exits with 1 when any case fails. A whole run sends about 60 requests to Claude and about 20 to the judge, billed to your account.
 
 - `--case email-given-earlier` runs only that case. Repeat it to run more cases.
 - `--trials 1` sets how many times each case runs.
+- `--model claude-sonnet-5-5` and `--effort low` choose the model and the effort Helpdeskly answers with, to compare them. Helpdeskly itself always answers with `claude-opus-5-5` at effort `medium`.
 - `--verbose` logs the tokens and the time of each request.
+
+### What it costs
+
+The cost comes from the tokens each response used and the prices in [`src/helpdeskly/pricing.py`](src/helpdeskly/pricing.py), copied from [Anthropic's pricing page](https://platform.claude.com/docs/en/about-claude/pricing) on the date it says. Input, cache writes, cache reads and output each have their own price, a response that a fallback model finished is priced call by call, and a request in a Message Batch costs half. Only a model in that table can be chosen with `--model`. If a fallback model with no price there answers, the run says so below the totals instead of guessing.
+
+A model is chosen with data, not by its price alone: the cheapest model and effort that pass every case of the golden set.
+
+### The ticket exam
+
+[`evals/ticket_exam.jsonl`](evals/ticket_exam.jsonl) holds conversations whose ticket a person has already filled in: each case has the customer's messages, the replies and the fields the ticket must have. The summary is left out, because it can be worded in many ways. Ask Claude for those tickets after changing the ticket, its prompt or its model:
+
+```bash
+uv run --env-file .env python -m evals.ticket_exam
+```
+
+Filing a ticket is one request with nothing to run in between, and nobody waits for the exam, so every trial of every case goes to the API as one [Message Batch](https://platform.claude.com/docs/en/build-with-claude/batch-processing), at half the price. The run waits for the batch, saying how many requests are done every 30 seconds, and usually gets every ticket within the hour. Results come back in any order, so each one is matched to its trial by its `custom_id`. Each field must be what the person wrote, the order numbers in any order. Each case runs 3 times and passes only when all its trials pass. The run prints why each trial failed, a line for each case and what the batch cost, and exits with 1 when a case fails. Stopping the run with Ctrl+C cancels the batch, so the requests it has not run are not charged.
+
+The golden set cannot run in a batch: a request in a batch gets one answer, and Helpdeskly's replies need their tools run in between. The ticket exam does not run in CI, because a batch can take up to 24 hours.
+
+- `--model claude-haiku-5-5` chooses the model that fills in the tickets.
+- `--case` and `--trials` work as in the golden set.
 
 ### The judge's exam
 
