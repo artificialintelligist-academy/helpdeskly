@@ -1,7 +1,3 @@
-Tercera tanda (3b de 3). README y acciones finales.
-
-Fichero 11. Reemplazar README.md. Cambian la última frase del segundo párrafo y la sección nueva ### In CI.
-
 # Helpdeskly
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and asks a person before it gives any money back.
