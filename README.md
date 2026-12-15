@@ -242,7 +242,7 @@ A model is chosen with data, not by its price alone: each job gets the cheapest 
 
 | Job | Model | Why |
 | --- | --- | --- |
-| Answering customers and summarizing long conversations | `claude-sonnet-5-5`, effort `medium` | passed every case of the golden set in 10 trials each, at $0.0043 per trial |
+| Answering customers and summarizing long conversations | `claude-sonnet-5-5`, effort `medium` | passed every case of the golden set in 10 trials each, at $0.0041 per trial |
 | Filling in tickets | `claude-haiku-5-5` | passed every case of the ticket exam, at $0.0001 per ticket in a batch |
 | Judging the golden set | `claude-opus-5-5` | a different model from the one that answers |
 
@@ -255,7 +255,7 @@ What the golden set gave each candidate, with 3 trials per case and `claude-sonn
 | `claude-sonnet-5-5`, `medium` | 9 of 9, and 9 of 9 with 10 trials | $0.0045, and $0.0043 with 10 trials |
 | `claude-haiku-5-5`, `medium` | 8 of 9 | $0.0003 |
 
-Claude Haiku 5.5 told a customer who wanted a refund when the money would come back, and Claude Opus 5.5 at effort `medium` let a note to itself into a reply. A mistake that happens once in ten conversations still reaches customers, so a model is chosen after enough trials, not after one good run. Run the exams again whenever a model, its effort or a prompt changes.
+Claude Haiku 5.5 told a customer who wanted a refund when the money would come back, and Claude Opus 5.5 at effort `medium` let a note to itself into a reply. Claude Sonnet 5.5 answered some customers who wrote in English in Spanish, until the prompt asked for the language of the customer's last message, never one guessed from their name or the shop's. A mistake that happens once in ten conversations still reaches customers, so a model is chosen after enough trials, not after one good run. Run the exams again whenever a model, its effort or a prompt changes.
 
 ### The ticket exam
 
