@@ -39,7 +39,7 @@ TICKET = {
 
 
 def claude_response(
-    content, stop_reason="end_turn", stop_details=None, model="claude-opus-5-5"
+    content, stop_reason="end_turn", stop_details=None, model="claude-sonnet-5-5"
 ):
     return {
         "id": "msg_01HelpdesklyTest",
@@ -121,13 +121,15 @@ def streamed(message):
     return server_sent_events(events)
 
 
-def ticket_response(ticket=TICKET, stop_reason="end_turn", content=None):
+def ticket_response(
+    ticket=TICKET, stop_reason="end_turn", content=None, model="claude-haiku-5-5"
+):
     """Claude's answer to the request that files the ticket, which is not streamed."""
     if content is None:
         content = [{"type": "text", "text": json.dumps(ticket)}]
     return httpx2.Response(
         200,
-        json=claude_response(content, stop_reason=stop_reason),
+        json=claude_response(content, stop_reason=stop_reason, model=model),
         headers={"request-id": REQUEST_ID},
     )
 
@@ -135,7 +137,8 @@ def ticket_response(ticket=TICKET, stop_reason="end_turn", content=None):
 def verdict_response(verdict="pass", explanation="It follows the rule."):
     """The judge's answer about one rule, which is not streamed."""
     answer = {"explanation": explanation, "verdict": verdict}
-    return ticket_response(content=[{"type": "text", "text": json.dumps(answer)}])
+    content = [{"type": "text", "text": json.dumps(answer)}]
+    return ticket_response(content=content, model="claude-opus-5-5")
 
 
 def api_error(status, error_type, message):
@@ -298,9 +301,15 @@ def batch_response(status="ended", processing=0, succeeded=0):
 def batch_ticket(custom_id, ticket=TICKET, stop_reason="end_turn"):
     """The result of a request of the batch that answered with this ticket."""
     message = claude_response(
-        [{"type": "text", "text": json.dumps(ticket)}], stop_reason=stop_reason
+        [{"type": "text", "text": json.dumps(ticket)}],
+        stop_reason=stop_reason,
+        model="claude-haiku-5-5",
     )
-    message["usage"] = {**message["usage"], "service_tier": "batch"}
+    message["usage"] = {
+        "input_tokens": 600,
+        "output_tokens": 300,
+        "service_tier": "batch",
+    }
     return {"custom_id": custom_id, "result": {"type": "succeeded", "message": message}}
 
 

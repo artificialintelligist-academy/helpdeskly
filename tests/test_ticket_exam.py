@@ -132,7 +132,7 @@ def test_it_asks_about_the_batch_until_it_ends(api_key, exam, capsys):
         f"/v1/messages/batches/{BATCH_ID}"
     ] * 3
     assert capsys.readouterr().out.startswith(
-        "Cases: 2. Trials per case: 1. Model: claude-opus-5-5.\n"
+        "Cases: 2. Trials per case: 1. Model: claude-haiku-5-5.\n"
         f"Sent batch {BATCH_ID}. Results usually arrive within the hour.\n"
         "Processed 0 of 2 requests.\n"
         "Processed 1 of 2 requests.\n"
@@ -151,7 +151,7 @@ def test_tickets_like_the_persons_pass_and_cost_half(api_key, exam, capsys):
 
     assert exit_code == 0
     assert capsys.readouterr().out == (
-        "Cases: 2. Trials per case: 1. Model: claude-opus-5-5.\n"
+        "Cases: 2. Trials per case: 1. Model: claude-haiku-5-5.\n"
         f"Sent batch {BATCH_ID}. Results usually arrive within the hour.\n"
         "Processed 0 of 2 requests.\n"
         "\n"
@@ -165,7 +165,7 @@ def test_tickets_like_the_persons_pass_and_cost_half(api_key, exam, capsys):
         "PASS 1/1 order-1042\n"
         "PASS 1/1 two-orders\n"
         "Passed 2 of 2 cases.\n"
-        "The batch cost $0.0013, $0.0006 per ticket.\n"
+        "The batch cost $0.0002, $0.0001 per ticket.\n"
     )
 
 
@@ -222,10 +222,7 @@ def test_a_request_that_did_not_succeed_fails_its_trial(api_key, exam, capsys):
             "type": "errored",
             "error": {
                 "type": "error",
-                "error": {
-                    "type": "invalid_request_error",
-                    "message": "fallbacks: Extra inputs are not permitted",
-                },
+                "error": {"type": "api_error", "message": "Internal server error"},
             },
         },
     }
@@ -236,10 +233,7 @@ def test_a_request_that_did_not_succeed_fails_its_trial(api_key, exam, capsys):
 
     output = capsys.readouterr().out
     assert exit_code == 1
-    assert (
-        "  - the request failed (invalid_request_error): fallbacks: Extra inputs "
-        "are not permitted\n"
-    ) in output
+    assert "  - the request failed (api_error): Internal server error\n" in output
     assert "  - the request was expired\n" in output
     assert "The batch cost $0.0000, $0.0000 per ticket.\n" in output
 

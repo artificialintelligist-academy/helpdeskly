@@ -180,13 +180,14 @@ def test_chat_summarizes_a_long_conversation_before_the_next_reply(
     assert exit_code == 0
     assert requests[1].headers["anthropic-beta"] == "compact-2026-09-04"
     assert json.loads(requests[1].content) == {
-        "model": "claude-opus-5-5",
+        "model": "claude-sonnet-5-5",
         "max_tokens": 16000,
         "system": SYSTEM_PROMPT,
         "messages": sent_messages(requests[0])
         + [{"role": "assistant", "content": [{"type": "text", "text": ANSWER}]}],
         "tools": TOOLS,
         "cache_control": CACHE_CONTROL,
+        "output_config": {"effort": "medium"},
         "compaction": {"type": "summarize", "instructions": COMPACTION_INSTRUCTIONS},
         "stream": True,
     }

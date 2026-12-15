@@ -100,11 +100,7 @@ def custom_id(case: TicketCase, trial: int) -> str:
 def batch_requests(
     cases: Sequence[TicketCase], trials: int, model: str
 ) -> list[Request]:
-    """One request for each trial of each case, the same request Helpdeskly sends.
-
-    Batches do not take a fallback model, which Helpdeskly adds when it
-    files a ticket, so a ticket Claude declines fails its trial.
-    """
+    """One request for each trial of each case, the same request Helpdeskly sends."""
     return [
         {
             "custom_id": custom_id(case, trial),

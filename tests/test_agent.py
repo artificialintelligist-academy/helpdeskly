@@ -43,7 +43,7 @@ def test_ask_sends_the_question_with_the_shop_instructions(api_key):
         "pool": 60,
     }
     assert json.loads(requests[0].content) == {
-        "model": "claude-opus-5-5",
+        "model": "claude-sonnet-5-5",
         "max_tokens": 16000,
         "system": SYSTEM_PROMPT,
         "messages": [FIRST_MESSAGE],
@@ -125,7 +125,7 @@ def test_ask_runs_the_tool_and_sends_the_result_back(api_key, capsys):
     assert output.err == ""
     assert len(requests) == 3
     assert json.loads(requests[1].content) == {
-        "model": "claude-opus-5-5",
+        "model": "claude-sonnet-5-5",
         "max_tokens": 16000,
         "system": SYSTEM_PROMPT,
         "messages": [
@@ -217,8 +217,8 @@ def test_ask_drops_what_the_declining_model_left_before_a_fallback(api_key):
     requests = []
     fallback = {
         "type": "fallback",
-        "from": {"model": "claude-opus-5-5"},
-        "to": {"model": "claude-opus-4-8"},
+        "from": {"model": "claude-sonnet-5-5"},
+        "to": {"model": "claude-sonnet-5"},
         "trigger": {"type": "refusal", "category": "cyber"},
     }
     text = {"type": "text", "text": "Let me look up your order."}
@@ -230,7 +230,7 @@ def test_ask_drops_what_the_declining_model_left_before_a_fallback(api_key):
         find_order_call("toolu_01B", 1042),
     ]
     tool_calls = claude_response(
-        content, stop_reason="tool_use", model="claude-opus-4-8"
+        content, stop_reason="tool_use", model="claude-sonnet-5"
     )
     answer = claude_response([{"type": "text", "text": ORDER_ANSWER}])
     client = fake_client([tool_calls, answer, ticket_response()], requests)
@@ -286,24 +286,24 @@ def test_ask_says_when_a_fallback_model_answered(api_key, capsys):
         [
             {
                 "type": "fallback",
-                "from": {"model": "claude-opus-5-5"},
-                "to": {"model": "claude-opus-4-8"},
+                "from": {"model": "claude-sonnet-5-5"},
+                "to": {"model": "claude-sonnet-5"},
                 "trigger": {"type": "refusal", "category": "cyber"},
             },
             {"type": "text", "text": ANSWER},
         ],
-        model="claude-opus-4-8",
+        model="claude-sonnet-5",
     )
     response["usage"]["iterations"] = [
         {
             "type": "message",
-            "model": "claude-opus-5-5",
+            "model": "claude-sonnet-5-5",
             "input_tokens": 120,
             "output_tokens": 0,
         },
         {
             "type": "fallback_message",
-            "model": "claude-opus-4-8",
+            "model": "claude-sonnet-5",
             "input_tokens": 120,
             "output_tokens": 40,
         },
@@ -315,4 +315,4 @@ def test_ask_says_when_a_fallback_model_answered(api_key, capsys):
     output = capsys.readouterr()
     assert exit_code == 0
     assert output.out == ANSWER + "\n"
-    assert output.err == "Answered by the fallback model claude-opus-4-8.\n"
+    assert output.err == "Answered by the fallback model claude-sonnet-5.\n"

@@ -10,14 +10,7 @@ from anthropic.types.beta import BetaMessage
 from anthropic.types.beta.message_create_params import MessageCreateParamsNonStreaming
 
 from helpdeskly.agent import SHOP_NAME
-from helpdeskly.client import (
-    FALLBACK_BETA,
-    MAX_TOKENS,
-    MODEL,
-    Effort,
-    log_usage,
-    reply_text,
-)
+from helpdeskly.client import MAX_TOKENS, Effort, log_usage, reply_text
 from helpdeskly.tickets import Ticket
 
 TICKET_SYSTEM_PROMPT = f"""\
@@ -25,7 +18,8 @@ You file a ticket for each conversation of {SHOP_NAME}'s customer support. You \
 get each message of the customer and the reply they were sent, in order. Fill \
 in the ticket only from what they say: never guess."""
 TICKET_FORMAT = {"type": "json_schema", "schema": anthropic.transform_schema(Ticket)}
-TICKET_MODEL = MODEL
+# The cheapest model that passes the ticket exam.
+TICKET_MODEL = "claude-haiku-5-5"
 TICKET_EFFORT: Effort = "low"
 TICKET_REQUEST = "Ticket"
 
@@ -56,8 +50,8 @@ def ticket_request(
     which no other ticket shares, so it would be written to the cache and
     never read back.
 
-    Helpdeskly sends it with the default model, and the evals send the same
-    request to other models, in a Message Batch.
+    Helpdeskly sends it with TICKET_MODEL, and the ticket exam sends the
+    same request, to any model, in a Message Batch.
     """
     conversation = "\n\n".join(
         f"<customer_message>\n{turn.question}\n</customer_message>\n\n"
@@ -76,15 +70,12 @@ def ticket_request(
 def write_ticket(client: anthropic.Anthropic, turns: Sequence[Turn]) -> Ticket:
     """Ask Claude to fill in the ticket of a conversation, and check it.
 
-    The request has a fallback model in case Claude declines. It is not
-    streamed: when a fallback model takes over a request that is not
-    streamed, the API leaves out what the declining model had written, so
-    the text of the response is the fallback model's whole answer.
+    The request is not streamed, because the answer is short. It has no
+    fallback model: Claude Haiku 5.5 has none, so a ticket Claude declines
+    is not filed.
     """
     started = time.perf_counter()
-    message = client.beta.messages.create(
-        **ticket_request(turns), fallbacks="default", betas=[FALLBACK_BETA]
-    )
+    message = client.beta.messages.create(**ticket_request(turns))
     log_usage(TICKET_REQUEST, message, started)
     return read_ticket(message)
 

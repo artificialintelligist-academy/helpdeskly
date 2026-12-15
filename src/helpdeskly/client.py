@@ -13,7 +13,8 @@ from helpdeskly.pricing import charge
 
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 
-MODEL = "claude-opus-5-5"
+# The model that answers customers: the cheapest that passes the golden set.
+MODEL = "claude-sonnet-5-5"
 EFFORTS: tuple[Effort, ...] = get_args(Effort)
 MAX_TOKENS = 16000
 TIMEOUT_SECONDS = 60

@@ -29,7 +29,7 @@ from helpdeskly.client import (
 from helpdeskly.tools import TOOLS
 
 JUDGE_RULES_PATH = Path(__file__).with_name("judge_rules.jsonl")
-JUDGE_MODEL = "claude-sonnet-5-5"
+JUDGE_MODEL = "claude-opus-5-5"
 JUDGE_EFFORT = "high"
 JUDGE_REQUEST = "Judge"
 CAPABILITIES = "\n".join(f"- {tool['name']}: {tool['description']}" for tool in TOOLS)
