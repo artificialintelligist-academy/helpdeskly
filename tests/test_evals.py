@@ -9,6 +9,7 @@ from fakes import (
     fake_client,
     find_order_call,
     logged_requests,
+    refused_identity_client,
     track_shipment_call,
     verdict_response,
 )
@@ -408,8 +409,24 @@ def test_an_api_error_stops_the_run(api_key, capsys):
     )
 
 
-def test_without_an_api_key_nothing_is_sent(monkeypatch, capsys):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+def test_a_refused_identity_stops_the_run_in_one_line(api_key, capsys):
+    requests = []
+
+    exit_code = main(["--trials", "1"], client=refused_identity_client(requests))
+
+    assert exit_code == 1
+    assert requests == []
+    assert capsys.readouterr().err == (
+        "Could not sign in to the Anthropic API. Token exchange failed "
+        "(HTTP 401): {'error': 'invalid_grant', 'error_description': "
+        "'Authentication failed'} Ensure your federation rule matches your "
+        "identity token. View your authentication events in the Workload "
+        "identity page of Claude Console for more details. "
+        f"[request_id={REQUEST_ID}]\n"
+    )
+
+
+def test_without_credentials_nothing_is_sent(no_credentials, capsys):
     requests = []
 
     exit_code = main([], client=fake_client([], requests))
@@ -417,7 +434,8 @@ def test_without_an_api_key_nothing_is_sent(monkeypatch, capsys):
     assert exit_code == 1
     assert requests == []
     assert capsys.readouterr().err == (
-        "ANTHROPIC_API_KEY: missing. Run: uv run --env-file .env python -m evals\n"
+        "No credentials for the Anthropic API. "
+        "Run: uv run --env-file .env python -m evals\n"
     )
 
 

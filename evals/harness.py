@@ -2,7 +2,6 @@
 
 import argparse
 import logging
-import os
 import sys
 import tempfile
 from collections.abc import Sequence
@@ -11,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import anthropic
+from anthropic.lib.credentials import WorkloadIdentityError
 from anthropic.types.beta import BetaMessageParam
 
 from evals.golden_set import Case, load_cases
@@ -19,7 +19,7 @@ from evals.jsonl import InvalidEvalFile
 from evals.judge import JUDGE_MODEL, make_judge
 from helpdeskly import storage
 from helpdeskly.agent import ask_claude, explain_unfinished_reply, reply_with_sources
-from helpdeskly.client import API_KEY_VARIABLE, MODEL, explain_api_error, make_client
+from helpdeskly.client import MODEL, explain_api_error, has_credentials, make_client
 from helpdeskly.seed import add_test_orders
 
 DEFAULT_TRIALS = 3
@@ -193,9 +193,10 @@ def main(
     unknown = sorted(set(args.case) - {case.id for case in cases})
     if unknown:
         parser.error(f"no case has the id {', '.join(unknown)}")
-    if not os.environ.get(API_KEY_VARIABLE, ""):
+    if not has_credentials():
         print(
-            f"{API_KEY_VARIABLE}: missing. Run: uv run --env-file .env python -m evals",
+            "No credentials for the Anthropic API. "
+            "Run: uv run --env-file .env python -m evals",
             file=sys.stderr,
         )
         return 1
@@ -204,7 +205,11 @@ def main(
         results = run_golden_set(
             client or make_client(), selected_cases(cases, args.case), args.trials
         )
-    except (anthropic.APIStatusError, anthropic.APIConnectionError) as error:
+    except (
+        anthropic.APIStatusError,
+        anthropic.APIConnectionError,
+        WorkloadIdentityError,
+    ) as error:
         print(explain_api_error(error), file=sys.stderr)
         return 1
     return 0 if all(result.verdict == "PASS" for result in results) else 1

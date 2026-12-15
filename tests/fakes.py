@@ -6,6 +6,7 @@ from contextlib import closing
 
 import anthropic
 import httpx2
+from anthropic.lib.credentials import WorkloadIdentityCredentials
 
 from helpdeskly import storage
 from helpdeskly.client import make_client
@@ -167,6 +168,42 @@ def fake_client(responses, requests):
         http_client=anthropic.DefaultHttpxClient(
             transport=httpx2.MockTransport(handler)
         )
+    )
+
+
+def refused_identity_client(requests):
+    """A client signing in with a job's identity, which Anthropic refuses.
+
+    The SDK trades the identity for a token before the first request, so
+    the refusal arrives before any request reaches the API.
+    """
+
+    def token_endpoint(request):
+        return httpx2.Response(
+            401,
+            json={
+                "error": "invalid_grant",
+                "error_description": "Authentication failed",
+            },
+            headers={"request-id": REQUEST_ID},
+        )
+
+    def api(request):
+        requests.append(request)
+        raise AssertionError("no request should reach the API")
+
+    credentials = WorkloadIdentityCredentials(
+        identity_token_provider=lambda: "eyJhbGciOiJSUzI1NiJ9.e30.c2lnbmF0dXJl",
+        federation_rule_id="fdrl_01HelpdesklyCi",
+        organization_id="5f0c6a3e-2b1d-4c8e-9a7f-1d2e3f4a5b6c",
+        workspace_id="wrkspc_01HelpdesklyCi",
+        http_client=httpx2.Client(transport=httpx2.MockTransport(token_endpoint)),
+    )
+    return anthropic.Anthropic(
+        credentials=credentials,
+        http_client=anthropic.DefaultHttpxClient(
+            transport=httpx2.MockTransport(api)
+        ),
     )
 
 
