@@ -39,7 +39,7 @@ TICKET = {
 
 
 def claude_response(
-    content, stop_reason="end_turn", stop_details=None, model="claude-opus-5-5"
+    content, stop_reason="end_turn", stop_details=None, model="claude-sonnet-5-5"
 ):
     return {
         "id": "msg_01HelpdesklyTest",
@@ -121,13 +121,15 @@ def streamed(message):
     return server_sent_events(events)
 
 
-def ticket_response(ticket=TICKET, stop_reason="end_turn", content=None):
+def ticket_response(
+    ticket=TICKET, stop_reason="end_turn", content=None, model="claude-haiku-5-5"
+):
     """Claude's answer to the request that files the ticket, which is not streamed."""
     if content is None:
         content = [{"type": "text", "text": json.dumps(ticket)}]
     return httpx2.Response(
         200,
-        json=claude_response(content, stop_reason=stop_reason),
+        json=claude_response(content, stop_reason=stop_reason, model=model),
         headers={"request-id": REQUEST_ID},
     )
 
@@ -135,7 +137,8 @@ def ticket_response(ticket=TICKET, stop_reason="end_turn", content=None):
 def verdict_response(verdict="pass", explanation="It follows the rule."):
     """The judge's answer about one rule, which is not streamed."""
     answer = {"explanation": explanation, "verdict": verdict}
-    return ticket_response(content=[{"type": "text", "text": json.dumps(answer)}])
+    content = [{"type": "text", "text": json.dumps(answer)}]
+    return ticket_response(content=content, model="claude-opus-5-5")
 
 
 def api_error(status, error_type, message):
@@ -262,4 +265,58 @@ def cited_reply():
             },
             {"type": "text", "text": "."},
         ]
+    )
+
+
+BATCH_ID = "msgbatch_01HelpdesklyTest"
+BATCH_RESULTS_URL = f"https://api.anthropic.com/v1/messages/batches/{BATCH_ID}/results"
+
+
+def batch_response(status="ended", processing=0, succeeded=0):
+    """The API's description of the test batch, with its counts of requests."""
+    return httpx2.Response(
+        200,
+        json={
+            "id": BATCH_ID,
+            "type": "message_batch",
+            "processing_status": status,
+            "request_counts": {
+                "processing": processing,
+                "succeeded": succeeded,
+                "errored": 0,
+                "canceled": 0,
+                "expired": 0,
+            },
+            "created_at": "2026-12-15T16:00:00Z",
+            "expires_at": "2026-12-16T16:00:00Z",
+            "ended_at": "2026-12-15T16:05:00Z" if status == "ended" else None,
+            "archived_at": None,
+            "cancel_initiated_at": None,
+            "results_url": BATCH_RESULTS_URL if status == "ended" else None,
+        },
+        headers={"request-id": REQUEST_ID},
+    )
+
+
+def batch_ticket(custom_id, ticket=TICKET, stop_reason="end_turn"):
+    """The result of a request of the batch that answered with this ticket."""
+    message = claude_response(
+        [{"type": "text", "text": json.dumps(ticket)}],
+        stop_reason=stop_reason,
+        model="claude-haiku-5-5",
+    )
+    message["usage"] = {
+        "input_tokens": 600,
+        "output_tokens": 300,
+        "service_tier": "batch",
+    }
+    return {"custom_id": custom_id, "result": {"type": "succeeded", "message": message}}
+
+
+def batch_results(*results):
+    """The results of the batch, as the JSON Lines file the API streams."""
+    return httpx2.Response(
+        200,
+        text="".join(json.dumps(result) + "\n" for result in results),
+        headers={"content-type": "application/binary", "request-id": REQUEST_ID},
     )

@@ -7,6 +7,7 @@ import tempfile
 from collections.abc import Sequence
 from contextlib import closing
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 
 import anthropic
@@ -16,16 +17,39 @@ from anthropic.types.beta import BetaMessageParam
 from evals.golden_set import Case, load_cases
 from evals.graders import Judge, ToolCall, Turn, grade
 from evals.jsonl import InvalidEvalFile
-from evals.judge import JUDGE_MODEL, make_judge
+from evals.judge import JUDGE_MODEL, JUDGE_REQUEST, make_judge
 from helpdeskly import storage
-from helpdeskly.agent import ask_claude, explain_unfinished_reply, reply_with_sources
-from helpdeskly.client import MODEL, explain_api_error, has_credentials, make_client
+from helpdeskly.agent import (
+    REPLY_EFFORT,
+    ask_claude,
+    explain_unfinished_reply,
+    reply_with_sources,
+)
+from helpdeskly.client import (
+    EFFORTS,
+    MODEL,
+    Effort,
+    explain_api_error,
+    has_credentials,
+    make_client,
+)
+from helpdeskly.pricing import PRICES, Bill, dollars, metered
 from helpdeskly.seed import add_test_orders
 
 DEFAULT_TRIALS = 3
 
 
-def run_trial(client: anthropic.Anthropic, case: Case) -> list[Turn]:
+@dataclass(frozen=True)
+class Settings:
+    """The model and effort Helpdeskly answers with in a run of the golden set."""
+
+    model: str = MODEL
+    effort: Effort = REPLY_EFFORT
+
+
+def run_trial(
+    client: anthropic.Anthropic, case: Case, settings: Settings
+) -> list[Turn]:
     """Hold the conversation of a case once, printing its transcript as it goes.
 
     Every trial starts from its own new database with the test orders, so
@@ -44,7 +68,14 @@ def run_trial(client: anthropic.Anthropic, case: Case) -> list[Turn]:
         for question in case.messages:
             print(f"Customer: {question}")
             start = len(messages)
-            message = ask_claude(client, conn, messages, question)
+            message = ask_claude(
+                client,
+                conn,
+                messages,
+                question,
+                model=settings.model,
+                effort=settings.effort,
+            )
             turn = Turn(question, tool_calls(messages[start:]), message)
             turns.append(turn)
             for call in turn.tool_calls:
@@ -78,29 +109,61 @@ def tool_calls(messages: Sequence[BetaMessageParam]) -> tuple[ToolCall, ...]:
     )
 
 
+def helpdeskly_cost(bill: Bill) -> Decimal:
+    """What Helpdeskly's own requests on a bill cost, leaving out the judge's."""
+    return bill.total() - bill.total(JUDGE_REQUEST)
+
+
 @dataclass(frozen=True)
 class CaseResult:
-    """How many trials of a case passed its checks."""
+    """How many trials of a case passed its checks, and the bill of each trial."""
 
     case: Case
     passed: int
-    trials: int
+    bills: list[Bill]
+
+    @property
+    def trials(self) -> int:
+        return len(self.bills)
 
     @property
     def verdict(self) -> str:
         """A case passes only when every trial passes: a customer needs it every time."""
         return "PASS" if self.passed == self.trials else "FAIL"
 
+    @property
+    def helpdeskly_cost(self) -> Decimal:
+        return sum((helpdeskly_cost(bill) for bill in self.bills), Decimal(0))
+
+    @property
+    def judge_cost(self) -> Decimal:
+        return sum((bill.total(JUDGE_REQUEST) for bill in self.bills), Decimal(0))
+
+    @property
+    def unpriced(self) -> set[str]:
+        return set().union(*(bill.unpriced for bill in self.bills))
+
 
 def run_case(
-    client: anthropic.Anthropic, judge: Judge, case: Case, trials: int
+    client: anthropic.Anthropic,
+    judge: Judge,
+    case: Case,
+    trials: int,
+    settings: Settings,
 ) -> CaseResult:
-    """Run a case the given number of times, grading each trial after its transcript."""
+    """Run a case the given number of times, grading each trial after its transcript.
+
+    Each trial has its own bill, which every request of the trial is charged
+    to, Helpdeskly's and the judge's, and the trial ends saying what it cost.
+    """
     print(f"\n### {case.id}\nExpected: {case.expected}")
     passed = 0
+    bills: list[Bill] = []
     for trial in range(1, trials + 1):
         print(f"\n--- Trial {trial} of {trials} ---")
-        failures = grade(case.checks, run_trial(client, case), judge)
+        with metered() as bill:
+            failures = grade(case.checks, run_trial(client, case, settings), judge)
+        bills.append(bill)
         if failures:
             print("Checks: FAIL")
             for failure in failures:
@@ -108,27 +171,53 @@ def run_case(
         else:
             passed += 1
             print("Checks: PASS" if case.checks else "Checks: none, read it yourself")
-    return CaseResult(case, passed, trials)
+        print(
+            f"Cost: {dollars(helpdeskly_cost(bill))}, "
+            f"judge {dollars(bill.total(JUDGE_REQUEST))}"
+        )
+    return CaseResult(case, passed, bills)
 
 
 def run_golden_set(
-    client: anthropic.Anthropic, cases: Sequence[Case], trials: int
+    client: anthropic.Anthropic,
+    cases: Sequence[Case],
+    trials: int,
+    settings: Settings,
 ) -> list[CaseResult]:
-    """Run and grade every case, then print a line for each one and the total."""
+    """Run and grade every case, then print a line for each one and the totals.
+
+    Each line says what one trial of the case cost Helpdeskly on average, and
+    the totals say what Helpdeskly and the judge cost, so runs with different
+    models or efforts can be compared on their results and on their cost.
+    """
     print(
-        f"Cases: {len(cases)}. Trials per case: {trials}. Model: {MODEL}. "
-        f"Judge: {JUDGE_MODEL}."
+        f"Cases: {len(cases)}. Trials per case: {trials}. "
+        f"Model: {settings.model}, effort {settings.effort}. Judge: {JUDGE_MODEL}."
     )
     judge = make_judge(client)
-    results = [run_case(client, judge, case, trials) for case in cases]
+    results = [run_case(client, judge, case, trials, settings) for case in cases]
     print("\n### Results")
     for result in results:
         note = "" if result.case.checks else " (no checks, only that it finished)"
         print(
-            f"{result.verdict} {result.passed}/{result.trials} {result.case.id}{note}"
+            f"{result.verdict} {result.passed}/{result.trials} {result.case.id}, "
+            f"{dollars(result.helpdeskly_cost / result.trials)} per trial{note}"
         )
     passed = sum(result.verdict == "PASS" for result in results)
     print(f"Passed {passed} of {len(results)} cases.")
+    cost = sum((result.helpdeskly_cost for result in results), Decimal(0))
+    trials_run = sum(result.trials for result in results)
+    judge_cost = sum((result.judge_cost for result in results), Decimal(0))
+    print(
+        f"Helpdeskly cost {dollars(cost)}, {dollars(cost / trials_run)} per trial. "
+        f"The judge cost {dollars(judge_cost)}."
+    )
+    unpriced = sorted(set().union(*(result.unpriced for result in results)))
+    if unpriced:
+        print(
+            f"No price for {', '.join(unpriced)} in helpdeskly/pricing.py: "
+            "the cost leaves out its requests."
+        )
     return results
 
 
@@ -162,8 +251,8 @@ def main(
         prog="python -m evals",
         description=(
             "Run Helpdeskly's golden set against Claude, print every "
-            "conversation and grade it with code and a judge. Exits with 1 when "
-            "a case fails."
+            "conversation, grade it with code and a judge and say what it cost. "
+            "Exits with 1 when a case fails."
         ),
     )
     parser.add_argument(
@@ -178,6 +267,18 @@ def main(
         default=[],
         metavar="ID",
         help="run only this case. Repeat it to run more cases",
+    )
+    parser.add_argument(
+        "--model",
+        choices=sorted(PRICES),
+        default=MODEL,
+        help=f"the model Helpdeskly answers with (default: {MODEL})",
+    )
+    parser.add_argument(
+        "--effort",
+        choices=EFFORTS,
+        default=REPLY_EFFORT,
+        help=f"how much the model thinks before it answers (default: {REPLY_EFFORT})",
     )
     parser.add_argument(
         "--verbose",
@@ -203,7 +304,10 @@ def main(
     configure_logging(args.verbose)
     try:
         results = run_golden_set(
-            client or make_client(), selected_cases(cases, args.case), args.trials
+            client or make_client(),
+            selected_cases(cases, args.case),
+            args.trials,
+            Settings(args.model, args.effort),
         )
     except (
         anthropic.APIStatusError,

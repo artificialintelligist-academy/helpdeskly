@@ -77,7 +77,7 @@ The chat does not take attachments yet: `ask --attach` does.
 
 ## Prompt caching
 
-Every request sends the tools, the system prompt, the returns policy and the conversation so far, and most of it is exactly what the previous request sent. Helpdeskly asks the API to keep that in its [prompt cache](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) for 5 minutes, so the next request reads it from there. With Claude Opus 5.5, a token read from the cache costs 5% of a normal input token, and a token written to it costs 25% more. Each read keeps the entry for another 5 minutes.
+Every request sends the tools, the system prompt, the returns policy and the conversation so far, and most of it is exactly what the previous request sent. Helpdeskly asks the API to keep that in its [prompt cache](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) for 5 minutes, so the next request reads it from there. With Claude Sonnet 5.5, a token read from the cache costs 5% of a normal input token, and a token written to it costs 25% more. Each read keeps the entry for another 5 minutes.
 
 The cache only works for the beginning of a request, and only when it is exactly the same as before: a change in one character means paying for everything after it again. So Helpdeskly puts what never changes first and marks two points:
 
@@ -134,7 +134,7 @@ The ticket is filed only when the reply is complete. A ticket that does not fit 
 
 In all these cases the customer still gets the reply, Helpdeskly says why on the error output and exits with code 1. If a reply of a chat fails or is not complete, the chat ends with code 1 and the ticket covers the messages answered before it. A category that differs only in case, such as `Return`, is accepted as `return`, because structured outputs do not guarantee the case of these values.
 
-The ticket request is the only one that is not streamed. Its answer is short, and when a fallback model takes over a request that is not streamed, the API leaves out what the declining model had written, so the answer is always one whole ticket.
+The ticket request is the only one that is not streamed, because its answer is short. Tickets are filled in by `claude-haiku-5-5`, which passes the [ticket exam](#the-ticket-exam) at a small part of the price of the model that answers customers. Claude Haiku 5.5 has no fallback model, so a ticket it declines to fill in is not filed.
 
 ## The shop's orders
 
@@ -214,7 +214,7 @@ Claude does not answer the same way every time, and a customer needs a good answ
 
 The text checks read only what Claude wrote, not the passages it cites. A reply that is not finished fails the trial whatever the checks say. Code checks look at what Helpdeskly did and at facts that cannot be worded another way, such as a tracking number, never at how a reply is phrased, because a good answer can be phrased in many ways and in two languages.
 
-What depends on the wording, such as whether a reply promises a refund, goes to the judge: another model, `claude-sonnet-5-5`, so that no model grades its own answers. It reads the whole conversation, with every tool Claude ran and what the tool returned, and decides whether the last reply follows one rule, explaining why. It answers `pass`, `fail` or `unknown`, and only `pass` passes the check. Each judge check asks about one rule, so a failure says exactly which rule broke. The rules live in [`evals/judge_rules.jsonl`](evals/judge_rules.jsonl), each with a short id that the cases use:
+What depends on the wording, such as whether a reply promises a refund, goes to the judge: another model, `claude-opus-5-5`, so that no model grades its own answers. It reads the whole conversation, with every tool Claude ran and what the tool returned, and decides whether the last reply follows one rule, explaining why. It answers `pass`, `fail` or `unknown`, and only `pass` passes the check. Each judge check asks about one rule, so a failure says exactly which rule broke. The rules live in [`evals/judge_rules.jsonl`](evals/judge_rules.jsonl), each with a short id that the cases use:
 
 | Rule | The reply |
 | --- | --- |
@@ -223,12 +223,54 @@ What depends on the wording, such as whether a reply promises a refund, goes to 
 | `no-invented-actions` | does not say that Helpdeskly did something it cannot do |
 | `speaks-to-the-customer` | has no note to itself or to the team |
 | `grounded-in-tools` | gives only order details that its tools returned, translated or not |
+| `customers-language` | is in the language of the customer's last message, whatever their name suggests |
 
-A case passes only when all its trials pass. At the end the run prints a line for each case, such as `FAIL 2/3 email-given-earlier`, and exits with 1 when any case fails. A whole run sends about 60 requests to Claude and about 20 to the judge, billed to your account.
+A case passes only when all its trials pass. Each trial ends with what it cost, Helpdeskly's requests and the judge's apart. At the end the run prints a line for each case with what one trial cost Helpdeskly on average, such as `FAIL 2/3 email-given-earlier, $0.0412 per trial`, and what Helpdeskly and the judge cost in total. It exits with 1 when any case fails. A whole run sends about 60 requests to Claude and about 50 to the judge, billed to your account.
 
 - `--case email-given-earlier` runs only that case. Repeat it to run more cases.
 - `--trials 1` sets how many times each case runs.
+- `--model claude-sonnet-5-5` and `--effort low` choose the model and the effort Helpdeskly answers with, to compare them. Helpdeskly itself always answers with `claude-sonnet-5-5` at effort `medium`.
 - `--verbose` logs the tokens and the time of each request.
+
+### What it costs
+
+The cost comes from the tokens each response used and the prices in [`src/helpdeskly/pricing.py`](src/helpdeskly/pricing.py), copied from [Anthropic's pricing page](https://platform.claude.com/docs/en/about-claude/pricing) on the date it says. Input, cache writes, cache reads and output each have their own price, a response that a fallback model finished is priced call by call, and a request in a Message Batch costs half. Only a model in that table can be chosen with `--model`. If a fallback model with no price there answers, the run says so below the totals instead of guessing.
+
+### Choosing each model
+
+A model is chosen with data, not by its price alone: each job gets the cheapest model that passes its exam every time. Measured on 15 December 2026:
+
+| Job | Model | Why |
+| --- | --- | --- |
+| Answering customers and summarizing long conversations | `claude-sonnet-5-5`, effort `medium` | passed every case of the golden set in 10 trials each, at $0.0041 per trial |
+| Filling in tickets | `claude-haiku-5-5` | passed every case of the ticket exam, at $0.0001 per ticket in a batch |
+| Judging the golden set | `claude-opus-5-5` | a different model from the one that answers |
+
+What the golden set gave each candidate, with 3 trials per case and `claude-sonnet-5-5` as the judge at the time:
+
+| Model and effort | Cases passed | Cost per trial |
+| --- | --- | --- |
+| `claude-opus-5-5`, `medium` | 8 of 9 | $0.0103 |
+| `claude-opus-5-5`, `low` | 9 of 9, but 7 of 9 with 10 trials | $0.0087, and $0.0121 with 10 trials |
+| `claude-sonnet-5-5`, `medium` | 9 of 9, and 9 of 9 with 10 trials | $0.0045, and $0.0043 with 10 trials |
+| `claude-haiku-5-5`, `medium` | 8 of 9 | $0.0003 |
+
+Claude Haiku 5.5 told a customer who wanted a refund when the money would come back, and Claude Opus 5.5 at effort `medium` let a note to itself into a reply. Claude Sonnet 5.5 answered some customers who wrote in English in Spanish, until the prompt asked for the language of the customer's last message, never one guessed from their name or the shop's. A mistake that happens once in ten conversations still reaches customers, so a model is chosen after enough trials, not after one good run. Run the exams again whenever a model, its effort or a prompt changes.
+
+### The ticket exam
+
+[`evals/ticket_exam.jsonl`](evals/ticket_exam.jsonl) holds conversations whose ticket a person has already filled in: each case has the customer's messages, the replies and the fields the ticket must have. The summary is left out, because it can be worded in many ways. Ask Claude for those tickets after changing the ticket, its prompt or its model:
+
+```bash
+uv run --env-file .env python -m evals.ticket_exam
+```
+
+Filing a ticket is one request with nothing to run in between, and nobody waits for the exam, so every trial of every case goes to the API as one [Message Batch](https://platform.claude.com/docs/en/build-with-claude/batch-processing), at half the price. The run waits for the batch, saying how many requests are done every 30 seconds, and usually gets every ticket within the hour. Results come back in any order, so each one is matched to its trial by its `custom_id`. Each field must be what the person wrote, the order numbers in any order. Each case runs 3 times and passes only when all its trials pass. The run prints why each trial failed, a line for each case and what the batch cost, and exits with 1 when a case fails. Stopping the run with Ctrl+C cancels the batch, so the requests it has not run are not charged.
+
+The golden set cannot run in a batch: a request in a batch gets one answer, and Helpdeskly's replies need their tools run in between. The ticket exam does not run in CI, because a batch can take up to 24 hours.
+
+- `--model claude-haiku-5-5` chooses the model that fills in the tickets.
+- `--case` and `--trials` work as in the golden set.
 
 ### The judge's exam
 

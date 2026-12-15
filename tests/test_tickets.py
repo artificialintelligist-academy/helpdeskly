@@ -109,7 +109,7 @@ def test_ask_files_a_ticket_for_the_conversation(api_key):
 
     assert exit_code == 0
     assert json.loads(requests[1].content) == {
-        "model": "claude-opus-5-5",
+        "model": "claude-haiku-5-5",
         "max_tokens": 16000,
         "system": TICKET_SYSTEM_PROMPT,
         "messages": [
@@ -122,7 +122,6 @@ def test_ask_files_a_ticket_for_the_conversation(api_key):
             }
         ],
         "output_config": {"effort": "low", "format": TICKET_FORMAT},
-        "fallbacks": "default",
     }
     with closing(storage.connect()) as conn:
         row = conn.execute("SELECT * FROM tickets").fetchone()
@@ -200,21 +199,3 @@ def test_ask_keeps_the_reply_when_the_ticket_is_not_valid(api_key, capsys):
         "pattern '^[a-z]{2}$'."
     )
     assert_no_ticket_filed(capsys, exit_code, reason)
-
-
-def test_ask_files_the_ticket_a_fallback_model_wrote(api_key):
-    reply = claude_response([{"type": "text", "text": ANSWER}])
-    fallback = {
-        "type": "fallback",
-        "from": {"model": "claude-opus-5-5"},
-        "to": {"model": "claude-opus-4-8"},
-        "trigger": {"type": "refusal", "category": "cyber"},
-    }
-    content = [fallback, {"type": "text", "text": json.dumps(TICKET)}]
-    client = fake_client([reply, ticket_response(content=content)], [])
-
-    exit_code = main(["ask", QUESTION], client=client)
-
-    assert exit_code == 0
-    with closing(storage.connect()) as conn:
-        assert storage.count_tickets(conn)[Category.ORDER] == 1

@@ -5,7 +5,7 @@ import time
 import anthropic
 from anthropic.types.beta import BetaMessage, BetaMessageParam
 
-from helpdeskly.agent import SHOP_NAME, SYSTEM_PROMPT
+from helpdeskly.agent import REPLY_EFFORT, SHOP_NAME, SYSTEM_PROMPT
 from helpdeskly.client import (
     CACHE_CONTROL,
     COMPACTION_BETA,
@@ -55,8 +55,9 @@ def summarize_conversation(
     documents do not survive a summary, so the returns policy is sent again
     with the next message of the customer.
 
-    The request starts like the conversation's own requests, so it reads the
-    conversation from the cache instead of paying for all of it again.
+    The request starts like the conversation's own requests, with the same
+    model and effort, so it reads the conversation from the cache instead of
+    paying for all of it again.
 
     The request is streamed, so the timeout measures silence while Claude
     reads a long conversation. When Claude writes no summary, the
@@ -70,6 +71,7 @@ def summarize_conversation(
         messages=messages,
         tools=TOOLS,
         cache_control=CACHE_CONTROL,
+        output_config={"effort": REPLY_EFFORT},
         compaction={"type": "summarize", "instructions": COMPACTION_INSTRUCTIONS},
         betas=[COMPACTION_BETA],
     ) as stream:

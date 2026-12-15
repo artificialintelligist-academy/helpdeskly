@@ -29,8 +29,9 @@ from helpdeskly.client import (
 from helpdeskly.tools import TOOLS
 
 JUDGE_RULES_PATH = Path(__file__).with_name("judge_rules.jsonl")
-JUDGE_MODEL = "claude-sonnet-5-5"
+JUDGE_MODEL = "claude-opus-5-5"
 JUDGE_EFFORT = "high"
+JUDGE_REQUEST = "Judge"
 CAPABILITIES = "\n".join(f"- {tool['name']}: {tool['description']}" for tool in TOOLS)
 JUDGE_SYSTEM_PROMPT = f"""\
 You grade the replies of Helpdeskly, the customer support assistant of \
@@ -142,7 +143,7 @@ def ask_judge(
         fallbacks="default",
         betas=[FALLBACK_BETA],
     )
-    log_usage("Judge", message, started)
+    log_usage(JUDGE_REQUEST, message, started)
     if message.stop_reason != "end_turn":
         raise NoVerdict(
             f"the judge did not finish (stop_reason: {message.stop_reason})"

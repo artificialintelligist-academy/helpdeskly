@@ -3,12 +3,19 @@
 import logging
 import os
 import time
+from typing import Literal, get_args
 
 import anthropic
 from anthropic.lib.credentials import WorkloadIdentityError, default_credentials
 from anthropic.types.beta import BetaCacheControlEphemeralParam, BetaMessage
 
-MODEL = "claude-opus-5-5"
+from helpdeskly.pricing import charge
+
+Effort = Literal["low", "medium", "high", "xhigh", "max"]
+
+# The model that answers customers: the cheapest that passes the golden set.
+MODEL = "claude-sonnet-5-5"
+EFFORTS: tuple[Effort, ...] = get_args(Effort)
 MAX_TOKENS = 16000
 TIMEOUT_SECONDS = 60
 CONNECT_TIMEOUT_SECONDS = 5
@@ -45,7 +52,7 @@ def has_credentials() -> bool:
 
 
 def log_usage(request: str, message: BetaMessage, started: float) -> None:
-    """Log the tokens a request to Claude used and how long it took.
+    """Log the tokens a request to Claude used and how long it took, and charge it.
 
     The usage of each response is the only proof that the cache works: the
     tokens read from the cache cost much less than the rest of the input,
@@ -55,7 +62,11 @@ def log_usage(request: str, message: BetaMessage, started: float) -> None:
     model taking over, the API lists each call in usage.iterations and the
     top-level counts leave some of them out. A summary, for example, reports
     zero there, so the calls are added up instead.
+
+    Every request to Claude ends up here, so here is also where its cost is
+    added to the open bill, when something such as the evals opened one.
     """
+    charge(request, message)
     calls = message.usage.iterations or [message.usage]
     logger.info(
         "%s request: %d input tokens, %d read from the cache, %d written to the "

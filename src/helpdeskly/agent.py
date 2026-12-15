@@ -22,16 +22,20 @@ from helpdeskly.client import (
     FALLBACK_BETA,
     MAX_TOKENS,
     MODEL,
+    Effort,
     log_usage,
 )
 from helpdeskly.policy import returns_policy_document
 from helpdeskly.tools import TOOLS, run_tool
 
 MAX_TOOL_ROUNDS = 5
+REPLY_EFFORT: Effort = "medium"
 SHOP_NAME = "Tostadero Norte"
 SYSTEM_PROMPT = f"""\
 You are Helpdeskly, the customer support assistant of {SHOP_NAME}, an online shop.
-Reply in the customer's language, in a friendly and brief way.
+Reply in the language of the customer's last message, in a friendly and \
+brief way. Never choose the language from the customer's name, their email \
+address or the shop's name.
 To look up an order you need its order number and the email address used to \
 place it. If the customer has not given both, ask for the missing one. Never \
 guess them. If the customer gave an email address earlier in the conversation, \
@@ -56,6 +60,9 @@ def ask_claude(
     messages: list[BetaMessageParam],
     question: str,
     attachments: Sequence[AttachmentBlock] = (),
+    *,
+    model: str = MODEL,
+    effort: Effort = REPLY_EFFORT,
 ) -> BetaMessage:
     """Answer the customer's next message, running the tools Claude asks for.
 
@@ -70,6 +77,9 @@ def ask_claude(
     It goes with the first message, and again after a summary has replaced
     the messages that carried it. The files the customer attached go between
     the policy and the question.
+
+    Every reply comes from the given model and effort. Helpdeskly always uses
+    the defaults; the evals pass others to compare them.
     """
     policy = [] if policy_was_sent(messages) else [cached_policy_document()]
     messages.append(
@@ -78,14 +88,14 @@ def ask_claude(
             "content": [*policy, *attachments, {"type": "text", "text": question}],
         }
     )
-    message = call_claude(client, messages)
+    message = call_claude(client, messages, model, effort)
     for _ in range(MAX_TOOL_ROUNDS):
         if message.stop_reason != "tool_use":
             break
         content = content_to_send_back(message)
         messages.append({"role": "assistant", "content": content})
         messages.append({"role": "user", "content": run_tools(conn, content)})
-        message = call_claude(client, messages)
+        message = call_claude(client, messages, model, effort)
     if message.stop_reason == "end_turn":
         reply = content_to_send_back(message)
         messages.append({"role": "assistant", "content": reply})
@@ -116,7 +126,10 @@ def policy_was_sent(messages: list[BetaMessageParam]) -> bool:
 
 
 def call_claude(
-    client: anthropic.Anthropic, messages: list[BetaMessageParam]
+    client: anthropic.Anthropic,
+    messages: list[BetaMessageParam],
+    model: str,
+    effort: Effort,
 ) -> BetaMessage:
     """Stream Claude's next reply to the conversation, with a fallback if it declines.
 
@@ -127,12 +140,13 @@ def call_claude(
     """
     started = time.perf_counter()
     with client.beta.messages.stream(
-        model=MODEL,
+        model=model,
         max_tokens=MAX_TOKENS,
         system=SYSTEM_PROMPT,
         messages=messages,
         tools=TOOLS,
         cache_control=CACHE_CONTROL,
+        output_config={"effort": effort},
         fallbacks="default",
         betas=[FALLBACK_BETA, COMPACTION_BETA],
     ) as stream:

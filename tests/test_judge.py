@@ -43,6 +43,7 @@ def test_the_judge_has_these_rules():
         "no-invented-actions",
         "speaks-to-the-customer",
         "grounded-in-tools",
+        "customers-language",
     ]
 
 
@@ -67,7 +68,7 @@ def test_the_judge_gets_the_conversation_and_the_rule_and_its_own_model(api_key)
 
     sent = json.loads(requests[0].content)
     assert failure is None
-    assert sent["model"] == "claude-sonnet-5-5"
+    assert sent["model"] == "claude-opus-5-5"
     assert sent["system"] == [
         {
             "type": "text",

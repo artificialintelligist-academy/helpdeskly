@@ -57,7 +57,7 @@ def test_the_exam_passes_when_the_judge_agrees_with_every_example(
 
     assert exit_code == 0
     assert capsys.readouterr().out == (
-        "Examples: 2. Trials per example: 1. Judge: claude-sonnet-5-5.\n"
+        "Examples: 2. Trials per example: 1. Judge: claude-opus-5-5.\n"
         "\n"
         "### email-asked-for\n"
         "Rule: speaks-to-the-customer. A person says: pass.\n"
