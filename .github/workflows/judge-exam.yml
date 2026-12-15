@@ -1,0 +1,59 @@
+name: Judge exam
+
+on:
+  pull_request:
+    paths:
+      - evals/judge*
+      - src/helpdeskly/tools.py
+      - .github/actions/anthropic-identity/**
+      - .github/workflows/judge-exam.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: judge-exam-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  judge-exam:
+    name: Judge exam
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+      ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+      ANTHROPIC_SERVICE_ACCOUNT_ID: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.15"
+          enable-cache: true
+
+      - name: Install
+        run: uv sync --locked
+
+      - name: Sign in to Anthropic
+        uses: ./.github/actions/anthropic-identity
+
+      - name: Give the judge its exam
+        id: judge-exam
+        shell: bash
+        run: uv run python -u -m evals.judge_exam | tee "$RUNNER_TEMP/judge-exam.txt"
+
+      - name: Show the results in the summary
+        if: ${{ !cancelled() && steps.judge-exam.outcome != 'skipped' }}
+        shell: bash
+        run: |
+          {
+            echo '```text'
+            sed -n '/^### Results$/,$p' "$RUNNER_TEMP/judge-exam.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
