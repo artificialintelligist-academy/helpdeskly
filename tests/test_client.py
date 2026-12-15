@@ -12,6 +12,7 @@ from fakes import (
 )
 
 from helpdeskly.cli import main
+from helpdeskly.client import has_credentials
 
 
 def test_ask_retries_when_claude_is_overloaded(api_key, capsys):
@@ -132,3 +133,25 @@ def test_ask_explains_when_the_api_cannot_be_reached(api_key, capsys):
     assert capsys.readouterr().err == (
         "Could not reach the Anthropic API. Check your internet connection.\n"
     )
+
+
+def test_an_api_key_is_credentials(no_credentials, api_key):
+    assert has_credentials()
+
+
+def test_workload_identity_federation_is_credentials_without_a_key(
+    no_credentials, tmp_path, monkeypatch
+):
+    token_file = tmp_path / "identity-token"
+    token_file.write_text("eyJhbGciOiJSUzI1NiJ9.e30.c2lnbmF0dXJl")
+    monkeypatch.setenv("ANTHROPIC_FEDERATION_RULE_ID", "fdrl_01HelpdesklyCi")
+    monkeypatch.setenv(
+        "ANTHROPIC_ORGANIZATION_ID", "5f0c6a3e-2b1d-4c8e-9a7f-1d2e3f4a5b6c"
+    )
+    monkeypatch.setenv("ANTHROPIC_IDENTITY_TOKEN_FILE", str(token_file))
+
+    assert has_credentials()
+
+
+def test_without_a_key_or_federation_there_are_no_credentials(no_credentials):
+    assert not has_credentials()

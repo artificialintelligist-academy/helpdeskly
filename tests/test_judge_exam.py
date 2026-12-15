@@ -101,8 +101,7 @@ def test_a_trial_without_a_verdict_counts_as_a_disagreement(api_key, exam, capsy
     assert "DISAGREE 0/1 email-asked-after-a-note\n" in output
 
 
-def test_the_exam_needs_the_api_key(exam, monkeypatch, capsys):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+def test_the_exam_needs_credentials(exam, no_credentials, capsys):
     requests = []
 
     exit_code = main([], client=fake_client([], requests))
@@ -110,6 +109,6 @@ def test_the_exam_needs_the_api_key(exam, monkeypatch, capsys):
     assert exit_code == 1
     assert requests == []
     assert capsys.readouterr().err == (
-        "ANTHROPIC_API_KEY: missing. "
+        "No credentials for the Anthropic API. "
         "Run: uv run --env-file .env python -m evals.judge_exam\n"
     )

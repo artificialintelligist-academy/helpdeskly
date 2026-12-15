@@ -408,8 +408,7 @@ def test_an_api_error_stops_the_run(api_key, capsys):
     )
 
 
-def test_without_an_api_key_nothing_is_sent(monkeypatch, capsys):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+def test_without_credentials_nothing_is_sent(no_credentials, capsys):
     requests = []
 
     exit_code = main([], client=fake_client([], requests))
@@ -417,7 +416,8 @@ def test_without_an_api_key_nothing_is_sent(monkeypatch, capsys):
     assert exit_code == 1
     assert requests == []
     assert capsys.readouterr().err == (
-        "ANTHROPIC_API_KEY: missing. Run: uv run --env-file .env python -m evals\n"
+        "No credentials for the Anthropic API. "
+        "Run: uv run --env-file .env python -m evals\n"
     )
 
 

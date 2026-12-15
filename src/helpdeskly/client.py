@@ -1,9 +1,11 @@
 """Talk to the Anthropic API: the client, its settings and what its answers mean."""
 
 import logging
+import os
 import time
 
 import anthropic
+from anthropic.lib.credentials import default_credentials
 from anthropic.types.beta import BetaCacheControlEphemeralParam, BetaMessage
 
 MODEL = "claude-opus-5-5"
@@ -29,6 +31,17 @@ def make_client(
         max_retries=MAX_RETRIES,
         http_client=http_client,
     )
+
+
+def has_credentials() -> bool:
+    """Tell whether the client will find credentials to call the API.
+
+    On a computer they are the API key in ANTHROPIC_API_KEY. In CI there is
+    no key: the SDK trades the job's own identity for a token that lasts a
+    few minutes, set up through other variables (workload identity
+    federation). The SDK reads both, and a key, when there is one, wins.
+    """
+    return bool(os.environ.get(API_KEY_VARIABLE)) or default_credentials() is not None
 
 
 def log_usage(request: str, message: BetaMessage, started: float) -> None:

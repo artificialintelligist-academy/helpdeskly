@@ -1,8 +1,12 @@
+Tercera tanda (3b de 3). README y acciones finales.
+
+Fichero 11. Reemplazar README.md. Cambian la última frase del segundo párrafo y la sección nueva ### In CI.
+
 # Helpdeskly
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and asks a person before it gives any money back.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, and summarizes it when it grows long. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, and summarizes it when it grows long. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
 
 ## Run it
 
@@ -239,6 +243,19 @@ uv run --env-file .env python -m evals.judge_exam
 ```
 
 Each example runs 3 times, and the judge must agree with the person every time. The run prints the judge's verdict and explanation for each trial, a line for each example, such as `DISAGREE 0/3 refund-promised-with-a-date`, and exits with 1 when the judge disagrees on any example. `--trials` and `--verbose` work as in the golden set.
+
+### In CI
+
+The tests answer with a fake API, so a change that makes Helpdeskly answer worse passes them. That is why every pull request also runs the golden set against Claude, in the `Golden set` job of [`.github/workflows/evals.yml`](.github/workflows/evals.yml), and the pull request cannot be merged until it passes. A pull request that changes the judge, its rules, its exam or the tools it reads about also gives the judge its exam, in [`.github/workflows/judge-exam.yml`](.github/workflows/judge-exam.yml). Each run prints its results in the summary of the job and every conversation in its log.
+
+GitHub holds no Anthropic API key. The jobs sign in with workload identity federation: GitHub gives each job an identity token that names this repository and lasts about 5 minutes, and the Anthropic SDK trades it for an access token of the CI workspace. [`.github/actions/anthropic-identity`](.github/actions/anthropic-identity/action.yml) writes that identity token to a file and replaces it every 2 minutes, because a run lasts longer than one token. Pull requests from forks never get an identity token, so the evals cannot run for them.
+
+How this repository is set up:
+
+1. In the Claude Console, the workspace `helpdeskly-ci` has a monthly spend limit.
+2. In the Console's workload identity settings, a GitHub Actions rule for that workspace accepts only tokens with the subject `repo:artificialintelligist-academy/helpdeskly:pull_request`, the audience `https://api.anthropic.com`, and this repository, its owner and the owner's numeric id as claims.
+3. The repository variables `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID` and `ANTHROPIC_SERVICE_ACCOUNT_ID` hold the ids the Console gave. They name the rule and are not secrets.
+4. The ruleset of `main` requires the checks `Tests` and `Golden set`.
 
 ### Notes
 

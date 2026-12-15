@@ -7,7 +7,6 @@ one that breaks it, so a judge that passes everything fails the exam.
 """
 
 import argparse
-import os
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -22,7 +21,7 @@ from evals.graders import ToolCall, Turn
 from evals.harness import DEFAULT_TRIALS, configure_logging, positive_number
 from evals.jsonl import ID_PATTERN, InvalidEvalFile, read_items
 from evals.judge import JUDGE_MODEL, JudgeRule, NoVerdict, ask_judge, load_rules
-from helpdeskly.client import API_KEY_VARIABLE, MODEL, explain_api_error, make_client
+from helpdeskly.client import MODEL, explain_api_error, has_credentials, make_client
 
 JUDGE_EXAM_PATH = Path(__file__).with_name("judge_exam.jsonl")
 
@@ -177,9 +176,9 @@ def main(
     except InvalidEvalFile as error:
         print(error, file=sys.stderr)
         return 1
-    if not os.environ.get(API_KEY_VARIABLE, ""):
+    if not has_credentials():
         print(
-            f"{API_KEY_VARIABLE}: missing. "
+            "No credentials for the Anthropic API. "
             "Run: uv run --env-file .env python -m evals.judge_exam",
             file=sys.stderr,
         )
