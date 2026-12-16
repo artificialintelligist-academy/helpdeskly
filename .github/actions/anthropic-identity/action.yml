@@ -1,18 +1,35 @@
 name: Anthropic identity
 description: >-
-  Let the Anthropic SDK sign in with this job's GitHub identity instead of an
-  API key, keeping a fresh identity token on disk while the job runs.
+  Let every program of the job sign in to Anthropic with this job's GitHub
+  identity instead of an API key, through one workload identity profile that
+  keeps a fresh identity token on disk while the job runs.
+
+inputs:
+  federation-rule-id:
+    description: The id of the Console's federation rule that accepts this job.
+    required: true
+  organization-id:
+    description: The id of the Anthropic organization.
+    required: true
+  service-account-id:
+    description: The id of the service account the rule signs in as.
+    required: true
 
 runs:
   using: composite
   steps:
     - name: Keep a fresh GitHub identity token for Anthropic
       shell: bash
+      env:
+        FEDERATION_RULE_ID: ${{ inputs.federation-rule-id }}
+        ORGANIZATION_ID: ${{ inputs.organization-id }}
+        SERVICE_ACCOUNT_ID: ${{ inputs.service-account-id }}
       run: |
         if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
           echo "::error::This job has no GitHub identity token. It needs the permission id-token: write, which pull requests from forks never get."
           exit 1
         fi
+        config_dir="$RUNNER_TEMP/anthropic"
         token_file="$RUNNER_TEMP/anthropic-identity-token"
         fetch_token() {
           curl --silent --show-error --fail \
@@ -23,10 +40,32 @@ runs:
         }
         fetch_token
         # GitHub's token expires after about 5 minutes and a run lasts longer.
-        # The SDK reads the file again each time it needs a new Anthropic token.
+        # The SDKs read the file again each time they need a new Anthropic token.
         (
           while sleep 120; do
             fetch_token || echo "Could not fetch a new identity token."
           done
         ) > "$RUNNER_TEMP/anthropic-identity-token.log" 2>&1 &
-        echo "ANTHROPIC_IDENTITY_TOKEN_FILE=$token_file" >> "$GITHUB_ENV"
+        # Anthropic accepts each identity token only once, and the job runs
+        # several programs: Claude Code for every conversation and the judge.
+        # A profile saves the access token on disk, so they all share it.
+        mkdir -p "$config_dir/configs"
+        jq --null-input \
+          --arg rule "$FEDERATION_RULE_ID" \
+          --arg organization "$ORGANIZATION_ID" \
+          --arg account "$SERVICE_ACCOUNT_ID" \
+          --arg token_file "$token_file" \
+          '{
+            version: "1.0",
+            authentication: {
+              type: "oidc_federation",
+              federation_rule_id: $rule,
+              service_account_id: $account,
+              identity_token: {source: "file", path: $token_file}
+            },
+            organization_id: $organization
+          }' > "$config_dir/configs/ci.json"
+        {
+          echo "ANTHROPIC_CONFIG_DIR=$config_dir"
+          echo "ANTHROPIC_PROFILE=ci"
+        } >> "$GITHUB_ENV"
