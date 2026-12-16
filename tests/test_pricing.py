@@ -5,7 +5,7 @@ from fakes import claude_response
 
 from evals.judge import JUDGE_MODEL
 from helpdeskly.client import MODEL
-from helpdeskly.pricing import PRICES, Cost, charge, cost_of, metered
+from helpdeskly.pricing import PRICES, Cost, charge, cost_of, cost_of_models, metered
 from helpdeskly.ticket_writer import TICKET_MODEL
 
 
@@ -100,15 +100,47 @@ def test_a_request_in_a_batch_costs_half():
     assert cost_of(response(usage)).dollars == Decimal("0.003")
 
 
-def test_a_response_is_charged_to_the_open_bill_and_only_then():
+def model_usage(input_tokens, output_tokens, written=0, written_1h=0, read=0):
+    """The tokens of one model in a conversation, as the Agent SDK adds them up."""
+    return {
+        "inputTokens": input_tokens,
+        "outputTokens": output_tokens,
+        "cacheReadInputTokens": read,
+        "cacheCreationInputTokens": written,
+        "cacheCreationEphemeral1hInputTokens": written_1h,
+    }
+
+
+def test_a_conversation_is_priced_by_model_and_kind_of_token():
+    cost = cost_of_models(
+        {
+            "claude-sonnet-5-5": model_usage(
+                1_000, 100, written=2_000, written_1h=1_000, read=10_000
+            ),
+            "claude-haiku-5-5": model_usage(1_000, 100),
+        }
+    )
+
+    # Sonnet 5.5: 1,000 x $2, 1,000 x $2.50, 1,000 x $4, 10,000 x $0.10 and
+    # 100 x $10 per million tokens; Haiku 5.5: 1,000 x $0.10 and 100 x $0.50.
+    assert cost == Cost(Decimal("0.01065"), frozenset())
+
+
+def test_a_conversation_names_a_model_without_a_price():
+    cost = cost_of_models({"claude-sonnet-5": model_usage(1_000, 100)})
+
+    assert cost == Cost(Decimal(0), frozenset({"claude-sonnet-5"}))
+
+
+def test_a_cost_is_charged_to_the_open_bill_and_only_then():
     usage = {"input_tokens": 1_000, "output_tokens": 100}
 
-    charge("Reply", response(usage))
+    charge("Reply", cost_of(response(usage)))
     with metered() as bill:
-        charge("Reply", response(usage))
-        charge("Reply", response(usage))
-        charge("Judge", response(usage, "claude-sonnet-5-5"))
-    charge("Reply", response(usage))
+        charge("Reply", cost_of(response(usage)))
+        charge("Reply", cost_of(response(usage)))
+        charge("Judge", cost_of(response(usage, "claude-sonnet-5-5")))
+    charge("Reply", cost_of(response(usage)))
 
     assert bill.dollars == {"Reply": Decimal("0.012"), "Judge": Decimal("0.003")}
     assert bill.total() == Decimal("0.015")

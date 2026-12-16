@@ -1,7 +1,9 @@
 """Run the golden set against Claude, show every conversation and grade it."""
 
 import argparse
+import asyncio
 import logging
+import sqlite3
 import sys
 import tempfile
 from collections.abc import Sequence
@@ -12,7 +14,7 @@ from pathlib import Path
 
 import anthropic
 from anthropic.lib.credentials import WorkloadIdentityError
-from anthropic.types.beta import BetaMessageParam
+from claude_agent_sdk import ClaudeSDKError
 
 from evals.golden_set import Case, load_cases
 from evals.graders import Judge, ToolCall, Turn, grade
@@ -21,7 +23,9 @@ from evals.judge import JUDGE_MODEL, JUDGE_REQUEST, make_judge
 from helpdeskly import storage
 from helpdeskly.agent import (
     REPLY_EFFORT,
-    ask_claude,
+    AgentError,
+    Answer,
+    Conversation,
     explain_unfinished_reply,
     reply_with_sources,
 )
@@ -35,6 +39,7 @@ from helpdeskly.client import (
 )
 from helpdeskly.pricing import PRICES, Bill, dollars, metered
 from helpdeskly.seed import add_test_orders
+from helpdeskly.tools import tool_name
 
 DEFAULT_TRIALS = 3
 
@@ -47,9 +52,7 @@ class Settings:
     effort: Effort = REPLY_EFFORT
 
 
-def run_trial(
-    client: anthropic.Anthropic, case: Case, settings: Settings
-) -> list[Turn]:
+def run_trial(case: Case, settings: Settings) -> list[Turn]:
     """Hold the conversation of a case once, printing its transcript as it goes.
 
     Every trial starts from its own new database with the test orders, so
@@ -58,54 +61,47 @@ def run_trial(
     reply that is not complete ends the trial, saying why. It returns the
     turns of the conversation, for the checks to grade.
     """
-    turns: list[Turn] = []
     with (
         tempfile.TemporaryDirectory() as folder,
         closing(storage.connect(Path(folder) / "helpdeskly.db")) as conn,
     ):
         add_test_orders(conn)
-        messages: list[BetaMessageParam] = []
+        return asyncio.run(hold_conversation(conn, case, settings))
+
+
+async def hold_conversation(
+    conn: sqlite3.Connection, case: Case, settings: Settings
+) -> list[Turn]:
+    """Send each message of the case in one conversation, printing what happens."""
+    turns: list[Turn] = []
+    async with Conversation(
+        conn, model=settings.model, effort=settings.effort
+    ) as conversation:
         for question in case.messages:
             print(f"Customer: {question}")
-            start = len(messages)
-            message = ask_claude(
-                client,
-                conn,
-                messages,
-                question,
-                model=settings.model,
-                effort=settings.effort,
-            )
-            turn = Turn(question, tool_calls(messages[start:]), message)
+            answer = await conversation.ask(question)
+            turn = Turn(question, tool_calls(answer), answer.reply)
             turns.append(turn)
             for call in turn.tool_calls:
                 print(f"  Tool {call}")
-            if not turn.finished:
-                print(f"Unfinished: {explain_unfinished_reply(message)}")
+            if not answer.finished:
+                print(f"Unfinished: {explain_unfinished_reply(answer)}")
                 break
-            print(f"Helpdeskly: {reply_with_sources(message)}")
+            print(f"Helpdeskly: {reply_with_sources(answer.reply)}")
     return turns
 
 
-def tool_calls(messages: Sequence[BetaMessageParam]) -> tuple[ToolCall, ...]:
-    """The tools Claude ran in these messages, with the input it gave and the result.
+def tool_calls(answer: Answer) -> tuple[ToolCall, ...]:
+    """The tools Claude ran to answer a message, with its input and the result.
 
-    Claude's calls are blocks of its replies, and Helpdeskly answers each one
-    with a result in the next message, which names the call it answers.
+    Claude's calls are blocks of its responses, and each one was answered
+    with a result that names the call it answers.
     """
-    results = {
-        block["tool_use_id"]: block["content"]
-        for message in messages
-        if message["role"] == "user"
-        for block in message["content"]
-        if isinstance(block, dict) and block["type"] == "tool_result"
-    }
     return tuple(
-        ToolCall(block.name, block.input, results[block.id])
-        for message in messages
-        if message["role"] == "assistant"
-        for block in message["content"]
-        if not isinstance(block, dict) and block.type == "tool_use"
+        ToolCall(tool_name(block.name), block.input, answer.tool_results[block.id])
+        for response in answer.responses
+        for block in response.content
+        if block.type == "tool_use"
     )
 
 
@@ -145,7 +141,6 @@ class CaseResult:
 
 
 def run_case(
-    client: anthropic.Anthropic,
     judge: Judge,
     case: Case,
     trials: int,
@@ -162,7 +157,7 @@ def run_case(
     for trial in range(1, trials + 1):
         print(f"\n--- Trial {trial} of {trials} ---")
         with metered() as bill:
-            failures = grade(case.checks, run_trial(client, case, settings), judge)
+            failures = grade(case.checks, run_trial(case, settings), judge)
         bills.append(bill)
         if failures:
             print("Checks: FAIL")
@@ -195,7 +190,7 @@ def run_golden_set(
         f"Model: {settings.model}, effort {settings.effort}. Judge: {JUDGE_MODEL}."
     )
     judge = make_judge(client)
-    results = [run_case(client, judge, case, trials, settings) for case in cases]
+    results = [run_case(judge, case, trials, settings) for case in cases]
     print("\n### Results")
     for result in results:
         note = "" if result.case.checks else " (no checks, only that it finished)"
@@ -315,5 +310,11 @@ def main(
         WorkloadIdentityError,
     ) as error:
         print(explain_api_error(error), file=sys.stderr)
+        return 1
+    except AgentError as error:
+        print(error, file=sys.stderr)
+        return 1
+    except ClaudeSDKError as error:
+        print(f"Could not run Claude through the Agent SDK. {error}", file=sys.stderr)
         return 1
     return 0 if all(result.verdict == "PASS" for result in results) else 1

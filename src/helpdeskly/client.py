@@ -9,7 +9,7 @@ import anthropic
 from anthropic.lib.credentials import WorkloadIdentityError, default_credentials
 from anthropic.types.beta import BetaCacheControlEphemeralParam, BetaMessage
 
-from helpdeskly.pricing import charge
+from helpdeskly.pricing import charge, cost_of
 
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 
@@ -21,7 +21,6 @@ TIMEOUT_SECONDS = 60
 CONNECT_TIMEOUT_SECONDS = 5
 MAX_RETRIES = 2
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
-COMPACTION_BETA = "compact-2026-09-04"
 CACHE_CONTROL: BetaCacheControlEphemeralParam = {"type": "ephemeral"}
 API_KEY_VARIABLE = "ANTHROPIC_API_KEY"
 UNAVAILABLE_ERROR_TYPES = ("api_error", "overloaded_error", "timeout_error")
@@ -58,15 +57,16 @@ def log_usage(request: str, message: BetaMessage, started: float) -> None:
     tokens read from the cache cost much less than the rest of the input,
     and the tokens written to it cost a little more.
 
-    When a request runs more than one call, such as a summary or a fallback
-    model taking over, the API lists each call in usage.iterations and the
-    top-level counts leave some of them out. A summary, for example, reports
-    zero there, so the calls are added up instead.
+    When a request runs more than one call, such as a fallback model taking
+    over, the API lists each call in usage.iterations and the top-level
+    counts leave some of them out, so the calls are added up instead.
 
-    Every request to Claude ends up here, so here is also where its cost is
-    added to the open bill, when something such as the evals opened one.
+    Every request this client makes ends up here, so here is also where its
+    cost is added to the open bill, when something such as the evals opened
+    one. The replies to customers go through the Agent SDK instead, and their
+    Conversation charges them when it closes.
     """
-    charge(request, message)
+    charge(request, cost_of(message))
     calls = message.usage.iterations or [message.usage]
     logger.info(
         "%s request: %d input tokens, %d read from the cache, %d written to the "
@@ -85,21 +85,8 @@ def reply_text(message: BetaMessage) -> str:
     return "".join(block.text for block in message.content if block.type == "text")
 
 
-def answered_by_fallback(message: BetaMessage) -> bool:
-    """Tell whether a fallback model, not the requested one, wrote the reply."""
-    fallback_ran = any(
-        iteration.type == "fallback_message"
-        for iteration in message.usage.iterations or []
-    )
-    return fallback_ran and message.stop_reason != "refusal"
-
-
 def explain_status_error(error: anthropic.APIStatusError) -> str:
-    """Say in one line why the API answered with an error and what to do next.
-
-    It branches on the error type, which also names errors that arrive in the
-    middle of a streamed reply, when the HTTP status is already 200.
-    """
+    """Say in one line why the API answered with an error and what to do next."""
     if error.type == "authentication_error":
         reason = f"The API key was rejected. Check {API_KEY_VARIABLE} in .env."
     elif error.type == "rate_limit_error":

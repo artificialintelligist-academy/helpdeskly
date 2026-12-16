@@ -11,7 +11,7 @@ from anthropic.lib.credentials import WorkloadIdentityCredentials
 from helpdeskly import storage
 from helpdeskly.client import make_client
 from helpdeskly.policy import RETURNS_POLICY_TITLE, returns_policy_document
-from helpdeskly.tools import find_order
+from helpdeskly.tools import TOOL_PREFIX, find_order
 
 QUESTION = "Where is my order 1042?"
 ANSWER = "A person from the team will check order 1042 and reply by email."
@@ -23,12 +23,7 @@ HYGIENE = (
     "opened.\n\n"
 )
 CITED_ANSWER = "Sorry, opened coffee cannot be returned. A sealed bag can go back."
-CACHE_CONTROL = {"type": "ephemeral"}
-CACHED_POLICY = {**returns_policy_document(), "cache_control": CACHE_CONTROL}
-FIRST_MESSAGE = {
-    "role": "user",
-    "content": [CACHED_POLICY, {"type": "text", "text": QUESTION}],
-}
+FIRST_CONTENT = [returns_policy_document(), {"type": "text", "text": QUESTION}]
 TICKET = {
     "category": "order",
     "order_numbers": [1042],
@@ -54,57 +49,28 @@ def claude_response(
     }
 
 
-def server_sent_events(events):
-    """A streamed API response carrying these events."""
-    body = "".join(
-        f"event: {event['type']}\ndata: {json.dumps(event)}\n\n" for event in events
-    )
-    return httpx2.Response(
-        200,
-        text=body,
-        headers={"content-type": "text/event-stream", "request-id": REQUEST_ID},
-    )
-
-
 def message_start(message):
     start = {**message, "content": [], "stop_reason": None, "stop_details": None}
     return {"type": "message_start", "message": start}
 
 
-def streamed(message):
-    """The events the API streams to deliver this message."""
+def stream_events(message):
+    """The events the API streams to deliver this message.
+
+    Like the real API, each block starts empty and its content follows in
+    deltas: the input of a tool call, the text and its citations, the
+    thinking and its signature.
+    """
     events = [message_start(message), {"type": "ping"}]
     for index, block in enumerate(message["content"]):
-        if block["type"] == "tool_use":
-            start = {**block, "input": {}}
-            delta = {
-                "type": "input_json_delta",
-                "partial_json": json.dumps(block["input"]),
-            }
-            events.append(
-                {"type": "content_block_start", "index": index, "content_block": start}
-            )
-            events.append(
-                {"type": "content_block_delta", "index": index, "delta": delta}
-            )
-        elif block["type"] == "text" and block.get("citations"):
-            start = {"type": "text", "text": "", "citations": []}
-            events.append(
-                {"type": "content_block_start", "index": index, "content_block": start}
-            )
-            text_delta = {"type": "text_delta", "text": block["text"]}
-            events.append(
-                {"type": "content_block_delta", "index": index, "delta": text_delta}
-            )
-            for citation in block["citations"]:
-                delta = {"type": "citations_delta", "citation": citation}
-                events.append(
-                    {"type": "content_block_delta", "index": index, "delta": delta}
-                )
-        else:
-            events.append(
-                {"type": "content_block_start", "index": index, "content_block": block}
-            )
+        start, deltas = block_start(block), block_deltas(block)
+        events.append(
+            {"type": "content_block_start", "index": index, "content_block": start}
+        )
+        events.extend(
+            {"type": "content_block_delta", "index": index, "delta": delta}
+            for delta in deltas
+        )
         events.append({"type": "content_block_stop", "index": index})
     events.append(
         {
@@ -118,7 +84,41 @@ def streamed(message):
         }
     )
     events.append({"type": "message_stop"})
-    return server_sent_events(events)
+    return events
+
+
+def block_start(block):
+    """The block as its content_block_start event carries it, before its content."""
+    if block["type"] == "tool_use":
+        return {**block, "input": {}}
+    if block["type"] == "text":
+        return {
+            "type": "text",
+            "text": "",
+            **({"citations": []} if "citations" in block else {}),
+        }
+    if block["type"] == "thinking":
+        return {"type": "thinking", "thinking": "", "signature": ""}
+    return block
+
+
+def block_deltas(block):
+    """The deltas that carry the content of the block."""
+    if block["type"] == "tool_use":
+        return [
+            {"type": "input_json_delta", "partial_json": json.dumps(block["input"])}
+        ]
+    if block["type"] == "text":
+        return [{"type": "text_delta", "text": block["text"]}] + [
+            {"type": "citations_delta", "citation": citation}
+            for citation in block.get("citations") or []
+        ]
+    if block["type"] == "thinking":
+        return [
+            {"type": "thinking_delta", "thinking": block["thinking"]},
+            {"type": "signature_delta", "signature": block["signature"]},
+        ]
+    return []
 
 
 def ticket_response(
@@ -163,9 +163,7 @@ def fake_client(responses, requests):
         response = pending.pop(0)
         if isinstance(response, Exception):
             raise response
-        if isinstance(response, httpx2.Response):
-            return response
-        return streamed(response)
+        return response
 
     return make_client(
         http_client=anthropic.DefaultHttpxClient(
@@ -204,9 +202,7 @@ def refused_identity_client(requests):
     )
     return anthropic.Anthropic(
         credentials=credentials,
-        http_client=anthropic.DefaultHttpxClient(
-            transport=httpx2.MockTransport(api)
-        ),
+        http_client=anthropic.DefaultHttpxClient(transport=httpx2.MockTransport(api)),
     )
 
 
@@ -223,10 +219,32 @@ def track_shipment_call(tool_use_id, order_number):
     return {**find_order_call(tool_use_id, order_number), "name": "track_shipment"}
 
 
-def order_1042_result(tool_use_id):
+def shop_call(call):
+    """The tool call as Claude makes it through the Agent SDK, by its full name."""
+    return {**call, "name": TOOL_PREFIX + call["name"]}
+
+
+def tool_result(tool_use_id, text):
+    """The result of a tool call, as Claude Code sends it back to Claude."""
+    return {
+        "tool_use_id": tool_use_id,
+        "type": "tool_result",
+        "content": [{"type": "text", "text": text}],
+    }
+
+
+def order_1042():
+    """What find_order returns for order 1042 of the test shop."""
     with closing(storage.connect()) as conn:
-        content = find_order(conn, 1042, "lucia.martin@example.com")
-    return {"type": "tool_result", "tool_use_id": tool_use_id, "content": content}
+        return find_order(conn, 1042, "lucia.martin@example.com")
+
+
+def without_cache_control(blocks):
+    """The blocks without the cache marks Claude Code adds where it likes."""
+    return [
+        {key: value for key, value in block.items() if key != "cache_control"}
+        for block in blocks
+    ]
 
 
 def logged_requests(caplog):

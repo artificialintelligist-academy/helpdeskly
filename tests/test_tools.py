@@ -4,26 +4,43 @@ from datetime import date
 
 from helpdeskly import storage
 from helpdeskly.cli import main
-from helpdeskly.tools import TOOL_FUNCTIONS, TOOLS, check_return, run_tool
+from helpdeskly.tools import (
+    ALLOWED_TOOLS,
+    ORDER_INPUT_SCHEMA,
+    SHOP_TOOLS,
+    check_return,
+    find_order,
+    sdk_tool,
+    track_shipment,
+)
 
 
-def test_claude_gets_exactly_these_strict_tools_and_each_one_runs():
-    names = ["find_order", "track_shipment", "check_return"]
-    assert [tool["name"] for tool in TOOLS] == names
-    assert list(TOOL_FUNCTIONS) == names
-    assert all(tool["strict"] for tool in TOOLS)
-    assert all(not tool["input_schema"]["additionalProperties"] for tool in TOOLS)
+def test_claude_gets_exactly_these_read_only_tools():
+    main(["seed"])
+
+    with closing(storage.connect()) as conn:
+        tools = [sdk_tool(conn, shop_tool) for shop_tool in SHOP_TOOLS]
+
+    assert [tool.name for tool in tools] == [
+        "find_order",
+        "track_shipment",
+        "check_return",
+    ]
+    assert ALLOWED_TOOLS == [
+        "mcp__shop__find_order",
+        "mcp__shop__track_shipment",
+        "mcp__shop__check_return",
+    ]
+    assert all(tool.input_schema == ORDER_INPUT_SCHEMA for tool in tools)
+    assert not ORDER_INPUT_SCHEMA["additionalProperties"]
+    assert all(tool.annotations.read_only_hint for tool in tools)
 
 
 def test_find_order_describes_the_order_with_prices_in_euros():
     main(["seed"])
 
     with closing(storage.connect()) as conn:
-        result = run_tool(
-            conn,
-            "find_order",
-            {"order_number": 1042, "email": "lucia.martin@example.com"},
-        )
+        result = find_order(conn, 1042, "lucia.martin@example.com")
 
     assert json.loads(result) == {
         "found": True,
@@ -52,11 +69,7 @@ def test_find_order_says_when_no_order_matches():
     main(["seed"])
 
     with closing(storage.connect()) as conn:
-        result = run_tool(
-            conn,
-            "find_order",
-            {"order_number": 1042, "email": "marco.rossi@example.com"},
-        )
+        result = find_order(conn, 1042, "marco.rossi@example.com")
 
     assert json.loads(result) == {"found": False}
 
@@ -65,11 +78,7 @@ def test_track_shipment_describes_a_parcel_on_its_way():
     main(["seed"])
 
     with closing(storage.connect()) as conn:
-        result = run_tool(
-            conn,
-            "track_shipment",
-            {"order_number": 1042, "email": "lucia.martin@example.com"},
-        )
+        result = track_shipment(conn, 1042, "lucia.martin@example.com")
 
     assert json.loads(result) == {
         "found": True,
@@ -87,11 +96,7 @@ def test_track_shipment_says_when_the_order_has_not_left_the_shop():
     main(["seed"])
 
     with closing(storage.connect()) as conn:
-        result = run_tool(
-            conn,
-            "track_shipment",
-            {"order_number": 1044, "email": "marco.rossi@example.com"},
-        )
+        result = track_shipment(conn, 1044, "marco.rossi@example.com")
 
     assert json.loads(result) == {
         "found": True,
