@@ -1,68 +1,107 @@
-import json
+import asyncio
 import logging
+import tempfile
 from contextlib import closing
 
+from fake_api import FakeError
 from fakes import (
     ANSWER,
-    CACHE_CONTROL,
-    FIRST_MESSAGE,
+    FIRST_CONTENT,
     ORDER_ANSWER,
     QUESTION,
     cited_reply,
     claude_response,
     fake_client,
     find_order_call,
-    order_1042_result,
+    order_1042,
+    shop_call,
     ticket_response,
+    tool_result,
     track_shipment_call,
+    without_cache_control,
 )
 
 from helpdeskly import storage
-from helpdeskly.agent import SYSTEM_PROMPT
+from helpdeskly.agent import SYSTEM_PROMPT, Conversation
 from helpdeskly.cli import main
 from helpdeskly.tickets import Category
-from helpdeskly.tools import TOOLS, track_shipment
+from helpdeskly.tools import ALLOWED_TOOLS, track_shipment
 
 
-def test_ask_sends_the_question_with_the_shop_instructions(api_key):
-    requests = []
-    reply = claude_response([{"type": "text", "text": ANSWER}])
-    client = fake_client([reply, ticket_response()], requests)
-
-    main(["ask", QUESTION], client=client)
-
-    assert len(requests) == 2
-    assert requests[0].url == "https://api.anthropic.com/v1/messages"
-    assert requests[0].headers["anthropic-beta"] == (
-        "server-side-fallback-2026-07-01,compact-2026-09-04"
-    )
-    assert requests[0].extensions["timeout"] == {
-        "connect": 5,
-        "read": 60,
-        "write": 60,
-        "pool": 60,
-    }
-    assert json.loads(requests[0].content) == {
-        "model": "claude-sonnet-5-5",
-        "max_tokens": 16000,
-        "system": SYSTEM_PROMPT,
-        "messages": [FIRST_MESSAGE],
-        "tools": TOOLS,
-        "cache_control": CACHE_CONTROL,
-        "output_config": {"effort": "medium"},
-        "fallbacks": "default",
-        "stream": True,
-    }
+def ask(question=QUESTION):
+    """Run helpdeskly ask, filing the ticket with a fake client."""
+    return main(["ask", question], client=fake_client([ticket_response()], []))
 
 
-def test_ask_prints_only_the_text_of_the_reply(api_key, capsys):
+def no_tickets():
+    with closing(storage.connect()) as conn:
+        return storage.count_tickets(conn) == dict.fromkeys(Category, 0)
+
+
+def test_ask_sends_the_question_with_the_shop_instructions(fake_api):
+    fake_api.reply(claude_response([{"type": "text", "text": ANSWER}]))
+
+    ask()
+
+    [request] = fake_api.requests
+    assert request["model"] == "claude-sonnet-5-5"
+    assert request["output_config"] == {"effort": "medium"}
+    assert request["system"][-1]["text"] == SYSTEM_PROMPT
+    assert request["messages"][0]["role"] == "user"
+    assert without_cache_control(request["messages"][0]["content"]) == FIRST_CONTENT
+
+
+def test_ask_gives_claude_only_the_shop_tools(fake_api):
+    fake_api.reply(claude_response([{"type": "text", "text": ANSWER}]))
+
+    ask()
+
+    [request] = fake_api.requests
+    tools = [tool["name"] for tool in request["tools"] if not tool.get("defer_loading")]
+    assert sorted(tools) == sorted(ALLOWED_TOOLS)
+
+
+def test_ask_sends_the_message_to_no_request_but_the_reply(fake_api):
+    fake_api.reply(*[claude_response([{"type": "text", "text": ANSWER}])] * 2)
+
+    ask()
+
+    assert [request["system"][-1]["text"] for request in fake_api.requests] == [
+        SYSTEM_PROMPT
+    ]
+
+
+def test_ask_leaves_the_computers_own_claude_code_alone(fake_api, tmp_path):
+    fake_api.reply(claude_response([{"type": "text", "text": ANSWER}]))
+
+    ask()
+
+    assert not (tmp_path / "claude").exists()
+
+
+def test_a_conversation_keeps_no_transcript_while_it_lasts(
+    fake_api, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    fake_api.reply(claude_response([{"type": "text", "text": ANSWER}]))
+
+    async def transcripts_after_one_reply():
+        with closing(storage.connect()) as conn:
+            async with Conversation(conn) as conversation:
+                await conversation.ask(QUESTION)
+                return list(tmp_path.rglob("*.jsonl"))
+
+    assert asyncio.run(transcripts_after_one_reply()) == []
+
+
+def test_ask_prints_only_the_text_of_the_reply(fake_api, capsys):
     content = [
         {"type": "thinking", "thinking": "", "signature": "c2lnbmF0dXJl"},
         {"type": "text", "text": ANSWER},
     ]
-    client = fake_client([claude_response(content), ticket_response()], [])
+    fake_api.reply(claude_response(content))
 
-    exit_code = main(["ask", QUESTION], client=client)
+    exit_code = ask()
 
     output = capsys.readouterr()
     assert exit_code == 0
@@ -70,10 +109,10 @@ def test_ask_prints_only_the_text_of_the_reply(api_key, capsys):
     assert output.err == ""
 
 
-def test_ask_prints_the_passages_of_the_policy_the_reply_cites(api_key, capsys):
-    client = fake_client([cited_reply(), ticket_response()], [])
+def test_ask_prints_the_passages_of_the_policy_the_reply_cites(fake_api, capsys):
+    fake_api.reply(cited_reply())
 
-    exit_code = main(["ask", QUESTION], client=client)
+    exit_code = ask()
 
     output = capsys.readouterr()
     assert exit_code == 0
@@ -89,230 +128,202 @@ def test_ask_prints_the_passages_of_the_policy_the_reply_cites(api_key, capsys):
     assert output.err == ""
 
 
-def test_ask_warns_and_files_no_ticket_when_the_reply_is_cut_off(api_key, capsys):
-    requests = []
-    content = [{"type": "text", "text": "A person from the"}]
-    cut_off = claude_response(content, stop_reason="max_tokens")
-    client = fake_client([cut_off], requests)
-
-    exit_code = main(["ask", QUESTION], client=client)
-
-    output = capsys.readouterr()
-    assert exit_code == 1
-    assert len(requests) == 1
-    assert output.out == "A person from the\n"
-    assert output.err == "Reply cut off: it reached the limit of 16000 tokens.\n"
-    with closing(storage.connect()) as conn:
-        assert storage.count_tickets(conn) == dict.fromkeys(Category, 0)
-
-
-def test_ask_runs_the_tool_and_sends_the_result_back(api_key, capsys):
+def test_ask_runs_the_tool_and_sends_the_result_back(fake_api, capsys):
     main(["seed"])
     capsys.readouterr()
-    requests = []
-    thinking = {"type": "thinking", "thinking": "", "signature": "c2lnbmF0dXJl"}
     tool_call = claude_response(
-        [thinking, find_order_call("toolu_01A", 1042)], stop_reason="tool_use"
+        [shop_call(find_order_call("toolu_01A", 1042))], stop_reason="tool_use"
     )
-    answer = claude_response([{"type": "text", "text": ORDER_ANSWER}])
-    client = fake_client([tool_call, answer, ticket_response()], requests)
+    fake_api.reply(tool_call, claude_response([{"type": "text", "text": ORDER_ANSWER}]))
 
-    exit_code = main(["ask", QUESTION], client=client)
+    exit_code = ask()
 
     output = capsys.readouterr()
     assert exit_code == 0
     assert output.out == ORDER_ANSWER + "\n"
     assert output.err == ""
-    assert len(requests) == 3
-    assert json.loads(requests[1].content) == {
-        "model": "claude-sonnet-5-5",
-        "max_tokens": 16000,
-        "system": SYSTEM_PROMPT,
-        "messages": [
-            FIRST_MESSAGE,
-            {
-                "role": "assistant",
-                "content": [thinking, find_order_call("toolu_01A", 1042)],
-            },
-            {"role": "user", "content": [order_1042_result("toolu_01A")]},
-        ],
-        "tools": TOOLS,
-        "cache_control": CACHE_CONTROL,
-        "output_config": {"effort": "medium"},
-        "fallbacks": "default",
-        "stream": True,
-    }
+    assert len(fake_api.requests) == 2
+    last_message = fake_api.requests[1]["messages"][-1]
+    assert last_message["role"] == "user"
+    assert without_cache_control(last_message["content"]) == [
+        tool_result("toolu_01A", order_1042())
+    ]
 
 
-def test_ask_answers_every_tool_call_of_a_reply_in_one_message(api_key):
+def test_ask_answers_every_tool_call_of_a_reply_in_one_message(fake_api):
     main(["seed"])
-    requests = []
-    two_calls = [find_order_call("toolu_01A", 1042), find_order_call("toolu_01B", 9999)]
-    tool_calls = claude_response(two_calls, stop_reason="tool_use")
-    answer = claude_response([{"type": "text", "text": ORDER_ANSWER}])
-    client = fake_client([tool_calls, answer, ticket_response()], requests)
+    two_calls = [
+        shop_call(find_order_call("toolu_01A", 1042)),
+        shop_call(find_order_call("toolu_01B", 9999)),
+    ]
+    fake_api.reply(
+        claude_response(two_calls, stop_reason="tool_use"),
+        claude_response([{"type": "text", "text": ORDER_ANSWER}]),
+    )
 
-    main(["ask", QUESTION], client=client)
+    ask()
 
-    assert json.loads(requests[1].content)["messages"][2] == {
-        "role": "user",
-        "content": [
-            order_1042_result("toolu_01A"),
-            {
-                "type": "tool_result",
-                "tool_use_id": "toolu_01B",
-                "content": '{"found": false}',
-            },
-        ],
-    }
+    last_message = fake_api.requests[1]["messages"][-1]
+    assert without_cache_control(last_message["content"]) == [
+        tool_result("toolu_01A", order_1042()),
+        tool_result("toolu_01B", '{"found": false}'),
+    ]
 
 
-def test_ask_tells_claude_when_a_tool_fails_and_logs_why(api_key, capsys, caplog):
+def test_ask_tells_claude_when_a_tool_fails_and_logs_why(fake_api, capsys, caplog):
     main(["seed"])
     capsys.readouterr()
     with closing(storage.connect()) as conn, conn:
         conn.execute(
             "UPDATE shipments SET shipped_on = '09/12/2026' WHERE order_number = 1042"
         )
-    requests = []
     two_calls = [
-        track_shipment_call("toolu_01A", 1042),
-        track_shipment_call("toolu_01B", 1043),
+        shop_call(track_shipment_call("toolu_01A", 1042)),
+        shop_call(track_shipment_call("toolu_01B", 1043)),
     ]
-    tool_calls = claude_response(two_calls, stop_reason="tool_use")
-    answer = claude_response([{"type": "text", "text": ORDER_ANSWER}])
-    client = fake_client([tool_calls, answer, ticket_response()], requests)
+    fake_api.reply(
+        claude_response(two_calls, stop_reason="tool_use"),
+        claude_response([{"type": "text", "text": ORDER_ANSWER}]),
+    )
 
-    exit_code = main(["ask", QUESTION], client=client)
+    exit_code = ask()
 
     assert exit_code == 0
     assert capsys.readouterr().out == ORDER_ANSWER + "\n"
     with closing(storage.connect()) as conn:
         order_1043 = track_shipment(conn, 1043, "lucia.martin@example.com")
-    assert json.loads(requests[1].content)["messages"][2] == {
-        "role": "user",
-        "content": [
-            {
-                "type": "tool_result",
-                "tool_use_id": "toolu_01A",
-                "content": (
-                    "track_shipment could not run because of a problem in the "
-                    "shop's systems. The problem is not the order number or the "
-                    "email, so do not ask the customer for them again, and do not "
-                    "call track_shipment again in this conversation."
-                ),
-                "is_error": True,
-            },
-            {"type": "tool_result", "tool_use_id": "toolu_01B", "content": order_1043},
-        ],
-    }
+    last_message = fake_api.requests[1]["messages"][-1]
+    assert without_cache_control(last_message["content"]) == [
+        {
+            "type": "tool_result",
+            "tool_use_id": "toolu_01A",
+            "content": (
+                "track_shipment could not run because of a problem in the shop's "
+                "systems. The problem is not the order number or the email, so do "
+                "not ask the customer for them again, and do not call "
+                "track_shipment again in this conversation."
+            ),
+            "is_error": True,
+        },
+        tool_result("toolu_01B", order_1043),
+    ]
     [record] = caplog.records
     assert record.levelno == logging.ERROR
     assert record.getMessage() == "Tool track_shipment failed"
     assert str(record.exc_info[1]) == "Invalid isoformat string: '09/12/2026'"
 
 
-def test_ask_drops_what_the_declining_model_left_before_a_fallback(api_key):
-    main(["seed"])
-    requests = []
-    fallback = {
-        "type": "fallback",
-        "from": {"model": "claude-sonnet-5-5"},
-        "to": {"model": "claude-sonnet-5"},
-        "trigger": {"type": "refusal", "category": "cyber"},
-    }
-    text = {"type": "text", "text": "Let me look up your order."}
-    content = [
-        {"type": "thinking", "thinking": "", "signature": "c2lnbmF0dXJl"},
-        text,
-        find_order_call("toolu_01A", 1042),
-        fallback,
-        find_order_call("toolu_01B", 1042),
-    ]
-    tool_calls = claude_response(
-        content, stop_reason="tool_use", model="claude-sonnet-5"
-    )
-    answer = claude_response([{"type": "text", "text": ORDER_ANSWER}])
-    client = fake_client([tool_calls, answer, ticket_response()], requests)
-
-    main(["ask", QUESTION], client=client)
-
-    assert json.loads(requests[1].content)["messages"][1:] == [
-        {
-            "role": "assistant",
-            "content": [text, fallback, find_order_call("toolu_01B", 1042)],
-        },
-        {"role": "user", "content": [order_1042_result("toolu_01B")]},
-    ]
-
-
-def test_ask_stops_after_five_rounds_of_tools(api_key, capsys):
-    requests = []
+def test_ask_stops_after_five_rounds_of_tools(fake_api, capsys):
     tool_call = claude_response(
-        [find_order_call("toolu_01A", 1042)], stop_reason="tool_use"
+        [shop_call(find_order_call("toolu_01A", 1042))], stop_reason="tool_use"
     )
-    client = fake_client([tool_call] * 6, requests)
+    fake_api.reply(*[tool_call] * 7)
 
-    exit_code = main(["ask", QUESTION], client=client)
+    exit_code = ask()
 
     output = capsys.readouterr()
     assert exit_code == 1
-    assert len(requests) == 6
+    assert len(fake_api.requests) == 6
     assert output.out == ""
     assert output.err == (
         "Claude still asked to run find_order after 5 rounds of tools, "
         "so Helpdeskly stopped.\n"
     )
+    assert no_tickets()
 
 
-def test_ask_warns_when_claude_stops_for_another_reason(api_key, capsys):
-    response = claude_response(
+def test_ask_warns_and_files_no_ticket_when_claude_declines(fake_api, capsys):
+    refusal = claude_response(
         [],
         stop_reason="refusal",
         stop_details={"type": "refusal", "category": None, "explanation": None},
     )
-    client = fake_client([response], [])
+    fake_api.reply(refusal, refusal)
 
-    exit_code = main(["ask", QUESTION], client=client)
+    exit_code = ask()
 
     output = capsys.readouterr()
     assert exit_code == 1
     assert output.out == ""
-    assert output.err == "Claude stopped without finishing (stop_reason: refusal).\n"
+    assert output.err == "Claude declined to answer this message.\n"
+    assert no_tickets()
 
 
-def test_ask_says_when_a_fallback_model_answered(api_key, capsys):
-    response = claude_response(
-        [
-            {
-                "type": "fallback",
-                "from": {"model": "claude-sonnet-5-5"},
-                "to": {"model": "claude-sonnet-5"},
-                "trigger": {"type": "refusal", "category": "cyber"},
-            },
-            {"type": "text", "text": ANSWER},
-        ],
-        model="claude-sonnet-5",
+def test_ask_says_when_a_fallback_model_answered(fake_api, capsys):
+    refusal = claude_response(
+        [],
+        stop_reason="refusal",
+        stop_details={"type": "refusal", "category": "cyber", "explanation": None},
     )
-    response["usage"]["iterations"] = [
-        {
-            "type": "message",
-            "model": "claude-sonnet-5-5",
-            "input_tokens": 120,
-            "output_tokens": 0,
-        },
-        {
-            "type": "fallback_message",
-            "model": "claude-sonnet-5",
-            "input_tokens": 120,
-            "output_tokens": 40,
-        },
-    ]
-    client = fake_client([response, ticket_response()], [])
+    answer = claude_response(
+        [{"type": "text", "text": ANSWER}], model="claude-sonnet-5"
+    )
+    fake_api.reply(refusal, refusal, answer)
 
-    exit_code = main(["ask", QUESTION], client=client)
+    exit_code = ask()
 
     output = capsys.readouterr()
     assert exit_code == 0
+    assert [request["model"] for request in fake_api.requests] == [
+        "claude-sonnet-5-5",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5",
+    ]
     assert output.out == ANSWER + "\n"
     assert output.err == "Answered by the fallback model claude-sonnet-5.\n"
+
+
+def test_ask_warns_and_files_no_ticket_when_the_reply_is_cut_off(fake_api, capsys):
+    content = [{"type": "text", "text": "A person from the"}]
+    fake_api.reply(*[claude_response(content, stop_reason="max_tokens")] * 4)
+
+    exit_code = ask()
+
+    output = capsys.readouterr()
+    assert exit_code == 1
+    assert output.out == ""
+    assert output.err == "Reply cut off: it reached the most tokens a reply can have.\n"
+    assert no_tickets()
+
+
+def test_ask_explains_a_rejected_api_key(fake_api, capsys):
+    rejected = FakeError(401, "authentication_error", "invalid x-api-key")
+    fake_api.reply(*[rejected] * 3)
+
+    exit_code = ask()
+
+    output = capsys.readouterr()
+    assert exit_code == 1
+    assert output.out == ""
+    assert output.err == "The API key was rejected. Check ANTHROPIC_API_KEY in .env.\n"
+    assert no_tickets()
+
+
+def test_ask_explains_a_rate_limit(fake_api, capsys):
+    fake_api.reply(*[FakeError(429, "rate_limit_error", "Rate limited")] * 3)
+
+    exit_code = ask()
+
+    output = capsys.readouterr()
+    assert exit_code == 1
+    assert output.err == "Too many requests for this account. Try again in a minute.\n"
+
+
+def test_ask_says_when_claude_is_not_available(fake_api, capsys):
+    fake_api.reply(*[FakeError(529, "overloaded_error", "Overloaded")] * 3)
+
+    exit_code = ask()
+
+    output = capsys.readouterr()
+    assert exit_code == 1
+    assert output.err == "Claude is not available. Try again later.\n"
+
+
+def test_ask_says_why_the_api_refused_the_request(fake_api, capsys):
+    fake_api.reply(*[FakeError(400, "invalid_request_error", "Bad request")] * 4)
+
+    exit_code = ask()
+
+    output = capsys.readouterr()
+    assert exit_code == 1
+    assert output.err == "The API refused the request. API Error: 400 Bad request\n"

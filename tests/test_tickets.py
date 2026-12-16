@@ -85,13 +85,14 @@ def test_tickets_counts_them_by_category_and_who_needs_a_person(capsys):
     )
 
 
-def test_ask_files_the_ticket_with_the_reply_alone(api_key):
+def test_ask_files_the_ticket_with_the_reply_alone(fake_api):
+    fake_api.reply(cited_reply())
     requests = []
-    client = fake_client([cited_reply(), ticket_response()], requests)
+    client = fake_client([ticket_response()], requests)
 
     main(["ask", QUESTION], client=client)
 
-    ticket_request = json.loads(requests[1].content)
+    ticket_request = json.loads(requests[0].content)
     assert ticket_request["messages"][0]["content"].endswith(
         f"<reply>\n{CITED_ANSWER}\n</reply>"
     )
@@ -100,15 +101,15 @@ def test_ask_files_the_ticket_with_the_reply_alone(api_key):
     assert reply == CITED_ANSWER
 
 
-def test_ask_files_a_ticket_for_the_conversation(api_key):
+def test_ask_files_a_ticket_for_the_conversation(fake_api):
+    fake_api.reply(claude_response([{"type": "text", "text": ANSWER}]))
     requests = []
-    reply = claude_response([{"type": "text", "text": ANSWER}])
-    client = fake_client([reply, ticket_response()], requests)
+    client = fake_client([ticket_response()], requests)
 
     exit_code = main(["ask", QUESTION], client=client)
 
     assert exit_code == 0
-    assert json.loads(requests[1].content) == {
+    assert json.loads(requests[0].content) == {
         "model": "claude-haiku-5-5",
         "max_tokens": 16000,
         "system": TICKET_SYSTEM_PROMPT,
@@ -148,15 +149,15 @@ def assert_no_ticket_filed(capsys, exit_code, reason):
         assert sum(storage.count_tickets(conn).values()) == 0
 
 
-def test_ask_keeps_the_reply_when_the_ticket_cannot_be_filed(api_key, capsys):
+def test_ask_keeps_the_reply_when_the_ticket_cannot_be_filed(fake_api, capsys):
+    fake_api.reply(claude_response([{"type": "text", "text": ANSWER}]))
     requests = []
-    reply = claude_response([{"type": "text", "text": ANSWER}])
     rejected = api_error(401, "authentication_error", "invalid x-api-key")
-    client = fake_client([reply, rejected], requests)
+    client = fake_client([rejected], requests)
 
     exit_code = main(["ask", QUESTION], client=client)
 
-    assert len(requests) == 2
+    assert len(requests) == 1
     reason = (
         "The API key was rejected. Check ANTHROPIC_API_KEY in .env. "
         f"Request id: {REQUEST_ID}"
@@ -164,10 +165,10 @@ def test_ask_keeps_the_reply_when_the_ticket_cannot_be_filed(api_key, capsys):
     assert_no_ticket_filed(capsys, exit_code, reason)
 
 
-def test_ask_keeps_the_reply_when_claude_declines_the_ticket(api_key, capsys):
-    reply = claude_response([{"type": "text", "text": ANSWER}])
+def test_ask_keeps_the_reply_when_claude_declines_the_ticket(fake_api, capsys):
+    fake_api.reply(claude_response([{"type": "text", "text": ANSWER}]))
     declined = ticket_response(stop_reason="refusal", content=[])
-    client = fake_client([reply, declined], [])
+    client = fake_client([declined], [])
 
     exit_code = main(["ask", QUESTION], client=client)
 
@@ -175,11 +176,11 @@ def test_ask_keeps_the_reply_when_claude_declines_the_ticket(api_key, capsys):
     assert_no_ticket_filed(capsys, exit_code, reason)
 
 
-def test_ask_keeps_the_reply_when_the_ticket_is_cut_off(api_key, capsys):
-    reply = claude_response([{"type": "text", "text": ANSWER}])
+def test_ask_keeps_the_reply_when_the_ticket_is_cut_off(fake_api, capsys):
+    fake_api.reply(claude_response([{"type": "text", "text": ANSWER}]))
     content = [{"type": "text", "text": '{"category": "order", "order_nu'}]
     cut_off = ticket_response(stop_reason="max_tokens", content=content)
-    client = fake_client([reply, cut_off], [])
+    client = fake_client([cut_off], [])
 
     exit_code = main(["ask", QUESTION], client=client)
 
@@ -187,10 +188,10 @@ def test_ask_keeps_the_reply_when_the_ticket_is_cut_off(api_key, capsys):
     assert_no_ticket_filed(capsys, exit_code, reason)
 
 
-def test_ask_keeps_the_reply_when_the_ticket_is_not_valid(api_key, capsys):
-    reply = claude_response([{"type": "text", "text": ANSWER}])
+def test_ask_keeps_the_reply_when_the_ticket_is_not_valid(fake_api, capsys):
+    fake_api.reply(claude_response([{"type": "text", "text": ANSWER}]))
     invalid = ticket_response({**TICKET, "language": "English"})
-    client = fake_client([reply, invalid], [])
+    client = fake_client([invalid], [])
 
     exit_code = main(["ask", QUESTION], client=client)
 

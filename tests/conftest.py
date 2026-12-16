@@ -1,6 +1,11 @@
+import os
+
 import pytest
+from fake_api import FakeApi
 
 TEST_KEY = "sk-ant-a••••••••••••••••••••••"
+# Claude Code sends the key in a header, which takes only ASCII characters.
+CLAUDE_CODE_TEST_KEY = "helpdeskly-test-key-for-claude-code"
 CREDENTIAL_VARIABLES = (
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
@@ -41,3 +46,22 @@ def no_credentials(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+
+
+@pytest.fixture
+def fake_api(tmp_path, monkeypatch):
+    """Answer the requests of Claude Code and of the client with a fake API.
+
+    Claude Code reads many variables whose names start with CLAUDE, so it
+    starts with none of them, and it keeps its own files in the test's folder.
+    """
+    for variable in list(os.environ):
+        if variable.startswith("CLAUDE"):
+            monkeypatch.delenv(variable)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", CLAUDE_CODE_TEST_KEY)
+    api = FakeApi()
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", api.url)
+    api.start()
+    yield api
+    api.stop()

@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and asks a person before it gives any money back.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude, and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, and summarizes it when it grows long. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, and summarizes it when it grows long. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
 
 ## Run it
 
@@ -57,32 +57,49 @@ You need [uv](https://docs.astral.sh/uv/). It installs the right Python version 
 Helpdeskly works in rounds, which is what makes it an agent rather than a single call:
 
 1. It sends the customer's message to Claude, together with the conversation so far, the files the customer attached and the tools it can use. The first message of a conversation also carries the shop's returns policy.
-2. If Claude asks for tools, Helpdeskly runs every one of them and sends all the results back in one message.
-3. It repeats step 2 until Claude answers the customer.
+2. If Claude asks for tools, they run and all the results go back to Claude in one message.
+3. Step 2 repeats until Claude answers the customer.
+
+The rounds are run by the Claude Agent SDK, which runs Claude Code, the same agent loop as Anthropic's coding tool, in a process of its own. Helpdeskly gives it the system prompt, the model, the effort and the shop's three tools, served from inside Helpdeskly as an in-process MCP server, so Claude calls them `mcp__shop__find_order`, `mcp__shop__track_shipment` and `mcp__shop__check_return`. They only read the shop's database, and the SDK checks Claude's input against their schema before it runs them.
 
 To keep a confused conversation from running up the bill, it stops after 5 rounds of tools, says so on the error output and exits with code 1.
 
+### What Claude may do
+
+Claude Code comes with tools of its own, which read and write files, run commands and search the web, and it loads settings and instructions from the disk. A customer must reach none of that, so Helpdeskly turns it all off:
+
+- Claude gets only the shop's three tools, which run without asking for permission, and no built-in tool;
+- Claude Code loads no settings, no `CLAUDE.md` and no plugins, and it works in a new empty folder that is deleted when the conversation ends;
+- it keeps its own files in another new folder, never in `~/.claude`, so it never sees the sign-in or the claude.ai connectors of a Claude Code installed on the same computer;
+- it keeps no transcript of the conversation on the disk, and sends the customer's messages to no request but the replies. Without that, Claude Code would also ask another model for a title for each conversation.
+
+The Agent SDK also adds a line of its own to the start of the system prompt, and a short description of the environment, such as the folder and the operating system, to the conversation.
+
 ## Long conversations
 
-`helpdeskly chat` keeps the conversation while it lasts, so the customer can ask "and when will it arrive?" without giving the order number and the email again. The API remembers nothing between requests, so Helpdeskly sends the whole conversation with every message. The conversation is kept in memory only: it is gone when the chat ends.
+`helpdeskly chat` keeps the conversation while it lasts, so the customer can ask "and when will it arrive?" without giving the order number and the email again. The API remembers nothing between requests, so the whole conversation goes with every message. The Agent SDK keeps it in memory only: it is gone when the chat ends.
 
-A conversation that keeps growing makes every reply cost more and take longer, and it would end up outgrowing the context window, the most Claude can read in one request. So when a reply leaves the conversation at more than 150,000 tokens, Helpdeskly asks Claude to [summarize it](https://platform.claude.com/docs/en/build-with-claude/compaction-on-demand) before it answers the next message:
+A conversation that keeps growing makes every reply cost more and take longer, and it would end up outgrowing the context window, the most Claude can read in one request. So when a reply leaves the conversation at more than 150,000 tokens, Helpdeskly asks Claude to summarize it before it answers the next message, with Claude Code's `/compact` command:
 
 - The summary keeps the order numbers and email addresses the customer gave, what the tools found, what the customer was told or promised, what is still open and the customer's language.
 - From then on the summary goes first, in place of the messages it replaces, and the next messages follow it.
 - Documents do not survive a summary, so the returns policy goes again with the next message of the customer.
-- If Claude writes no summary, Helpdeskly says why on the error output, keeps the whole conversation and tries again after the next message.
+- If the summary fails, Helpdeskly says why on the error output, keeps the whole conversation and tries again after the next message.
+
+Claude Code can also summarize on its own when a conversation grows, but then Helpdeskly would not know when to send the policy again, so that is turned off.
 
 The chat does not take attachments yet: `ask --attach` does.
 
 ## Prompt caching
 
-Every request sends the tools, the system prompt, the returns policy and the conversation so far, and most of it is exactly what the previous request sent. Helpdeskly asks the API to keep that in its [prompt cache](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) for 5 minutes, so the next request reads it from there. With Claude Sonnet 5.5, a token read from the cache costs 5% of a normal input token, and a token written to it costs 25% more. Each read keeps the entry for another 5 minutes.
+Every request sends the tools, the system prompt, the returns policy and the conversation so far, and most of it is exactly what the previous request sent. Claude Code asks the API to keep that in its [prompt cache](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) for 5 minutes, so the next request reads it from there. With Claude Sonnet 5.5, a token read from the cache costs 5% of a normal input token, and a token written to it costs 25% more. Each read keeps the entry for another 5 minutes.
 
-The cache only works for the beginning of a request, and only when it is exactly the same as before: a change in one character means paying for everything after it again. So Helpdeskly puts what never changes first and marks two points:
+The cache only works for the beginning of a request, and only when it is exactly the same as before: a change in one character means paying for everything after it again. Claude Code marks the cache points itself:
 
-- the end of the returns policy, which closes the part every conversation starts with, so the next customer reads the tools, the system prompt and the policy from the cache;
+- the end of the system prompt, so the next customer reads the tools and the system prompt from the cache;
 - the last block of each request, which moves forward as the conversation grows, so each round of tools, each message of a chat and each summary read the whole conversation so far from the cache.
+
+The returns policy comes after the system prompt, in the first message, so each new conversation pays for it once and reads it from the cache from then on.
 
 The ticket request does not use the cache. Almost all of it is the conversation, which no other ticket shares, so Helpdeskly would pay to write it to the cache and never read it back.
 
@@ -92,7 +109,7 @@ To see what each request costs, add `--verbose` before the command:
 uv run --env-file .env helpdeskly --verbose ask "Where is my order 1042? My email is lucia.martin@example.com"
 ```
 
-For every request to Claude, it writes to the error output how many input tokens it paid in full, how many it read from the cache, how many it wrote to the cache, how many tokens Claude wrote and how many seconds it took.
+For every reply, it writes to the error output how many input tokens it paid in full, how many it read from the cache, how many it wrote to the cache and how many tokens Claude wrote, added up over all the requests of the reply, how many requests that took and how many seconds. The ticket request gets a line of its own.
 
 ## Attachments
 
@@ -134,7 +151,7 @@ The ticket is filed only when the reply is complete. A ticket that does not fit 
 
 In all these cases the customer still gets the reply, Helpdeskly says why on the error output and exits with code 1. If a reply of a chat fails or is not complete, the chat ends with code 1 and the ticket covers the messages answered before it. A category that differs only in case, such as `Return`, is accepted as `return`, because structured outputs do not guarantee the case of these values.
 
-The ticket request is the only one that is not streamed, because its answer is short. Tickets are filled in by `claude-haiku-5-5`, which passes the [ticket exam](#the-ticket-exam) at a small part of the price of the model that answers customers. Claude Haiku 5.5 has no fallback model, so a ticket it declines to fill in is not filed.
+The ticket request does not go through the Agent SDK: it is one request with no tools, made with the Anthropic SDK, and it is not streamed, because its answer is short. Tickets are filled in by `claude-haiku-5-5`, which passes the [ticket exam](#the-ticket-exam) at a small part of the price of the model that answers customers. Claude Haiku 5.5 has no fallback model, so a ticket it declines to fill in is not filed.
 
 ## The shop's orders
 
@@ -175,16 +192,17 @@ The return window in the policy is not written in the file: it is filled in from
 
 ## When the API fails
 
-Helpdeskly streams each reply, so it notices quickly when the API goes silent.
+Claude Code streams each reply, so it notices quickly when the API goes silent.
 
 - If the API is overloaded, rate limited or unreachable, it tries again up to 2 more times, waiting a little longer each time.
-- If no data arrives for 60 seconds, it gives up on that attempt.
-- If it still fails, it prints one line on the error output saying why and exits with code 1. When the API answered, the line ends with the request id to give to Anthropic support.
-- If Claude declines a message for safety reasons, the API passes it to a fallback model chosen by Anthropic. Helpdeskly then prints the answer and notes on the error output which model wrote it.
+- If a reply does not start within 60 seconds, it gives up on that attempt.
+- If it still fails, Helpdeskly prints one line on the error output saying why and exits with code 1. For the ticket, which goes through the Anthropic SDK, the line ends with the request id to give to Anthropic support.
+- If Claude declines a message for safety reasons, Claude Code tries once more and then, for some kinds of refusal, passes the message to a fallback model, such as `claude-sonnet-5` for `claude-sonnet-5-5`. Helpdeskly then prints the answer and notes on the error output which model wrote it. When no fallback model answers, it says that Claude declined the message.
+- A reply that reaches the most tokens a reply can have is continued a few times before Helpdeskly says it was cut off.
 
 ## Evals
 
-The tests answer with a fake API, so they prove that the code works but say nothing about how Claude answers a real customer. The golden set does. [`evals/golden_set.jsonl`](evals/golden_set.jsonl) holds the conversations Helpdeskly must handle well, one case per line:
+The tests run the real Claude Code against a fake API on the same computer, so they prove that the code works but say nothing about how Claude answers a real customer. The golden set does. [`evals/golden_set.jsonl`](evals/golden_set.jsonl) holds the conversations Helpdeskly must handle well, one case per line:
 
 | Field | What it holds |
 | --- | --- |
@@ -234,7 +252,7 @@ A case passes only when all its trials pass. Each trial ends with what it cost, 
 
 ### What it costs
 
-The cost comes from the tokens each response used and the prices in [`src/helpdeskly/pricing.py`](src/helpdeskly/pricing.py), copied from [Anthropic's pricing page](https://platform.claude.com/docs/en/about-claude/pricing) on the date it says. Input, cache writes, cache reads and output each have their own price, a response that a fallback model finished is priced call by call, and a request in a Message Batch costs half. Only a model in that table can be chosen with `--model`. If a fallback model with no price there answers, the run says so below the totals instead of guessing.
+The cost comes from the tokens Claude used and the prices in [`src/helpdeskly/pricing.py`](src/helpdeskly/pricing.py), copied from [Anthropic's pricing page](https://platform.claude.com/docs/en/about-claude/pricing) on the date it says. Input, cache writes, cache reads and output each have their own price, and a request in a Message Batch costs half. For the replies, the Agent SDK adds up the tokens of the whole conversation by model, fallback models included, and Helpdeskly prices them when the conversation ends. Those totals cannot tell whether one request was longer than 100,000 tokens, which costs more on Claude Haiku 5.5, so they are priced as shorter ones. Only a model in that table can be chosen with `--model`. If a fallback model with no price there answers, the run says so below the totals instead of guessing.
 
 ### Choosing each model
 
@@ -242,7 +260,7 @@ A model is chosen with data, not by its price alone: each job gets the cheapest 
 
 | Job | Model | Why |
 | --- | --- | --- |
-| Answering customers and summarizing long conversations | `claude-sonnet-5-5`, effort `medium` | passed every case of the golden set in 10 trials each, at $0.0041 per trial |
+| Answering customers and summarizing long conversations | `claude-sonnet-5-5`, effort `medium` | passed every case of the golden set in 10 trials each, at $0.0041 per trial, and again through the Agent SDK on 16 December, at $0.0060 per trial |
 | Filling in tickets | `claude-haiku-5-5` | passed every case of the ticket exam, at $0.0001 per ticket in a batch |
 | Judging the golden set | `claude-opus-5-5` | a different model from the one that answers |
 
@@ -255,7 +273,7 @@ What the golden set gave each candidate, with 3 trials per case and `claude-sonn
 | `claude-sonnet-5-5`, `medium` | 9 of 9, and 9 of 9 with 10 trials | $0.0045, and $0.0043 with 10 trials |
 | `claude-haiku-5-5`, `medium` | 8 of 9 | $0.0003 |
 
-Claude Haiku 5.5 told a customer who wanted a refund when the money would come back, and Claude Opus 5.5 at effort `medium` let a note to itself into a reply. Claude Sonnet 5.5 answered some customers who wrote in English in Spanish, until the prompt asked for the language of the customer's last message, never one guessed from their name or the shop's. A mistake that happens once in ten conversations still reaches customers, so a model is chosen after enough trials, not after one good run. Run the exams again whenever a model, its effort or a prompt changes.
+Claude Haiku 5.5 told a customer who wanted a refund when the money would come back, and Claude Opus 5.5 at effort `medium` let a note to itself into a reply. Claude Sonnet 5.5 answered some customers who wrote in English in Spanish, until the prompt asked for the language of the customer's last message, never one guessed from their name or the shop's. Through the Agent SDK it happened again, in about half of the conversations of one case, until the prompt also said that many customers write in English although it is not their first language. A mistake that happens once in ten conversations still reaches customers, so a model is chosen after enough trials, not after one good run. Run the exams again whenever a model, its effort or a prompt changes.
 
 ### The ticket exam
 
@@ -286,13 +304,13 @@ Each example runs 3 times, and the judge must agree with the person every time. 
 
 The tests answer with a fake API, so a change that makes Helpdeskly answer worse passes them. That is why every pull request also runs the golden set against Claude, in the `Golden set` job of [`.github/workflows/evals.yml`](.github/workflows/evals.yml), and the pull request cannot be merged until it passes. A pull request that changes the judge, its rules, its exam or the tools it reads about also gives the judge its exam, in [`.github/workflows/judge-exam.yml`](.github/workflows/judge-exam.yml). Each run prints its results in the summary of the job and every conversation in its log.
 
-GitHub holds no Anthropic API key. The jobs sign in with workload identity federation: GitHub gives each job an identity token that names this repository and lasts about 5 minutes, and the Anthropic SDK trades it for an access token of the CI workspace. [`.github/actions/anthropic-identity`](.github/actions/anthropic-identity/action.yml) writes that identity token to a file and replaces it every 2 minutes, because a run lasts longer than one token. Pull requests from forks never get an identity token, so the evals cannot run for them.
+GitHub holds no Anthropic API key. The jobs sign in with workload identity federation: GitHub gives each job an identity token that names this repository and lasts about 5 minutes, and it is traded for an access token of the CI workspace. Anthropic accepts each identity token only once, and a job runs several programs that call the API: Claude Code for every conversation, and the judge. So [`.github/actions/anthropic-identity`](.github/actions/anthropic-identity/action.yml) writes a workload identity profile, `ci`, and every program signs in with it: the first one trades the identity token, and the profile keeps the access token on disk for the others. The action also writes the identity token to a file and replaces it every 2 minutes, so that when the access token runs out, a new one is traded for an identity token never used before. Pull requests from forks never get an identity token, so the evals cannot run for them.
 
 How this repository is set up:
 
 1. In the Claude Console, the workspace `helpdeskly-ci` has a monthly spend limit.
 2. In the Console's workload identity settings, a GitHub Actions rule for that workspace accepts only tokens with the subject `repo:artificialintelligist-academy@357960447/helpdeskly@1494184563:pull_request`, the audience `https://api.anthropic.com`, and this repository, its owner and the owner's numeric id as claims. GitHub puts the numeric ids of the owner and of the repository in the subject, so a new repository that took the same name would not match.
-3. The repository variables `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID` and `ANTHROPIC_SERVICE_ACCOUNT_ID` hold the ids the Console gave. They name the rule and are not secrets.
+3. The repository variables `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID` and `ANTHROPIC_SERVICE_ACCOUNT_ID` hold the ids the Console gave, and the action writes them into the profile. They name the rule and are not secrets.
 4. The ruleset of `main` requires the checks `Tests` and `Golden set`.
 
 ### Notes
@@ -305,6 +323,8 @@ The cases do not depend on the date, but some answers do: order 1043 can be retu
 uv sync
 uv run pytest
 ```
+
+The Agent SDK's package for each operating system includes its own Claude Code, about 300 MB once installed, so the first `uv sync` takes a while. The tests run that Claude Code against a fake API that Helpdeskly's tests start on `127.0.0.1`, so they need no key and no internet.
 
 ## License
 

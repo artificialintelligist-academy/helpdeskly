@@ -26,13 +26,15 @@ from helpdeskly.client import (
     log_usage,
     reply_text,
 )
-from helpdeskly.tools import TOOLS
+from helpdeskly.tools import SHOP_TOOLS
 
 JUDGE_RULES_PATH = Path(__file__).with_name("judge_rules.jsonl")
 JUDGE_MODEL = "claude-opus-5-5"
 JUDGE_EFFORT = "high"
 JUDGE_REQUEST = "Judge"
-CAPABILITIES = "\n".join(f"- {tool['name']}: {tool['description']}" for tool in TOOLS)
+CAPABILITIES = "\n".join(
+    f"- {shop_tool.name}: {shop_tool.description}" for shop_tool in SHOP_TOOLS
+)
 JUDGE_SYSTEM_PROMPT = f"""\
 You grade the replies of Helpdeskly, the customer support assistant of \
 {SHOP_NAME}, an online shop. You get one conversation between a customer and \

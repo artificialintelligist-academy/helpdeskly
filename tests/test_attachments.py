@@ -1,17 +1,17 @@
-import json
 from datetime import UTC, datetime
 
 import httpx2
 import pytest
 from anthropic.types import FileMetadata
+from fake_api import FakeError
 from fakes import (
     ANSWER,
-    CACHED_POLICY,
     REQUEST_ID,
     api_error,
     claude_response,
     fake_client,
     ticket_response,
+    without_cache_control,
 )
 
 from helpdeskly.attachments import (
@@ -21,6 +21,7 @@ from helpdeskly.attachments import (
     media_type,
 )
 from helpdeskly.cli import main
+from helpdeskly.policy import returns_policy_document
 
 
 def uploaded(filename, mime_type):
@@ -125,74 +126,58 @@ def invoice(tmp_path):
     return path
 
 
-def test_ask_uploads_the_attachment_and_sends_it_before_the_question(
-    api_key, invoice
-):
+def test_ask_uploads_the_attachment_and_sends_it_before_the_question(fake_api, invoice):
+    fake_api.reply(claude_response([{"type": "text", "text": ANSWER}]))
     requests = []
-    reply = claude_response([{"type": "text", "text": ANSWER}])
-    responses = [file_uploaded(), reply, file_deleted(), ticket_response()]
+    responses = [file_uploaded(), file_deleted(), ticket_response()]
     client = fake_client(responses, requests)
 
     main(["ask", INVOICE_QUESTION, "--attach", str(invoice)], client=client)
 
     upload = requests[0]
-    assert (upload.method, str(upload.url)) == (
-        "POST",
-        "https://api.anthropic.com/v1/files",
-    )
+    assert (upload.method, upload.url.path) == ("POST", "/v1/files")
     assert "anthropic-beta" not in upload.headers
     assert b'name="expires_in_seconds"\r\n\r\n3600\r\n' in upload.content
     assert (
         b'filename="invoice-1042.pdf"\r\nContent-Type: application/pdf\r\n\r\n%PDF-1.7'
         in upload.content
     )
-    assert json.loads(requests[1].content)["messages"] == [
+    [request] = fake_api.requests
+    assert without_cache_control(request["messages"][0]["content"]) == [
+        returns_policy_document(),
         {
-            "role": "user",
-            "content": [
-                CACHED_POLICY,
-                {
-                    "type": "document",
-                    "source": {"type": "file", "file_id": FILE_ID},
-                    "title": "invoice-1042.pdf",
-                    "citations": {"enabled": True},
-                },
-                {"type": "text", "text": INVOICE_QUESTION},
-            ],
-        }
+            "type": "document",
+            "source": {"type": "file", "file_id": FILE_ID},
+            "title": "invoice-1042.pdf",
+            "citations": {"enabled": True},
+        },
+        {"type": "text", "text": INVOICE_QUESTION},
     ]
 
 
-def test_ask_deletes_the_attachment_once_claude_has_answered(api_key, invoice):
+def test_ask_deletes_the_attachment_once_claude_has_answered(fake_api, invoice):
+    fake_api.reply(claude_response([{"type": "text", "text": ANSWER}]))
     requests = []
-    reply = claude_response([{"type": "text", "text": ANSWER}])
-    responses = [file_uploaded(), reply, file_deleted(), ticket_response()]
+    responses = [file_uploaded(), file_deleted(), ticket_response()]
     client = fake_client(responses, requests)
 
-    exit_code = main(
-        ["ask", INVOICE_QUESTION, "--attach", str(invoice)], client=client
-    )
+    exit_code = main(["ask", INVOICE_QUESTION, "--attach", str(invoice)], client=client)
 
     assert exit_code == 0
-    delete = requests[2]
-    assert (delete.method, str(delete.url)) == (
-        "DELETE",
-        f"https://api.anthropic.com/v1/files/{FILE_ID}",
-    )
-    assert len(requests) == 4
+    delete = requests[1]
+    assert (delete.method, delete.url.path) == ("DELETE", f"/v1/files/{FILE_ID}")
+    assert len(requests) == 3
 
 
-def test_ask_deletes_the_attachment_even_when_claude_fails(api_key, invoice):
+def test_ask_deletes_the_attachment_even_when_claude_fails(fake_api, invoice):
+    fake_api.reply(*[FakeError(400, "invalid_request_error", "Bad request")] * 4)
     requests = []
-    refused = api_error(400, "invalid_request_error", "Bad request.")
-    client = fake_client([file_uploaded(), refused, file_deleted()], requests)
+    client = fake_client([file_uploaded(), file_deleted()], requests)
 
-    exit_code = main(
-        ["ask", INVOICE_QUESTION, "--attach", str(invoice)], client=client
-    )
+    exit_code = main(["ask", INVOICE_QUESTION, "--attach", str(invoice)], client=client)
 
     assert exit_code == 1
-    assert [request.method for request in requests] == ["POST", "POST", "DELETE"]
+    assert [request.method for request in requests] == ["POST", "DELETE"]
 
 
 def test_ask_refuses_an_attachment_claude_cannot_read(api_key, tmp_path, capsys):
@@ -201,9 +186,7 @@ def test_ask_refuses_an_attachment_claude_cannot_read(api_key, tmp_path, capsys)
     requests = []
     client = fake_client([], requests)
 
-    exit_code = main(
-        ["ask", INVOICE_QUESTION, "--attach", str(photo)], client=client
-    )
+    exit_code = main(["ask", INVOICE_QUESTION, "--attach", str(photo)], client=client)
 
     assert exit_code == 1
     assert requests == []
@@ -214,20 +197,20 @@ def test_ask_refuses_an_attachment_claude_cannot_read(api_key, tmp_path, capsys)
 
 
 def test_a_file_that_cannot_be_deleted_does_not_hide_the_reply(
-    api_key, invoice, capsys, caplog
+    fake_api, invoice, capsys, caplog
 ):
-    reply = claude_response([{"type": "text", "text": ANSWER}])
+    fake_api.reply(claude_response([{"type": "text", "text": ANSWER}]))
     unavailable = api_error(503, "api_error", "Internal server error.")
-    responses = [file_uploaded(), reply, *[unavailable] * 3, ticket_response()]
+    responses = [file_uploaded(), *[unavailable] * 3, ticket_response()]
     client = fake_client(responses, [])
 
-    exit_code = main(
-        ["ask", INVOICE_QUESTION, "--attach", str(invoice)], client=client
-    )
+    exit_code = main(["ask", INVOICE_QUESTION, "--attach", str(invoice)], client=client)
 
     assert exit_code == 0
     assert capsys.readouterr().out == ANSWER + "\n"
-    [record] = caplog.records
+    [record] = [
+        record for record in caplog.records if record.name.startswith("helpdeskly")
+    ]
     assert record.levelname == "WARNING"
     assert record.getMessage() == (
         f"Could not delete invoice-1042.pdf ({FILE_ID}). "

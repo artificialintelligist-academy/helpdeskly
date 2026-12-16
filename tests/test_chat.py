@@ -3,25 +3,23 @@ import json
 from contextlib import closing
 
 import pytest
+from fake_api import FakeError
 from fakes import (
     ANSWER,
-    CACHE_CONTROL,
-    CACHED_POLICY,
+    FIRST_CONTENT,
     ORDER_ANSWER,
     QUESTION,
     TICKET,
-    api_error,
     claude_response,
     fake_client,
-    logged_requests,
     ticket_response,
+    without_cache_control,
 )
 
 from helpdeskly import storage
-from helpdeskly.agent import SYSTEM_PROMPT
+from helpdeskly.agent import COMPACTION_INSTRUCTIONS
 from helpdeskly.cli import main
-from helpdeskly.compaction import COMPACTION_INSTRUCTIONS
-from helpdeskly.tools import TOOLS
+from helpdeskly.policy import returns_policy_document
 
 FOLLOW_UP = "And when will it arrive? My email is lucia.martin@example.com"
 SUMMARY = (
@@ -29,7 +27,6 @@ SUMMARY = (
     "1042 is. It shipped on 9 December 2026 with Northline Express, tracking "
     "NLX0428193. Nothing is open."
 )
-COMPACTION_BLOCK = {"type": "compaction", "content": SUMMARY, "signature": "c2lnbg=="}
 LONG_CONVERSATION = {
     "input_tokens": 100000,
     "cache_read_input_tokens": 40000,
@@ -55,82 +52,73 @@ def reply(text, usage=None):
     return message
 
 
-def summary(stop_reason="compaction"):
+def summary():
     """Claude's answer to the request that summarizes the conversation."""
-    content = []
-    if stop_reason == "compaction":
-        content = [COMPACTION_BLOCK]
-    message = claude_response(content, stop_reason=stop_reason)
-    message["usage"] = {
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "iterations": [
-            {
-                "type": "compaction",
-                "input_tokens": 4,
-                "cache_read_input_tokens": 2983,
-                "cache_creation_input_tokens": 0,
-                "output_tokens": 310,
-            }
-        ],
-    }
-    return message
+    return reply(f"<summary>\n{SUMMARY}\n</summary>")
 
 
-def sent_messages(request):
-    return json.loads(request.content)["messages"]
+def conversation(request):
+    """The customer's messages and Claude's replies that a request sends.
+
+    Claude Code adds its own system messages between them, and cache marks
+    where it likes, which these tests leave out.
+    """
+    return [
+        {
+            "role": message["role"],
+            "content": message["content"]
+            if isinstance(message["content"], str)
+            else without_cache_control(message["content"]),
+        }
+        for message in request["messages"]
+        if message["role"] != "system"
+    ]
 
 
-def test_chat_sends_the_whole_conversation_with_each_message(api_key, customer):
+def test_chat_sends_the_whole_conversation_with_each_message(fake_api, customer):
     customer(QUESTION, "", FOLLOW_UP)
-    requests = []
-    responses = [reply(ANSWER), reply(ORDER_ANSWER), ticket_response()]
-    client = fake_client(responses, requests)
+    fake_api.reply(reply(ANSWER), reply(ORDER_ANSWER))
 
-    exit_code = main(["chat"], client=client)
+    exit_code = main(["chat"], client=fake_client([ticket_response()], []))
 
     assert exit_code == 0
-    assert sent_messages(requests[1]) == [
-        {
-            "role": "user",
-            "content": [CACHED_POLICY, {"type": "text", "text": QUESTION}],
-        },
+    assert conversation(fake_api.requests[1]) == [
+        {"role": "user", "content": FIRST_CONTENT},
         {"role": "assistant", "content": [{"type": "text", "text": ANSWER}]},
         {"role": "user", "content": [{"type": "text", "text": FOLLOW_UP}]},
     ]
 
 
-def test_chat_prints_each_reply_after_the_prompt(api_key, customer, capsys):
+def test_chat_prints_each_reply_after_the_prompt(fake_api, customer, capsys):
     customer(QUESTION, FOLLOW_UP)
-    responses = [reply(ANSWER), reply(ORDER_ANSWER), ticket_response()]
+    fake_api.reply(reply(ANSWER), reply(ORDER_ANSWER))
 
-    main(["chat"], client=fake_client(responses, []))
+    main(["chat"], client=fake_client([ticket_response()], []))
 
     output = capsys.readouterr()
     assert output.out == f"> {ANSWER}\n> {ORDER_ANSWER}\n> \n"
     assert output.err == "Write exit or press Ctrl+D to end the chat.\n"
 
 
-def test_chat_ends_when_the_customer_writes_exit(api_key, customer):
+def test_chat_ends_when_the_customer_writes_exit(fake_api, customer):
     customer(QUESTION, "Exit", FOLLOW_UP)
-    requests = []
-    client = fake_client([reply(ANSWER), ticket_response()], requests)
+    fake_api.reply(reply(ANSWER))
 
-    exit_code = main(["chat"], client=client)
+    exit_code = main(["chat"], client=fake_client([ticket_response()], []))
 
     assert exit_code == 0
-    assert len(requests) == 2
+    assert len(fake_api.requests) == 1
 
 
-def test_chat_files_one_ticket_for_the_whole_conversation(api_key, customer):
+def test_chat_files_one_ticket_for_the_whole_conversation(fake_api, customer):
     customer(QUESTION, FOLLOW_UP)
+    fake_api.reply(reply(ANSWER), reply(ORDER_ANSWER))
     requests = []
-    responses = [reply(ANSWER), reply(ORDER_ANSWER), ticket_response()]
-    client = fake_client(responses, requests)
 
-    main(["chat"], client=client)
+    main(["chat"], client=fake_client([ticket_response()], requests))
 
-    assert sent_messages(requests[2]) == [
+    [request] = requests
+    assert json.loads(request.content)["messages"] == [
         {
             "role": "user",
             "content": (
@@ -152,177 +140,88 @@ def test_chat_files_one_ticket_for_the_whole_conversation(api_key, customer):
     ]
 
 
-def test_chat_without_messages_calls_nobody(api_key, customer):
+def test_chat_without_messages_calls_nobody(fake_api, customer):
     customer()
     requests = []
 
     exit_code = main(["chat"], client=fake_client([], requests))
 
     assert exit_code == 0
+    assert fake_api.requests == []
     assert requests == []
 
 
 def test_chat_summarizes_a_long_conversation_before_the_next_reply(
-    api_key, customer, capsys
+    fake_api, customer, capsys
 ):
     customer(QUESTION, FOLLOW_UP)
-    requests = []
-    responses = [
-        reply(ANSWER, LONG_CONVERSATION),
-        summary(),
-        reply(ORDER_ANSWER),
-        ticket_response(),
-    ]
-    client = fake_client(responses, requests)
+    fake_api.reply(reply(ANSWER, LONG_CONVERSATION), summary(), reply(ORDER_ANSWER))
 
-    exit_code = main(["chat"], client=client)
+    exit_code = main(["chat"], client=fake_client([ticket_response()], []))
 
     assert exit_code == 0
-    assert requests[1].headers["anthropic-beta"] == "compact-2026-09-04"
-    assert json.loads(requests[1].content) == {
-        "model": "claude-sonnet-5-5",
-        "max_tokens": 16000,
-        "system": SYSTEM_PROMPT,
-        "messages": sent_messages(requests[0])
-        + [{"role": "assistant", "content": [{"type": "text", "text": ANSWER}]}],
-        "tools": TOOLS,
-        "cache_control": CACHE_CONTROL,
-        "output_config": {"effort": "medium"},
-        "compaction": {"type": "summarize", "instructions": COMPACTION_INSTRUCTIONS},
-        "stream": True,
-    }
+    assert len(fake_api.requests) == 3
+    summary_request = conversation(fake_api.requests[1])
+    assert summary_request[:2] == [
+        {"role": "user", "content": FIRST_CONTENT},
+        {"role": "assistant", "content": [{"type": "text", "text": ANSWER}]},
+    ]
+    assert COMPACTION_INSTRUCTIONS in summary_request[-1]["content"]
     assert capsys.readouterr().err.endswith(
         "Summarized the conversation: it had grown past 150000 tokens.\n"
     )
 
 
-def test_verbose_logs_the_request_that_summarizes_the_conversation(
-    api_key, customer, caplog
+def test_chat_goes_on_from_the_summary_and_sends_the_policy_again(fake_api, customer):
+    customer(QUESTION, FOLLOW_UP)
+    fake_api.reply(reply(ANSWER, LONG_CONVERSATION), summary(), reply(ORDER_ANSWER))
+
+    main(["chat"], client=fake_client([ticket_response()], []))
+
+    [message] = conversation(fake_api.requests[2])
+    assert SUMMARY in message["content"][0]["text"]
+    assert message["content"][-2:] == [
+        returns_policy_document(),
+        {"type": "text", "text": FOLLOW_UP},
+    ]
+    assert ANSWER not in json.dumps(fake_api.requests[2]["messages"])
+
+
+def test_chat_keeps_the_whole_conversation_when_the_summary_fails(
+    fake_api, customer, capsys, caplog
 ):
     customer(QUESTION, FOLLOW_UP)
-    responses = [
-        reply(ANSWER, LONG_CONVERSATION),
-        summary(),
-        reply(ORDER_ANSWER),
-        ticket_response(),
-    ]
+    refused = FakeError(400, "invalid_request_error", "Bad request")
+    fake_api.reply(reply(ANSWER, LONG_CONVERSATION), *[refused] * 4)
+    fake_api.reply(reply(ORDER_ANSWER))
 
-    main(["--verbose", "chat"], client=fake_client(responses, []))
-
-    assert logged_requests(caplog)[1] == (
-        "Summary request: 4 input tokens, 2983 read from the cache, 0 written to "
-        "the cache, 310 output tokens, 0.0 s"
-    )
-
-
-def test_chat_goes_on_from_the_summary_and_sends_the_policy_again(
-    api_key, customer
-):
-    customer(QUESTION, FOLLOW_UP)
-    requests = []
-    responses = [
-        reply(ANSWER, LONG_CONVERSATION),
-        summary(),
-        reply(ORDER_ANSWER),
-        ticket_response(),
-    ]
-    client = fake_client(responses, requests)
-
-    main(["chat"], client=client)
-
-    assert sent_messages(requests[2]) == [
-        {
-            "role": "assistant",
-            "content": [COMPACTION_BLOCK],
-        },
-        {
-            "role": "user",
-            "content": [
-                CACHED_POLICY,
-                {"type": "text", "text": FOLLOW_UP},
-            ],
-        },
-    ]
-    assert "compact-2026-09-04" in requests[2].headers["anthropic-beta"]
-
-
-def test_chat_keeps_the_whole_conversation_when_claude_writes_no_summary(
-    api_key, customer, capsys
-):
-    customer(QUESTION, FOLLOW_UP)
-    requests = []
-    responses = [
-        reply(ANSWER, LONG_CONVERSATION),
-        summary(stop_reason="end_turn"),
-        reply(ORDER_ANSWER),
-        ticket_response(),
-    ]
-    client = fake_client(responses, requests)
-
-    exit_code = main(["chat"], client=client)
+    exit_code = main(["chat"], client=fake_client([ticket_response()], []))
 
     assert exit_code == 0
-    assert len(sent_messages(requests[2])) == 3
-    assert capsys.readouterr().err.endswith(
-        "Conversation not summarized. Claude did not write a summary "
-        "(stop_reason: end_turn).\n"
-    )
-
-
-def test_chat_says_when_the_summary_is_cut_off(api_key, customer, capsys):
-    customer(QUESTION, FOLLOW_UP)
-    responses = [
-        reply(ANSWER, LONG_CONVERSATION),
-        summary(stop_reason="max_tokens"),
-        reply(ORDER_ANSWER),
-        ticket_response(),
+    assert capsys.readouterr().out == f"> {ANSWER}\n> {ORDER_ANSWER}\n> \n"
+    assert conversation(fake_api.requests[-1])[:2] == [
+        {"role": "user", "content": FIRST_CONTENT},
+        {"role": "assistant", "content": [{"type": "text", "text": ANSWER}]},
     ]
-
-    main(["chat"], client=fake_client(responses, []))
-
-    assert capsys.readouterr().err.endswith(
-        "Conversation not summarized. The summary was cut off: it reached the "
-        "limit of 16000 tokens.\n"
-    )
-
-
-def test_chat_goes_on_when_the_summary_request_fails(api_key, customer, capsys):
-    customer(QUESTION, FOLLOW_UP)
-    requests = []
-    refused = api_error(400, "invalid_request_error", "Bad request.")
-    responses = [
-        reply(ANSWER, LONG_CONVERSATION),
-        refused,
-        reply(ORDER_ANSWER),
-        ticket_response(),
-    ]
-    client = fake_client(responses, requests)
-
-    exit_code = main(["chat"], client=client)
-
-    assert exit_code == 0
-    assert len(sent_messages(requests[2])) == 3
-    assert capsys.readouterr().err.endswith(
-        "Conversation not summarized. The API refused the request "
-        "(invalid_request_error): Bad request. Request id: req_011HelpdesklyTest\n"
-    )
+    assert caplog.messages[-1].startswith("Conversation not summarized.")
 
 
 def test_a_failed_reply_ends_the_chat_and_files_the_answered_turns(
-    api_key, customer, capsys
+    fake_api, customer, capsys
 ):
     customer(QUESTION, FOLLOW_UP, "Thanks!")
+    refused = FakeError(400, "invalid_request_error", "Bad request")
+    fake_api.reply(reply(ANSWER), *[refused] * 4)
     requests = []
-    refused = api_error(400, "invalid_request_error", "Bad request.")
-    responses = [reply(ANSWER), refused, ticket_response()]
-    client = fake_client(responses, requests)
 
-    exit_code = main(["chat"], client=client)
+    exit_code = main(["chat"], client=fake_client([ticket_response()], requests))
 
     assert exit_code == 1
-    assert len(requests) == 3
-    assert sent_messages(requests[2])[0]["content"] == (
+    [request] = requests
+    assert json.loads(request.content)["messages"][0]["content"] == (
         f"<customer_message>\n{QUESTION}\n</customer_message>\n\n"
         f"<reply>\n{ANSWER}\n</reply>"
     )
-    assert "The API refused the request" in capsys.readouterr().err
+    assert capsys.readouterr().err.endswith(
+        "The API refused the request. API Error: 400 Bad request\n"
+    )

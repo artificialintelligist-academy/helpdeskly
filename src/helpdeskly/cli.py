@@ -1,6 +1,7 @@
 """The helpdeskly command: answer customers and look after the shop."""
 
 import argparse
+import asyncio
 import logging
 import os
 import sqlite3
@@ -10,27 +11,28 @@ from contextlib import closing
 from pathlib import Path
 
 import anthropic
-from anthropic.types.beta import BetaMessage, BetaMessageParam
+from claude_agent_sdk import ClaudeSDKError
 
 from helpdeskly import storage
-from helpdeskly.agent import ask_claude, explain_unfinished_reply, reply_with_sources
+from helpdeskly.agent import (
+    COMPACT_AT_TOKENS,
+    AgentError,
+    Answer,
+    Conversation,
+    explain_unfinished_reply,
+    reply_with_sources,
+)
 from helpdeskly.attachments import (
+    AttachmentBlock,
     AttachmentNotSupported,
     check_attachments,
     uploaded_attachments,
 )
 from helpdeskly.client import (
     API_KEY_VARIABLE,
-    answered_by_fallback,
     explain_api_error,
     make_client,
     reply_text,
-)
-from helpdeskly.compaction import (
-    COMPACT_AT_TOKENS,
-    ConversationNotSummarized,
-    conversation_tokens,
-    summarize_conversation,
 )
 from helpdeskly.seed import add_test_orders
 from helpdeskly.ticket_writer import TicketNotFiled, Turn, write_ticket
@@ -96,50 +98,74 @@ def ask(
     with closing(storage.connect()) as conn:
         try:
             with uploaded_attachments(client, attachments) as files:
-                message = ask_claude(client, conn, [], question, files)
+                answer = asyncio.run(answer_once(conn, question, files))
         except (anthropic.APIStatusError, anthropic.APIConnectionError) as error:
             print(explain_api_error(error), file=sys.stderr)
             return 1
-        if not show_reply(message):
+        except (AgentError, ClaudeSDKError) as error:
+            print(explain_agent_error(error), file=sys.stderr)
             return 1
-        return file_ticket(client, conn, [Turn(question, reply_text(message))])
+        if not show_reply(answer):
+            return 1
+        return file_ticket(client, conn, [Turn(question, reply_text(answer.reply))])
+
+
+async def answer_once(
+    conn: sqlite3.Connection, question: str, attachments: Sequence[AttachmentBlock]
+) -> Answer:
+    """Answer a conversation of a single message, with the files attached to it."""
+    async with Conversation(conn) as conversation:
+        return await conversation.ask(question, attachments)
 
 
 def chat(client: anthropic.Anthropic | None) -> int:
     """Hold a conversation with a customer until they write exit or press Ctrl+D.
 
-    Claude gets the whole conversation with every message. When it has grown
-    past COMPACT_AT_TOKENS, Helpdeskly asks Claude to summarize it before it
-    answers the next message, so the conversation never outgrows the context
-    window. If a reply fails or is not complete, the chat ends with code 1.
-    Either way, the turns answered so far get one ticket.
+    Claude keeps the whole conversation. When it has grown past
+    COMPACT_AT_TOKENS, it is summarized before Claude answers the next
+    message, so it never outgrows the context window. If a reply fails or is
+    not complete, the chat ends with code 1. Either way, the turns answered
+    so far get one ticket.
     """
     if not api_key_is_set():
         return 1
     client = client or make_client()
     print(f"Write {EXIT_WORD} or press Ctrl+D to end the chat.", file=sys.stderr)
-    messages: list[BetaMessageParam] = []
     turns: list[Turn] = []
-    tokens = 0
-    exit_code = 0
     with closing(storage.connect()) as conn:
-        while (question := read_customer_message()) is not None:
-            if tokens > COMPACT_AT_TOKENS:
-                summarize(client, messages)
-            try:
-                message = ask_claude(client, conn, messages, question)
-            except (anthropic.APIStatusError, anthropic.APIConnectionError) as error:
-                print(explain_api_error(error), file=sys.stderr)
-                exit_code = 1
-                break
-            if not show_reply(message):
-                exit_code = 1
-                break
-            turns.append(Turn(question, reply_text(message)))
-            tokens = conversation_tokens(message)
+        try:
+            exit_code = asyncio.run(hold_chat(conn, turns))
+        except (AgentError, ClaudeSDKError) as error:
+            print(explain_agent_error(error), file=sys.stderr)
+            exit_code = 1
         if not turns:
             return exit_code
         return file_ticket(client, conn, turns) or exit_code
+
+
+async def hold_chat(conn: sqlite3.Connection, turns: list[Turn]) -> int:
+    """Answer each message of the customer, adding the turns answered to turns.
+
+    Nothing is started until the customer writes the first message, so a chat
+    without messages calls nobody.
+    """
+    question = await asyncio.to_thread(read_customer_message)
+    if question is None:
+        return 0
+    async with Conversation(conn) as conversation:
+        while question is not None:
+            answer = await conversation.ask(question)
+            if answer.summarized:
+                print(
+                    "Summarized the conversation: it had grown past "
+                    f"{COMPACT_AT_TOKENS} tokens.",
+                    file=sys.stderr,
+                )
+            if not show_reply(answer):
+                return 1
+            turns.append(Turn(question, reply_text(answer.reply)))
+            question = await asyncio.to_thread(read_customer_message)
+    return 0
 
 
 def read_customer_message() -> str | None:
@@ -156,37 +182,23 @@ def read_customer_message() -> str | None:
             return message
 
 
-def summarize(client: anthropic.Anthropic, messages: list[BetaMessageParam]) -> None:
-    """Summarize the conversation, or keep it whole and say why not.
-
-    A summary that fails does not end the chat: the conversation still fits
-    the context window, and Helpdeskly tries again after the next message.
-    """
-    try:
-        summarize_conversation(client, messages)
-    except (anthropic.APIStatusError, anthropic.APIConnectionError) as error:
-        reason = explain_api_error(error)
-    except ConversationNotSummarized as error:
-        reason = str(error)
-    else:
-        print(
-            f"Summarized the conversation: it had grown past {COMPACT_AT_TOKENS} "
-            "tokens.",
-            file=sys.stderr,
-        )
-        return
-    print(f"Conversation not summarized. {reason}", file=sys.stderr)
+def explain_agent_error(error: AgentError | ClaudeSDKError) -> str:
+    """Say in one line why Claude could not answer."""
+    if isinstance(error, AgentError):
+        return str(error)
+    return f"Could not run Claude through the Agent SDK. {error}"
 
 
-def show_reply(message: BetaMessage) -> bool:
+def show_reply(answer: Answer) -> bool:
     """Print Claude's reply and tell whether it is complete, warning when it is not."""
-    if reply_text(message):
-        print(reply_with_sources(message))
-    if answered_by_fallback(message):
-        print(f"Answered by the fallback model {message.model}.", file=sys.stderr)
-    if message.stop_reason != "end_turn":
-        print(explain_unfinished_reply(message), file=sys.stderr)
+    if not answer.finished:
+        print(explain_unfinished_reply(answer), file=sys.stderr)
         return False
+    print(reply_with_sources(answer.reply))
+    if answer.answered_by_fallback:
+        print(
+            f"Answered by the fallback model {answer.reply.model}.", file=sys.stderr
+        )
     return True
 
 

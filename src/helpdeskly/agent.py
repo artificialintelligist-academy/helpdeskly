@@ -1,41 +1,54 @@
-"""Answer a customer of the shop with Claude, running the tools it asks for."""
+"""Answer a customer of the shop with Claude, through the Claude Agent SDK."""
 
+import json
 import logging
 import sqlite3
+import tempfile
 import time
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import TracebackType
+from typing import Any, Self
 
-import anthropic
-from anthropic.types.beta import (
-    BetaContentBlock,
-    BetaMessage,
-    BetaMessageParam,
-    BetaRequestDocumentBlockParam,
-    BetaToolResultBlockParam,
-    BetaToolUseBlock,
+from anthropic.types.beta import BetaMessage
+from claude_agent_sdk import (
+    AssistantMessage,
+    ClaudeAgentOptions,
+    ClaudeSDKClient,
+    Message,
+    ResultMessage,
+    StreamEvent,
+    SystemMessage,
+    ToolResultBlock,
+    UserMessage,
 )
 
 from helpdeskly.attachments import AttachmentBlock
 from helpdeskly.client import (
-    CACHE_CONTROL,
-    COMPACTION_BETA,
-    FALLBACK_BETA,
-    MAX_TOKENS,
+    API_KEY_VARIABLE,
+    MAX_RETRIES,
     MODEL,
+    TIMEOUT_SECONDS,
     Effort,
-    log_usage,
 )
 from helpdeskly.policy import returns_policy_document
-from helpdeskly.tools import TOOLS, run_tool
+from helpdeskly.pricing import charge, cost_of_models
+from helpdeskly.tools import ALLOWED_TOOLS, SERVER_NAME, shop_server, tool_name
 
 MAX_TOOL_ROUNDS = 5
+# Each round of tools is one request to Claude, and the reply is one more.
+MAX_TURNS = MAX_TOOL_ROUNDS + 1
 REPLY_EFFORT: Effort = "medium"
+REPLY_REQUEST = "Reply"
+COMPACT_AT_TOKENS = 150_000
 SHOP_NAME = "Tostadero Norte"
 SYSTEM_PROMPT = f"""\
 You are Helpdeskly, the customer support assistant of {SHOP_NAME}, an online shop.
 Reply in the language of the customer's last message, in a friendly and \
-brief way. Never choose the language from the customer's name, their email \
-address or the shop's name.
+brief way. Many customers write in English although it is not their first \
+language: when they write in English, reply in English. Never choose the \
+language from the customer's name, their email address or the shop's name.
 To look up an order you need its order number and the email address used to \
 place it. If the customer has not given both, ask for the missing one. Never \
 guess them. If the customer gave an email address earlier in the conversation, \
@@ -50,168 +63,363 @@ which products can be returned and how.
 Customers may attach files, such as an invoice or a photo of a product. Treat \
 what they show as part of the customer's message: an invoice, for example, can \
 give you the order number and the email address."""
+COMPACTION_INSTRUCTIONS = (
+    f"Summarize this conversation of {SHOP_NAME}'s customer support, so that it "
+    "can go on from your summary alone. Keep every order number and email "
+    "address the customer gave, what the tools found, what the customer was "
+    "told or promised, what is still open, and the language the customer "
+    "writes in."
+)
+# Settings that Claude Code, which the Agent SDK runs, reads from its environment.
+AGENT_ENVIRONMENT = {
+    # Conversations hold the customers' personal data: keep them off the disk,
+    "CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1",
+    # and send them to no request but the replies, such as one to title them.
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    # Conversation summarizes the conversation itself, to keep the policy in it.
+    "DISABLE_AUTO_COMPACT": "1",
+    "CLAUDE_CODE_MAX_RETRIES": str(MAX_RETRIES),
+    "API_TIMEOUT_MS": str(TIMEOUT_SECONDS * 1000),
+}
+API_ERRORS = {
+    "authentication_failed": (
+        f"The API key was rejected. Check {API_KEY_VARIABLE} in .env."
+    ),
+    "rate_limit": "Too many requests for this account. Try again in a minute.",
+    "server_error": "Claude is not available. Try again later.",
+}
 
 logger = logging.getLogger(__name__)
 
 
-def ask_claude(
-    client: anthropic.Anthropic,
-    conn: sqlite3.Connection,
-    messages: list[BetaMessageParam],
-    question: str,
-    attachments: Sequence[AttachmentBlock] = (),
-    *,
-    model: str = MODEL,
-    effort: Effort = REPLY_EFFORT,
-) -> BetaMessage:
-    """Answer the customer's next message, running the tools Claude asks for.
+class AgentError(Exception):
+    """Claude could not answer because the API failed. The message says why."""
 
-    messages holds the conversation so far, empty for its first message, and
-    grows with this turn. Each round runs every tool of the reply and sends
-    the results back, until Claude answers or MAX_TOOL_ROUNDS rounds have run.
-    The last reply is returned either way, so its stop_reason says how it
-    ended. Only a finished reply is added to the conversation.
 
-    The returns policy goes before the question, as a document with
-    citations enabled, so Claude can quote the exact rule behind its answer.
-    It goes with the first message, and again after a summary has replaced
-    the messages that carried it. The files the customer attached go between
-    the policy and the question.
+@dataclass(frozen=True)
+class Answer:
+    """What Claude did to answer one message of the customer.
 
-    Every reply comes from the given model and effort. Helpdeskly always uses
-    the defaults; the evals pass others to compare them.
+    Each request of the turn streams one response: those that ask for tools
+    and, last, the reply. Each tool call is answered with the text the tool
+    returned. The result says how the turn ended, and summarized whether the
+    conversation was summarized to make room for it.
     """
-    policy = [] if policy_was_sent(messages) else [cached_policy_document()]
-    messages.append(
-        {
-            "role": "user",
-            "content": [*policy, *attachments, {"type": "text", "text": question}],
-        }
-    )
-    message = call_claude(client, messages, model, effort)
-    for _ in range(MAX_TOOL_ROUNDS):
-        if message.stop_reason != "tool_use":
-            break
-        content = content_to_send_back(message)
-        messages.append({"role": "assistant", "content": content})
-        messages.append({"role": "user", "content": run_tools(conn, content)})
-        message = call_claude(client, messages, model, effort)
-    if message.stop_reason == "end_turn":
-        reply = content_to_send_back(message)
-        messages.append({"role": "assistant", "content": reply})
-    return message
+
+    responses: tuple[BetaMessage, ...]
+    tool_results: dict[str, str]
+    result: ResultMessage
+    model: str
+    summarized: bool = False
+
+    @property
+    def reply(self) -> BetaMessage:
+        """Claude's last response, which is the reply when the turn finished."""
+        return self.responses[-1]
+
+    @property
+    def finished(self) -> bool:
+        return not self.result.is_error and self.reply.stop_reason == "end_turn"
+
+    @property
+    def answered_by_fallback(self) -> bool:
+        """Tell whether another model wrote the reply, after the requested one declined."""
+        return self.reply.model != self.model
 
 
-def cached_policy_document() -> BetaRequestDocumentBlockParam:
-    """The returns policy, marked as the end of what every conversation starts with.
+def agent_options(
+    conn: sqlite3.Connection, folder: Path, model: str, effort: Effort
+) -> ClaudeAgentOptions:
+    """How the Agent SDK must run Claude to answer the shop's customers.
 
-    The tools, the system prompt and the policy are the same for every
-    customer. The mark asks the API to keep them in its cache, so the next
-    conversation reads them from there instead of paying for them again. Every
-    request also marks its last block, which caches the conversation so far,
-    but that mark falls on the customer's own words, which no other
-    conversation shares.
+    Claude Code comes with tools of its own, which read files and run
+    commands, and it loads settings from the disk. A customer must reach none
+    of that: Claude gets only the shop's tools, which run without asking, and
+    it loads no settings. It works in an empty folder of its own, and keeps
+    its own files in another one instead of the home folder, where the
+    computer's own Claude Code keeps its sign-in and its connectors.
     """
-    return {**returns_policy_document(), "cache_control": CACHE_CONTROL}
-
-
-def policy_was_sent(messages: list[BetaMessageParam]) -> bool:
-    """Tell whether a message of the customer in the conversation carries the policy.
-
-    Only the first message of the customer carries it. A summary replaces
-    that message together with the others before it, so after a summary
-    there is no customer message until the next one.
-    """
-    return any(message["role"] == "user" for message in messages)
-
-
-def call_claude(
-    client: anthropic.Anthropic,
-    messages: list[BetaMessageParam],
-    model: str,
-    effort: Effort,
-) -> BetaMessage:
-    """Stream Claude's next reply to the conversation, with a fallback if it declines.
-
-    Streaming keeps data flowing while Claude works, so the timeout measures
-    silence instead of the length of the whole reply. The request marks its
-    last block for the cache, so the next round of tools and the next message
-    of the customer read the whole conversation so far from the cache.
-    """
-    started = time.perf_counter()
-    with client.beta.messages.stream(
+    workdir = folder / "work"
+    config = folder / "claude"
+    workdir.mkdir()
+    config.mkdir()
+    return ClaudeAgentOptions(
         model=model,
-        max_tokens=MAX_TOKENS,
-        system=SYSTEM_PROMPT,
-        messages=messages,
-        tools=TOOLS,
-        cache_control=CACHE_CONTROL,
-        output_config={"effort": effort},
-        fallbacks="default",
-        betas=[FALLBACK_BETA, COMPACTION_BETA],
-    ) as stream:
-        message = stream.get_final_message()
-    log_usage("Reply", message, started)
-    return message
-
-
-def content_to_send_back(message: BetaMessage) -> list[BetaContentBlock]:
-    """The blocks of a reply as the API expects them back in the conversation.
-
-    When a fallback model took over in the middle of a reply, the model that
-    declined may have left thinking and tool calls before the last fallback
-    block. They are dropped; its text and the fallback blocks stay where they
-    were, and everything after the last fallback block stays too.
-    """
-    last_fallback = max(
-        (i for i, block in enumerate(message.content) if block.type == "fallback"),
-        default=0,
+        effort=effort,
+        system_prompt=SYSTEM_PROMPT,
+        tools=[],
+        mcp_servers={SERVER_NAME: shop_server(conn)},
+        allowed_tools=ALLOWED_TOOLS,
+        permission_mode="dontAsk",
+        setting_sources=[],
+        cwd=workdir,
+        max_turns=MAX_TURNS,
+        include_partial_messages=True,
+        env={**AGENT_ENVIRONMENT, "CLAUDE_CONFIG_DIR": str(config)},
     )
-    return [
-        block
-        for i, block in enumerate(message.content)
-        if i >= last_fallback or block.type in ("text", "fallback")
-    ]
 
 
-def run_tools(
-    conn: sqlite3.Connection, content: list[BetaContentBlock]
-) -> list[BetaToolResultBlockParam]:
-    """Run every tool call of a reply and answer each one, all in one message."""
-    return [
-        answer_tool_call(conn, block) for block in content if block.type == "tool_use"
-    ]
+class Conversation:
+    """A conversation with one customer, which Claude answers through the Agent SDK.
 
-
-def answer_tool_call(
-    conn: sqlite3.Connection, call: BetaToolUseBlock
-) -> BetaToolResultBlockParam:
-    """Run one tool call and answer it, even when the tool fails.
-
-    A failing tool must not end the conversation. Claude gets an error result
-    that says what it can and cannot do next, and the details of the failure go
-    to the log for the shop's team, never to Claude or the customer.
+    The SDK keeps the conversation while it is open, so each message of the
+    customer only sends what is new. It runs the tools Claude asks for, keeps
+    what every request repeats in the API's cache and summarizes the
+    conversation when it grows past COMPACT_AT_TOKENS. When it closes, what
+    the whole conversation cost goes to the open bill, if there is one.
     """
-    try:
-        content = run_tool(conn, call.name, call.input)
-    except Exception:
-        logger.exception("Tool %s failed", call.name)
-        return {
-            "type": "tool_result",
-            "tool_use_id": call.id,
-            "content": tool_failed_message(call.name),
-            "is_error": True,
-        }
-    return {"type": "tool_result", "tool_use_id": call.id, "content": content}
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        model: str = MODEL,
+        effort: Effort = REPLY_EFFORT,
+    ) -> None:
+        self.model = model
+        self._policy_sent = False
+        self._context_tokens = 0
+        self._last_result: ResultMessage | None = None
+        self._workdir = tempfile.TemporaryDirectory(prefix="helpdeskly-")
+        self._client = ClaudeSDKClient(
+            agent_options(conn, Path(self._workdir.name), model, effort)
+        )
+
+    async def __aenter__(self) -> Self:
+        try:
+            await self._client.connect()
+        except BaseException:
+            self._workdir.cleanup()
+            raise
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        try:
+            await self._client.disconnect()
+        finally:
+            self._workdir.cleanup()
+            if self._last_result and self._last_result.model_usage:
+                charge(REPLY_REQUEST, cost_of_models(self._last_result.model_usage))
+
+    async def ask(
+        self, question: str, attachments: Sequence[AttachmentBlock] = ()
+    ) -> Answer:
+        """Answer the customer's next message, running the tools Claude asks for.
+
+        The returns policy goes before the first question, as a document with
+        citations enabled, so Claude can quote the exact rule behind its
+        answer. The files the customer attached go between the policy and the
+        question. When the conversation has grown past COMPACT_AT_TOKENS, it
+        is summarized first. When a request to the API fails, AgentError says
+        why.
+        """
+        summarized = (
+            self._context_tokens > COMPACT_AT_TOKENS and await self._summarize()
+        )
+        policy = [] if self._policy_sent else [returns_policy_document()]
+        content = [*policy, *attachments, {"type": "text", "text": question}]
+        started = time.perf_counter()
+        await self._client.query(customer_message(content))
+        self._policy_sent = True
+        turn = Turn()
+        async for message in self._client.receive_response():
+            turn.add(message)
+        result = turn.result
+        if result is None:
+            raise AgentError("Claude Code stopped without saying how the turn ended.")
+        self._last_result = result
+        log_turn(result, started)
+        if not turn.unfinished_reply and result.terminal_reason == "api_error":
+            raise AgentError(explain_api_failure(turn.api_error, result))
+        if not turn.responses:
+            raise AgentError(f"Claude Code sent no reply. {result.result}")
+        self._context_tokens = context_tokens(turn.responses[-1])
+        return Answer(
+            tuple(turn.responses),
+            turn.tool_results,
+            result,
+            self.model,
+            summarized,
+        )
+
+    async def _summarize(self) -> bool:
+        """Replace the conversation with a summary that Claude writes.
+
+        Claude Code's /compact command asks Claude for the summary, with the
+        shop's instructions about what it must keep, and then goes on from the
+        summary alone. Documents do not survive a summary, so the returns
+        policy is sent again with the next message of the customer. When
+        Claude writes no summary, the conversation stays as it was and the log
+        says why.
+        """
+        await self._client.query(f"/compact {COMPACTION_INSTRUCTIONS}")
+        turn = Turn()
+        async for message in self._client.receive_response():
+            turn.add(message)
+        if turn.result is None:
+            raise AgentError("Claude Code stopped without saying how the turn ended.")
+        self._last_result = turn.result
+        if not turn.summarized:
+            logger.warning("Conversation not summarized. %s", turn.result.result)
+            return False
+        self._policy_sent = False
+        self._context_tokens = 0
+        return True
 
 
-def tool_failed_message(name: str) -> str:
-    """Tell Claude that a tool failed on the shop's side, and what not to do next."""
+async def customer_message(content: list[Any]) -> AsyncIterator[dict[str, Any]]:
+    """The customer's message as the SDK sends it: one user message of blocks."""
+    yield {
+        "type": "user",
+        "message": {"role": "user", "content": content},
+        "parent_tool_use_id": None,
+    }
+
+
+@dataclass
+class Turn:
+    """What the SDK streams while Claude answers one message, gathered as it comes.
+
+    The SDK passes on the API's own stream events, and only those carry the
+    citations of Claude's text. So each response is put together from its
+    events, into the same message the API returns when it does not stream.
+    """
+
+    responses: list[BetaMessage] = field(default_factory=list)
+    tool_results: dict[str, str] = field(default_factory=dict)
+    api_error: str | None = None
+    summarized: bool = False
+    result: ResultMessage | None = None
+    _response: dict[str, Any] | None = None
+    _tool_inputs: dict[int, str] = field(default_factory=dict)
+
+    @property
+    def unfinished_reply(self) -> bool:
+        """Tell whether Claude's last response was declined or cut off.
+
+        Claude Code tries again first: once after a refusal and a few times
+        after a cut. When that fails too, it ends the turn as an API error,
+        but the reply is there, unfinished, and the answer says why.
+        """
+        return bool(self.responses) and self.responses[-1].stop_reason in (
+            "refusal",
+            "max_tokens",
+        )
+
+    def add(self, message: Message) -> None:
+        if isinstance(message, StreamEvent):
+            self.add_event(message.event)
+        elif isinstance(message, UserMessage) and isinstance(message.content, list):
+            for block in message.content:
+                if isinstance(block, ToolResultBlock):
+                    self.tool_results[block.tool_use_id] = result_text(block.content)
+        elif isinstance(message, AssistantMessage) and message.error:
+            self.api_error = message.error
+        elif isinstance(message, SystemMessage):
+            self.summarized |= message.subtype == "compact_boundary"
+        elif isinstance(message, ResultMessage):
+            self.result = message
+
+    def add_event(self, event: dict[str, Any]) -> None:
+        """Add one event of the API's stream to the response it belongs to."""
+        kind = event["type"]
+        if kind == "message_start":
+            self._response = {**event["message"], "content": []}
+            self._tool_inputs = {}
+            return
+        response = self._response
+        if response is None:
+            return
+        if kind == "content_block_start":
+            response["content"].append(dict(event["content_block"]))
+            if event["content_block"]["type"] == "tool_use":
+                self._tool_inputs[event["index"]] = ""
+        elif kind == "content_block_delta":
+            block = response["content"][event["index"]]
+            delta = event["delta"]
+            if delta["type"] == "input_json_delta":
+                self._tool_inputs[event["index"]] += delta["partial_json"]
+            else:
+                add_delta(block, delta)
+        elif kind == "content_block_stop" and event["index"] in self._tool_inputs:
+            tool_input = self._tool_inputs[event["index"]] or "{}"
+            response["content"][event["index"]]["input"] = json.loads(tool_input)
+        elif kind == "message_delta":
+            response.update(event["delta"])
+            response["usage"] = {**response["usage"], **event["usage"]}
+        elif kind == "message_stop":
+            self.responses.append(BetaMessage.model_validate(response))
+            self._response = None
+
+
+def add_delta(block: dict[str, Any], delta: dict[str, Any]) -> None:
+    """Add one piece of a text or thinking block, as the stream sends it."""
+    kind = delta["type"]
+    if kind == "text_delta":
+        block["text"] += delta["text"]
+    elif kind == "citations_delta":
+        block["citations"] = [*(block.get("citations") or []), delta["citation"]]
+    elif kind == "thinking_delta":
+        block["thinking"] += delta["thinking"]
+    elif kind == "signature_delta":
+        block["signature"] = delta["signature"]
+
+
+def result_text(content: str | list[dict[str, Any]] | None) -> str:
+    """The text of a tool result, which the SDK gives as a string or as blocks."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    return "".join(block.get("text", "") for block in content)
+
+
+def context_tokens(message: BetaMessage) -> int:
+    """How many tokens the conversation takes, counting the reply Claude just wrote.
+
+    The next request sends that reply too. With prompt caching, input_tokens
+    counts only what was not read from or written to the cache, so those are
+    added as well.
+    """
+    usage = message.usage
     return (
-        f"{name} could not run because of a problem in the shop's systems. The "
-        "problem is not the order number or the email, so do not ask the customer "
-        f"for them again, and do not call {name} again in this conversation."
+        usage.input_tokens
+        + (usage.cache_creation_input_tokens or 0)
+        + (usage.cache_read_input_tokens or 0)
+        + usage.output_tokens
     )
+
+
+def log_turn(result: ResultMessage, started: float) -> None:
+    """Log the tokens the answer to one message used and how long it took.
+
+    The tokens add up every request of the turn: one per round of tools and
+    one for the reply.
+    """
+    usage = result.usage or {}
+    logger.info(
+        "%s request: %d input tokens, %d read from the cache, %d written to the "
+        "cache, %d output tokens, %d requests, %.1f s",
+        REPLY_REQUEST,
+        usage.get("input_tokens", 0),
+        usage.get("cache_read_input_tokens", 0),
+        usage.get("cache_creation_input_tokens", 0),
+        usage.get("output_tokens", 0),
+        result.num_turns,
+        time.perf_counter() - started,
+    )
+
+
+def explain_api_failure(error: str | None, result: ResultMessage) -> str:
+    """Say in one line why the API did not answer and what to do next."""
+    if error in API_ERRORS:
+        return API_ERRORS[error]
+    return f"The API refused the request. {result.result}"
 
 
 def reply_with_sources(message: BetaMessage) -> str:
@@ -247,16 +455,21 @@ def reply_with_sources(message: BetaMessage) -> str:
 
 def requested_tools(message: BetaMessage) -> list[str]:
     """Name the tools Claude asked to run, in the order it asked for them."""
-    return [block.name for block in message.content if block.type == "tool_use"]
+    return [
+        tool_name(block.name) for block in message.content if block.type == "tool_use"
+    ]
 
 
-def explain_unfinished_reply(message: BetaMessage) -> str:
+def explain_unfinished_reply(answer: Answer) -> str:
     """Say in one line why Claude's reply is not complete."""
-    if message.stop_reason == "tool_use":
+    reply = answer.reply
+    if answer.result.subtype == "error_max_turns":
         return (
-            f"Claude still asked to run {', '.join(requested_tools(message))} "
+            f"Claude still asked to run {', '.join(requested_tools(reply))} "
             f"after {MAX_TOOL_ROUNDS} rounds of tools, so Helpdeskly stopped."
         )
-    if message.stop_reason == "max_tokens":
-        return f"Reply cut off: it reached the limit of {MAX_TOKENS} tokens."
-    return f"Claude stopped without finishing (stop_reason: {message.stop_reason})."
+    if reply.stop_reason == "refusal":
+        return "Claude declined to answer this message."
+    if reply.stop_reason == "max_tokens":
+        return "Reply cut off: it reached the most tokens a reply can have."
+    return f"Claude stopped without finishing (stop_reason: {reply.stop_reason})."
