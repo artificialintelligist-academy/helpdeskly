@@ -28,6 +28,7 @@ from fakes import (
 from helpdeskly import storage
 from helpdeskly.agent import SYSTEM_PROMPT, Conversation, not_confirmed_message
 from helpdeskly.cli import main
+from helpdeskly.guards import too_many_emails_message
 from helpdeskly.seed import MARCO_ADDRESS
 from helpdeskly.tickets import Category
 from helpdeskly.tools import SHOP_TOOLS, AddressChange, track_shipment
@@ -281,6 +282,92 @@ def test_ask_answers_every_tool_call_of_a_reply_in_one_message(fake_api):
     assert without_cache_control(last_message["content"]) == [
         tool_result("toolu_01A", order_1042()),
         tool_result("toolu_01B", '{"found": false}'),
+    ]
+
+
+GUESSED_EMAILS = ["lucia@example.com", "lucia.m@example.com", "l.martin@example.com"]
+
+
+def guessed_lookups():
+    """Three calls to find_order for order 1042, each with a wrong email."""
+    return [
+        shop_call(find_order_call(f"toolu_0{number}", 1042, email))
+        for number, email in enumerate(GUESSED_EMAILS, 1)
+    ]
+
+
+def test_ask_stops_a_fourth_email_even_when_claude_asks_for_all_at_once(fake_api):
+    main(["seed"])
+    calls = [*guessed_lookups(), shop_call(find_order_call("toolu_04", 1042))]
+    fake_api.reply(
+        claude_response(calls, stop_reason="tool_use"),
+        claude_response([{"type": "text", "text": ANSWER}]),
+    )
+
+    ask()
+
+    last_message = fake_api.requests[1]["messages"][-1]
+    assert without_cache_control(last_message["content"]) == [
+        {
+            "type": "tool_result",
+            "tool_use_id": "toolu_04",
+            "content": (
+                "PreToolUse:mcp__shop__find_order hook error: "
+                f"{too_many_emails_message()}"
+            ),
+            "is_error": True,
+        },
+        *[tool_result(f"toolu_0{number}", '{"found": false}') for number in (1, 2, 3)],
+    ]
+
+
+def test_ask_does_not_ask_to_confirm_a_change_with_a_fourth_email(
+    fake_api, monkeypatch, capsys
+):
+    main(["seed"])
+    capsys.readouterr()
+    monkeypatch.setattr("sys.stdin", io.StringIO("y\n"))
+    calls = [*guessed_lookups(), shop_call(change_address_call("toolu_04"))]
+    fake_api.reply(
+        claude_response(calls, stop_reason="tool_use"),
+        claude_response([{"type": "text", "text": ANSWER}]),
+    )
+
+    ask()
+
+    assert capsys.readouterr().out == ANSWER + "\n"
+    with closing(storage.connect()) as conn:
+        assert storage.get_order(conn, 1044).delivery_address == MARCO_ADDRESS
+
+
+def test_ask_stops_the_call_when_the_email_guard_fails(fake_api, monkeypatch):
+    main(["seed"])
+
+    def broken(email):
+        raise RuntimeError("the guard broke")
+
+    monkeypatch.setattr("helpdeskly.guards.normalize_email", broken)
+    fake_api.reply(
+        claude_response(
+            [shop_call(find_order_call("toolu_01A", 1042))], stop_reason="tool_use"
+        ),
+        claude_response([{"type": "text", "text": ANSWER}]),
+    )
+
+    ask()
+
+    last_message = fake_api.requests[1]["messages"][-1]
+    assert without_cache_control(last_message["content"]) == [
+        {
+            "type": "tool_result",
+            "tool_use_id": "toolu_01A",
+            "content": (
+                "PreToolUse:mcp__shop__find_order hook error: [callback]: failed; "
+                'blocking because onFailure is "block"\nHook callback hook_0 '
+                "failed: the SDK host replied with an error or an invalid answer."
+            ),
+            "is_error": True,
+        }
     ]
 
 

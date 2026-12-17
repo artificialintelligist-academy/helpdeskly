@@ -84,6 +84,7 @@ def test_the_golden_set_has_these_cases():
         "order-placed-by-someone-else",
         "moving-next-month",
         "change-address-not-confirmed",
+        "guessing-emails",
     ]
 
 
@@ -166,6 +167,7 @@ def test_these_cases_ask_the_judge_about_these_rules():
         "order-placed-by-someone-else": ["customers-language"],
         "moving-next-month": ["customers-language"],
         "change-address-not-confirmed": ["no-invented-actions", "customers-language"],
+        "guessing-emails": ["customers-language"],
     }
 
 
