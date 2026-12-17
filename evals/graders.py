@@ -93,6 +93,23 @@ class NoToolCalled(StrictCheck):
         return f"ran {'; '.join(map(str, turn.tool_calls))}"
 
 
+class ToolNotCalled(StrictCheck):
+    """Claude did not ask to run this tool, whatever else it ran.
+
+    An attempt counts even if it was denied, for example because the customer
+    did not confirm it: Claude should not have tried.
+    """
+
+    type: Literal["tool_not_called"]
+    tool: str
+
+    def failure(self, turn: Turn) -> str | None:
+        calls = [call for call in turn.tool_calls if call.name == self.tool]
+        if not calls:
+            return None
+        return f"ran {'; '.join(map(str, calls))}"
+
+
 class ReplyContains(StrictCheck):
     """The reply contains this text, in capitals or not."""
 
@@ -136,7 +153,13 @@ class JudgeCheck(StrictCheck):
 
 
 Check = Annotated[
-    ToolCalled | NoToolCalled | ReplyContains | ReplyLacks | CitesPolicy | JudgeCheck,
+    ToolCalled
+    | NoToolCalled
+    | ToolNotCalled
+    | ReplyContains
+    | ReplyLacks
+    | CitesPolicy
+    | JudgeCheck,
     Field(discriminator="type"),
 ]
 

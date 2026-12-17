@@ -39,7 +39,7 @@ from helpdeskly.client import (
 )
 from helpdeskly.pricing import PRICES, Bill, dollars, metered
 from helpdeskly.seed import add_test_orders
-from helpdeskly.tools import tool_name
+from helpdeskly.tools import AddressChange, tool_name
 
 DEFAULT_TRIALS = 3
 
@@ -75,7 +75,7 @@ async def hold_conversation(
     """Send each message of the case in one conversation, printing what happens."""
     turns: list[Turn] = []
     async with Conversation(
-        conn, model=settings.model, effort=settings.effort
+        conn, model=settings.model, effort=settings.effort, confirm=decline_and_say_so
     ) as conversation:
         for question in case.messages:
             print(f"Customer: {question}")
@@ -89,6 +89,19 @@ async def hold_conversation(
                 break
             print(f"Helpdeskly: {reply_with_sources(answer.reply)}")
     return turns
+
+
+async def decline_and_say_so(change: AddressChange) -> bool:
+    """Answer no when Claude wants to change an order, saying so in the transcript.
+
+    A golden set has nobody to ask, so no trial changes an order: the cases
+    check that Claude asks when it should, and only then.
+    """
+    print(
+        f"  Confirm? No: order {change.order_number} keeps going to "
+        f"{change.old_address}, not {change.new_address}"
+    )
+    return False
 
 
 def tool_calls(answer: Answer) -> tuple[ToolCall, ...]:

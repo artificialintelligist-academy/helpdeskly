@@ -6,12 +6,15 @@ from datetime import date
 from helpdeskly import storage
 from helpdeskly.orders import Order, OrderLine, OrderStatus, Shipment
 
+LUCIA_ADDRESS = "Calle de Alcalá 120, 28009 Madrid"
+MARCO_ADDRESS = "Carrer de Mallorca 250, 08008 Barcelona"
 TEST_ORDERS = (
     Order(
         number=1042,
         email="lucia.martin@example.com",
         placed_on=date(2026, 12, 8),
         status=OrderStatus.SHIPPED,
+        delivery_address=LUCIA_ADDRESS,
         lines=(
             OrderLine("Colombia coffee beans 250 g", 2, 890),
             OrderLine("Manual coffee grinder", 1, 3450),
@@ -23,6 +26,7 @@ TEST_ORDERS = (
         email="lucia.martin@example.com",
         placed_on=date(2026, 11, 20),
         status=OrderStatus.DELIVERED,
+        delivery_address=LUCIA_ADDRESS,
         lines=(OrderLine("Ethiopia coffee beans 500 g", 1, 1590),),
         shipment=Shipment(
             "Northline Express",
@@ -36,6 +40,7 @@ TEST_ORDERS = (
         email="marco.rossi@example.com",
         placed_on=date(2026, 12, 11),
         status=OrderStatus.PROCESSING,
+        delivery_address=MARCO_ADDRESS,
         lines=(
             OrderLine("Espresso machine", 1, 29900),
             OrderLine("Milk jug 350 ml", 1, 1250),
@@ -46,6 +51,7 @@ TEST_ORDERS = (
         email="marco.rossi@example.com",
         placed_on=date(2026, 12, 1),
         status=OrderStatus.CANCELLED,
+        delivery_address=MARCO_ADDRESS,
         lines=(OrderLine("Decaf coffee beans 250 g", 1, 950),),
     ),
 )

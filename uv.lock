@@ -244,6 +244,7 @@ source = { editable = "." }
 dependencies = [
     { name = "anthropic" },
     { name = "claude-agent-sdk" },
+    { name = "jsonschema" },
     { name = "pydantic" },
 ]
 
@@ -257,6 +258,7 @@ dev = [
 requires-dist = [
     { name = "anthropic", specifier = ">=2.20.0" },
     { name = "claude-agent-sdk", specifier = ">=0.2.195" },
+    { name = "jsonschema", specifier = ">=4.26.0" },
     { name = "pydantic", specifier = ">=2.14.4" },
 ]
 

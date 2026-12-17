@@ -44,6 +44,7 @@ class Order:
     email: str
     placed_on: date
     status: OrderStatus
+    delivery_address: str
     lines: tuple[OrderLine, ...]
     shipment: Shipment | None = None
 
@@ -57,6 +58,15 @@ class Order:
         if self.shipment is None or self.shipment.delivered_on is None:
             return None
         return self.shipment.delivered_on + timedelta(days=RETURN_WINDOW_DAYS)
+
+    @property
+    def can_change_delivery_address(self) -> bool:
+        """Tell whether the order can still go to another address.
+
+        Only an order the shop is still preparing can: once it has been
+        shipped, the parcel is with the carrier.
+        """
+        return self.status == OrderStatus.PROCESSING
 
     def return_status(self, today: date) -> ReturnStatus:
         """Tell whether the order can be returned today, and if not, why."""

@@ -16,6 +16,7 @@ from helpdeskly.tools import TOOL_PREFIX, find_order
 QUESTION = "Where is my order 1042?"
 ANSWER = "A person from the team will check order 1042 and reply by email."
 ORDER_ANSWER = "Your order 1042 was shipped. It has 2 bags of coffee and a grinder."
+NEW_ADDRESS = "Calle Mayor 5, 28013 Madrid"
 REQUEST_ID = "req_011HelpdesklyTest"
 UNOPENED = "Coffee can only be returned in its unopened bag, with the seal intact. "
 HYGIENE = (
@@ -217,6 +218,21 @@ def find_order_call(tool_use_id, order_number, email="lucia.martin@example.com")
 
 def track_shipment_call(tool_use_id, order_number):
     return {**find_order_call(tool_use_id, order_number), "name": "track_shipment"}
+
+
+def change_address_call(
+    tool_use_id, order_number=1044, email="marco.rossi@example.com"
+):
+    return {
+        "type": "tool_use",
+        "id": tool_use_id,
+        "name": "change_delivery_address",
+        "input": {
+            "order_number": order_number,
+            "email": email,
+            "address": NEW_ADDRESS,
+        },
+    }
 
 
 def shop_call(call):

@@ -1,14 +1,18 @@
 import asyncio
+import io
 import logging
 import tempfile
+import warnings
 from contextlib import closing
 
 from fake_api import FakeError
 from fakes import (
     ANSWER,
     FIRST_CONTENT,
+    NEW_ADDRESS,
     ORDER_ANSWER,
     QUESTION,
+    change_address_call,
     cited_reply,
     claude_response,
     fake_client,
@@ -22,10 +26,13 @@ from fakes import (
 )
 
 from helpdeskly import storage
-from helpdeskly.agent import SYSTEM_PROMPT, Conversation
+from helpdeskly.agent import SYSTEM_PROMPT, Conversation, not_confirmed_message
 from helpdeskly.cli import main
+from helpdeskly.seed import MARCO_ADDRESS
 from helpdeskly.tickets import Category
-from helpdeskly.tools import ALLOWED_TOOLS, track_shipment
+from helpdeskly.tools import SHOP_TOOLS, AddressChange, track_shipment
+
+ADDRESS_ANSWER = "Done: order 1044 will go to Calle Mayor 5, 28013 Madrid."
 
 
 def ask(question=QUESTION):
@@ -58,7 +65,7 @@ def test_ask_gives_claude_only_the_shop_tools(fake_api):
 
     [request] = fake_api.requests
     tools = [tool["name"] for tool in request["tools"] if not tool.get("defer_loading")]
-    assert sorted(tools) == sorted(ALLOWED_TOOLS)
+    assert sorted(tools) == sorted(shop_tool.full_name for shop_tool in SHOP_TOOLS)
 
 
 def test_ask_sends_the_message_to_no_request_but_the_reply(fake_api):
@@ -148,6 +155,113 @@ def test_ask_runs_the_tool_and_sends_the_result_back(fake_api, capsys):
     assert without_cache_control(last_message["content"]) == [
         tool_result("toolu_01A", order_1042())
     ]
+
+
+def ask_to_change_the_address(fake_api, monkeypatch, capsys, typed, call=None):
+    """Run ask when Claude wants order 1044 to go to another address.
+
+    typed is what the customer answers when asked to confirm. It returns the
+    order's address after the answer.
+    """
+    main(["seed"])
+    capsys.readouterr()
+    monkeypatch.setattr("sys.stdin", io.StringIO(typed))
+    fake_api.reply(
+        claude_response(
+            [shop_call(call or change_address_call("toolu_01A"))],
+            stop_reason="tool_use",
+        ),
+        claude_response([{"type": "text", "text": ADDRESS_ANSWER}]),
+    )
+    ask()
+    with closing(storage.connect()) as conn:
+        return storage.get_order(conn, 1044).delivery_address
+
+
+def sent_back(fake_api):
+    """What Claude Code sent Claude after running its tool call."""
+    last_message = fake_api.requests[1]["messages"][-1]
+    return without_cache_control(last_message["content"])
+
+
+def test_ask_changes_an_address_only_after_the_customer_confirms(
+    fake_api, monkeypatch, capsys
+):
+    address = ask_to_change_the_address(fake_api, monkeypatch, capsys, "y\n")
+
+    assert address == NEW_ADDRESS
+    assert capsys.readouterr().out == (
+        "Helpdeskly wants to send order 1044 to another address.\n"
+        f"  From: {MARCO_ADDRESS}\n"
+        f"  To:   {NEW_ADDRESS}\n"
+        f"Confirm? [y/N] {ADDRESS_ANSWER}\n"
+    )
+    assert sent_back(fake_api) == [
+        tool_result(
+            "toolu_01A",
+            '{"found": true, "changed": true, "delivery_address": '
+            f'"{NEW_ADDRESS}"}}',
+        )
+    ]
+
+
+def test_ask_keeps_the_address_and_tells_claude_when_the_customer_does_not_confirm(
+    fake_api, monkeypatch, capsys
+):
+    address = ask_to_change_the_address(fake_api, monkeypatch, capsys, "\n")
+
+    assert address == MARCO_ADDRESS
+    change = AddressChange(1044, MARCO_ADDRESS, NEW_ADDRESS)
+    assert sent_back(fake_api) == [
+        {
+            "tool_use_id": "toolu_01A",
+            "type": "tool_result",
+            "content": not_confirmed_message(change),
+            "is_error": True,
+        }
+    ]
+
+
+def test_ask_shows_nothing_about_an_order_placed_with_another_email(
+    fake_api, monkeypatch, capsys
+):
+    call = change_address_call("toolu_01A", email="lucia.martin@example.com")
+
+    address = ask_to_change_the_address(fake_api, monkeypatch, capsys, "y\n", call)
+
+    assert address == MARCO_ADDRESS
+    assert capsys.readouterr().out == ADDRESS_ANSWER + "\n"
+    assert sent_back(fake_api) == [tool_result("toolu_01A", '{"found": false}')]
+
+
+def test_ask_lets_the_sdk_answer_a_change_with_an_invalid_input(
+    fake_api, monkeypatch, capsys
+):
+    call = change_address_call("toolu_01A")
+    call["input"]["street"] = call["input"].pop("address")
+
+    address = ask_to_change_the_address(fake_api, monkeypatch, capsys, "y\n", call)
+
+    assert address == MARCO_ADDRESS
+    assert capsys.readouterr().out == ADDRESS_ANSWER + "\n"
+    assert sent_back(fake_api) == [
+        {
+            "tool_use_id": "toolu_01A",
+            "type": "tool_result",
+            "content": "Input validation error: 'address' is a required property",
+            "is_error": True,
+        }
+    ]
+
+
+def test_ask_does_not_warn_that_the_tools_that_read_run_without_asking(fake_api):
+    fake_api.reply(claude_response([{"type": "text", "text": ANSWER}]))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ask()
+
+    assert [str(warning.message) for warning in caught] == []
 
 
 def test_ask_answers_every_tool_call_of_a_reply_in_one_message(fake_api):

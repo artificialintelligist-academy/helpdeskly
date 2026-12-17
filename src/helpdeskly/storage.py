@@ -19,7 +19,8 @@ CREATE TABLE IF NOT EXISTS orders (
     number INTEGER PRIMARY KEY,
     email TEXT NOT NULL,
     placed_on TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (status IN ({STATUSES}))
+    status TEXT NOT NULL CHECK (status IN ({STATUSES})),
+    delivery_address TEXT NOT NULL CHECK (delivery_address != '')
 );
 
 CREATE TABLE IF NOT EXISTS order_lines (
@@ -86,13 +87,15 @@ def add_orders(conn: sqlite3.Connection, orders: Iterable[Order]) -> None:
     with conn:
         for order in orders:
             conn.execute(
-                "INSERT INTO orders (number, email, placed_on, status) "
-                "VALUES (?, ?, ?, ?)",
+                "INSERT INTO orders "
+                "(number, email, placed_on, status, delivery_address) "
+                "VALUES (?, ?, ?, ?, ?)",
                 (
                     order.number,
                     normalize_email(order.email),
                     order.placed_on.isoformat(),
                     order.status,
+                    order.delivery_address,
                 ),
             )
             conn.executemany(
@@ -147,6 +150,7 @@ def get_order(conn: sqlite3.Connection, number: int) -> Order | None:
         email=row["email"],
         placed_on=date.fromisoformat(row["placed_on"]),
         status=OrderStatus(row["status"]),
+        delivery_address=row["delivery_address"],
         lines=tuple(
             OrderLine(
                 product=line["product"],
@@ -182,6 +186,17 @@ def find_order(conn: sqlite3.Connection, number: int, email: str) -> Order | Non
     if order is None or order.email != normalize_email(email):
         return None
     return order
+
+
+def change_delivery_address(
+    conn: sqlite3.Connection, number: int, address: str
+) -> None:
+    """Send the order to another address from now on."""
+    with conn:
+        conn.execute(
+            "UPDATE orders SET delivery_address = ? WHERE number = ?",
+            (address, number),
+        )
 
 
 def count_orders(conn: sqlite3.Connection) -> int:
