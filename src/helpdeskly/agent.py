@@ -19,6 +19,7 @@ from claude_agent_sdk import (
     CanUseToolShadowedWarning,
     ClaudeAgentOptions,
     ClaudeSDKClient,
+    HookMatcher,
     Message,
     PermissionResult,
     PermissionResultAllow,
@@ -39,12 +40,14 @@ from helpdeskly.client import (
     TIMEOUT_SECONDS,
     Effort,
 )
+from helpdeskly.guards import email_guard
 from helpdeskly.policy import returns_policy_document
 from helpdeskly.pricing import charge, cost_of_models
 from helpdeskly.tools import (
     ALLOWED_TOOLS,
     CHANGE_ADDRESS_TOOL,
     SERVER_NAME,
+    TOOL_PREFIX,
     AddressChange,
     address_change,
     shop_server,
@@ -197,10 +200,12 @@ def agent_options(
     of that: Claude gets only the shop's tools and it loads no settings. The
     tools that only read run without asking, and Claude Code asks
     shop_permissions about every other call. That is why the permission mode
-    is default: dontAsk would deny those calls without asking. Claude works
-    in an empty folder of its own, and keeps its own files in another one
-    instead of the home folder, where the computer's own Claude Code keeps
-    its sign-in and its connectors.
+    is default: dontAsk would deny those calls without asking. Before any of
+    that, email_guard checks every call to a shop tool, also the ones that
+    run without asking, and a call is stopped when the check fails too.
+    Claude works in an empty folder of its own, and keeps its own files in
+    another one instead of the home folder, where the computer's own Claude
+    Code keeps its sign-in and its connectors.
     """
     workdir = folder / "work"
     config = folder / "claude"
@@ -215,6 +220,15 @@ def agent_options(
         allowed_tools=ALLOWED_TOOLS,
         permission_mode="default",
         can_use_tool=shop_permissions(conn, confirm),
+        hooks={
+            "PreToolUse": [
+                HookMatcher(
+                    matcher=f"^{TOOL_PREFIX}",
+                    hooks=[email_guard()],
+                    on_failure="block",
+                )
+            ]
+        },
         setting_sources=[],
         cwd=workdir,
         max_turns=MAX_TURNS,
