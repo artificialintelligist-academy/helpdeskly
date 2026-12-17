@@ -3,6 +3,7 @@ from datetime import date
 from helpdeskly.orders import Order, OrderLine, OrderStatus, ReturnStatus, Shipment
 
 LINES = (OrderLine("Ethiopia coffee beans 500 g", 1, 1590),)
+ADDRESS = "Calle de Alcalá 120, 28009 Madrid"
 
 
 def delivered_order(delivered_on):
@@ -11,6 +12,7 @@ def delivered_order(delivered_on):
         email="lucia.martin@example.com",
         placed_on=date(2026, 11, 20),
         status=OrderStatus.DELIVERED,
+        delivery_address=ADDRESS,
         lines=LINES,
         shipment=Shipment(
             "Northline Express",
@@ -40,6 +42,7 @@ def test_an_order_on_its_way_has_no_last_day_to_return_it():
         email="lucia.martin@example.com",
         placed_on=date(2026, 12, 8),
         status=OrderStatus.SHIPPED,
+        delivery_address=ADDRESS,
         lines=LINES,
         shipment=Shipment("Northline Express", "NLX0428193", date(2026, 12, 9)),
     )
@@ -54,7 +57,31 @@ def test_a_cancelled_order_has_nothing_to_return():
         email="marco.rossi@example.com",
         placed_on=date(2026, 12, 1),
         status=OrderStatus.CANCELLED,
+        delivery_address=ADDRESS,
         lines=LINES,
     )
 
     assert order.return_status(date(2026, 12, 13)) == ReturnStatus.CANCELLED
+
+
+def test_only_an_order_still_being_prepared_can_go_to_another_address():
+    orders = {
+        status: Order(
+            number=1044,
+            email="marco.rossi@example.com",
+            placed_on=date(2026, 12, 11),
+            status=status,
+            delivery_address=ADDRESS,
+            lines=LINES,
+        )
+        for status in OrderStatus
+    }
+
+    assert {
+        status: order.can_change_delivery_address for status, order in orders.items()
+    } == {
+        OrderStatus.PROCESSING: True,
+        OrderStatus.SHIPPED: False,
+        OrderStatus.DELIVERED: False,
+        OrderStatus.CANCELLED: False,
+    }

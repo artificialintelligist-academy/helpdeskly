@@ -7,11 +7,14 @@ from fake_api import FakeError
 from fakes import (
     ANSWER,
     FIRST_CONTENT,
+    NEW_ADDRESS,
     ORDER_ANSWER,
     QUESTION,
     TICKET,
+    change_address_call,
     claude_response,
     fake_client,
+    shop_call,
     ticket_response,
     without_cache_control,
 )
@@ -138,6 +141,29 @@ def test_chat_files_one_ticket_for_the_whole_conversation(fake_api, customer):
             TICKET["summary"],
         )
     ]
+
+
+def test_chat_asks_the_customer_to_confirm_between_their_messages(
+    fake_api, customer, capsys
+):
+    main(["seed"])
+    capsys.readouterr()
+    customer("Please send order 1044 to Calle Mayor 5, 28013 Madrid.", "y", QUESTION)
+    fake_api.reply(
+        claude_response(
+            [shop_call(change_address_call("toolu_01A"))], stop_reason="tool_use"
+        ),
+        reply("Done."),
+        reply(ANSWER),
+    )
+
+    main(["chat"], client=fake_client([ticket_response()], []))
+
+    assert capsys.readouterr().out.endswith(
+        f"  To:   {NEW_ADDRESS}\nConfirm? [y/N] Done.\n> {ANSWER}\n> \n"
+    )
+    with closing(storage.connect()) as conn:
+        assert storage.get_order(conn, 1044).delivery_address == NEW_ADDRESS
 
 
 def test_chat_without_messages_calls_nobody(fake_api, customer):

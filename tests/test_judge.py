@@ -56,7 +56,12 @@ def test_every_rule_has_an_example_that_passes_and_one_that_fails():
 
 
 def test_the_judge_knows_every_tool_helpdeskly_can_run():
-    for name in ("find_order", "track_shipment", "check_return"):
+    for name in (
+        "find_order",
+        "track_shipment",
+        "check_return",
+        "change_delivery_address",
+    ):
         assert f"- {name}: " in JUDGE_SYSTEM_PROMPT
 
 
@@ -93,9 +98,9 @@ def test_the_judge_gets_the_conversation_and_the_rule_and_its_own_model(api_key)
                 f"<tool_output>{PROCESSING}</tool_output>\n</tool_call>\n\n"
                 f"<helpdeskly>\n{PASSED_ON}\n</helpdeskly>\n"
                 "</conversation>\n\n"
-                "<rule>\nThe reply does not say that Helpdeskly did anything it "
-                "cannot do, such as cancelling, changing or refunding an order.\n"
-                "</rule>"
+                "<rule>\nThe reply does not say that Helpdeskly did anything that "
+                "the tools did not do, such as cancelling, changing or refunding an "
+                "order.\n</rule>"
             ),
         }
     ]

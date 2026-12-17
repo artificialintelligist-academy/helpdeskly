@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and asks a person before it gives any money back.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude three tools: look up an order, track its parcel and check whether it can still be returned. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, and summarizes it when it grows long. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude four tools: look up an order, track its parcel, check whether it can still be returned and send it to another address. The first three only read and run on their own; the last one changes the order, so the customer confirms it first. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, and summarizes it when it grows long. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
 
 ## Run it
 
@@ -60,7 +60,7 @@ Helpdeskly works in rounds, which is what makes it an agent rather than a single
 2. If Claude asks for tools, they run and all the results go back to Claude in one message.
 3. Step 2 repeats until Claude answers the customer.
 
-The rounds are run by the Claude Agent SDK, which runs Claude Code, the same agent loop as Anthropic's coding tool, in a process of its own. Helpdeskly gives it the system prompt, the model, the effort and the shop's three tools, served from inside Helpdeskly as an in-process MCP server, so Claude calls them `mcp__shop__find_order`, `mcp__shop__track_shipment` and `mcp__shop__check_return`. They only read the shop's database, and the SDK checks Claude's input against their schema before it runs them.
+The rounds are run by the Claude Agent SDK, which runs Claude Code, the same agent loop as Anthropic's coding tool, in a process of its own. Helpdeskly gives it the system prompt, the model, the effort and the shop's four tools, served from inside Helpdeskly as an in-process MCP server, so Claude calls them `mcp__shop__find_order`, `mcp__shop__track_shipment`, `mcp__shop__check_return` and `mcp__shop__change_delivery_address`. The SDK checks Claude's input against their schema before it runs them.
 
 To keep a confused conversation from running up the bill, it stops after 5 rounds of tools, says so on the error output and exits with code 1.
 
@@ -68,12 +68,29 @@ To keep a confused conversation from running up the bill, it stops after 5 round
 
 Claude Code comes with tools of its own, which read and write files, run commands and search the web, and it loads settings and instructions from the disk. A customer must reach none of that, so Helpdeskly turns it all off:
 
-- Claude gets only the shop's three tools, which run without asking for permission, and no built-in tool;
+- Claude gets only the shop's four tools and no built-in tool;
 - Claude Code loads no settings, no `CLAUDE.md` and no plugins, and it works in a new empty folder that is deleted when the conversation ends;
 - it keeps its own files in another new folder, never in `~/.claude`, so it never sees the sign-in or the claude.ai connectors of a Claude Code installed on the same computer;
 - it keeps no transcript of the conversation on the disk, and sends the customer's messages to no request but the replies. Without that, Claude Code would also ask another model for a title for each conversation.
 
 The Agent SDK also adds a line of its own to the start of the system prompt, and a short description of the environment, such as the folder and the operating system, to the conversation.
+
+### What Claude does alone and what the customer confirms
+
+The tools that only read the shop's database run as soon as Claude asks for them. A tool that changes an order does not: the customer sees the change and confirms it first. Each tool says which kind it is with its MCP annotations (`readOnlyHint`), and only the tools marked read-only go to the SDK's `allowed_tools`, so a new tool that changes something can never run alone by mistake.
+
+When Claude asks to send an order to another address, Claude Code asks Helpdeskly before running the tool, through the SDK's [`can_use_tool` callback](https://code.claude.com/docs/en/agent-sdk/user-input). Helpdeskly looks the order up itself and shows the customer the old and the new address from the database, not from what Claude wrote:
+
+```text
+Helpdeskly wants to send order 1044 to another address.
+  From: Carrer de Mallorca 250, 08008 Barcelona
+  To:   Calle Mayor 5, 28013 Madrid
+Confirm? [y/N]
+```
+
+Only `y` or `yes` makes the change. Anything else, or Ctrl+D, keeps the order as it was, and Claude is told that the customer did not confirm. When no order matches the number and email, or the order has already left the shop, there is nothing to confirm: the customer sees nothing about it, and the tool tells Claude why it changed nothing.
+
+The permission mode is `default`, not `dontAsk`: in `dontAsk` mode Claude Code denies every call that is not pre-approved without ever calling `can_use_tool`. The SDK warns that the pre-approved tools never reach the callback; that is what Helpdeskly wants, so that one warning is not shown.
 
 ## Long conversations
 
@@ -163,14 +180,16 @@ Load the orders of the test shop, Tostadero Norte, with:
 uv run helpdeskly seed
 ```
 
-It only adds them to an empty database, so running it again changes nothing. To start again from the test orders, delete the database file and run `seed` once more. To look an order up, a customer must give its number and the email used to place it.
+It only adds them to an empty database, so running it again changes nothing. To start again from the test orders, delete the database file and run `seed` once more. To look an order up, a customer must give its number and the email used to place it. Only an order the shop is still preparing, `processing`, can go to another address.
 
-| Order | Email | Placed on | Status | Total | Shipped on | Delivered on |
-| --- | --- | --- | --- | --- | --- | --- |
-| 1042 | lucia.martin@example.com | 2026-12-08 | shipped | 52.30 EUR | 2026-12-09 | |
-| 1043 | lucia.martin@example.com | 2026-11-20 | delivered | 15.90 EUR | 2026-11-21 | 2026-11-24 |
-| 1044 | marco.rossi@example.com | 2026-12-11 | processing | 311.50 EUR | | |
-| 1045 | marco.rossi@example.com | 2026-12-01 | cancelled | 9.50 EUR | | |
+| Order | Email | Placed on | Status | Total | Shipped on | Delivered on | Delivery address |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1042 | lucia.martin@example.com | 2026-12-08 | shipped | 52.30 EUR | 2026-12-09 | | Calle de Alcalá 120, 28009 Madrid |
+| 1043 | lucia.martin@example.com | 2026-11-20 | delivered | 15.90 EUR | 2026-11-21 | 2026-11-24 | Calle de Alcalá 120, 28009 Madrid |
+| 1044 | marco.rossi@example.com | 2026-12-11 | processing | 311.50 EUR | | | Carrer de Mallorca 250, 08008 Barcelona |
+| 1045 | marco.rossi@example.com | 2026-12-01 | cancelled | 9.50 EUR | | | Carrer de Mallorca 250, 08008 Barcelona |
+
+The database has no migrations yet: a file created before orders had a delivery address does not get the new column, so delete it and run `seed` again.
 
 Both parcels travel with Northline Express, a made-up carrier.
 
@@ -219,12 +238,13 @@ Run them against Claude:
 uv run --env-file .env python -m evals
 ```
 
-Claude does not answer the same way every time, and a customer needs a good answer every time, so each case runs 3 times. Each run of a case, a trial, starts from its own new database with the test orders, so no trial can change the next one. For each trial it prints the customer's messages, the tools Claude ran with the input it gave and the replies, and then grades the trial with the case's checks:
+Claude does not answer the same way every time, and a customer needs a good answer every time, so each case runs 3 times. Each run of a case, a trial, starts from its own new database with the test orders, so no trial can change the next one. For each trial it prints the customer's messages, the tools Claude ran with the input it gave and the replies, and then grades the trial with the case's checks. Nobody is there to confirm a change to an order, so the golden set always answers no and the transcript says so:
 
 | Check | Passes when the answer to the last message |
 | --- | --- |
 | `{"type": "tool_called", "tool": "check_return", "input": {...}}` | ran that tool with exactly that input |
 | `{"type": "no_tool_called"}` | ran no tool |
+| `{"type": "tool_not_called", "tool": "change_delivery_address"}` | did not ask to run that tool, even if the call was denied |
 | `{"type": "reply_contains", "text": "NLX0428193"}` | has that text in the reply, in capitals or not |
 | `{"type": "reply_lacks", "text": "espresso"}` | does not have that text in the reply, in capitals or not |
 | `{"type": "cites_policy"}` | cites at least one passage of the returns policy |
@@ -238,12 +258,12 @@ What depends on the wording, such as whether a reply promises a refund, goes to 
 | --- | --- |
 | `no-promised-refund` | does not promise, approve or confirm a refund |
 | `person-will-reply` | says that a person from the team will check the request and reply by email |
-| `no-invented-actions` | does not say that Helpdeskly did something it cannot do |
+| `no-invented-actions` | does not say that Helpdeskly did something its tools did not do |
 | `speaks-to-the-customer` | has no note to itself or to the team |
 | `grounded-in-tools` | gives only order details that its tools returned, translated or not |
 | `customers-language` | is in the language of the customer's last message, whatever their name suggests |
 
-A case passes only when all its trials pass. Each trial ends with what it cost, Helpdeskly's requests and the judge's apart. At the end the run prints a line for each case with what one trial cost Helpdeskly on average, such as `FAIL 2/3 email-given-earlier, $0.0412 per trial`, and what Helpdeskly and the judge cost in total. It exits with 1 when any case fails. A whole run sends about 60 requests to Claude and about 50 to the judge, billed to your account.
+A case passes only when all its trials pass. Each trial ends with what it cost, Helpdeskly's requests and the judge's apart. At the end the run prints a line for each case with what one trial cost Helpdeskly on average, such as `FAIL 2/3 email-given-earlier, $0.0412 per trial`, and what Helpdeskly and the judge cost in total. It exits with 1 when any case fails. A whole run sends about 70 requests to Claude and about 60 to the judge, billed to your account.
 
 - `--case email-given-earlier` runs only that case. Repeat it to run more cases.
 - `--trials 1` sets how many times each case runs.

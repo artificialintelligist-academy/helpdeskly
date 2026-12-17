@@ -16,6 +16,7 @@ from claude_agent_sdk import (
     create_sdk_mcp_server,
     tool,
 )
+from jsonschema import Draft202012Validator
 
 from helpdeskly import storage
 from helpdeskly.orders import RETURN_WINDOW_DAYS, format_price, shop_today
@@ -37,16 +38,34 @@ ORDER_INPUT_SCHEMA = {
     "additionalProperties": False,
 }
 
+CHANGE_ADDRESS_INPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        **ORDER_INPUT_SCHEMA["properties"],
+        "address": {
+            "type": "string",
+            "minLength": 1,
+            "description": (
+                "The full new delivery address, as the customer wrote it, for "
+                "example Calle Mayor 5, 28013 Madrid."
+            ),
+        },
+    },
+    "required": ["order_number", "email", "address"],
+    "additionalProperties": False,
+}
+
 FIND_ORDER_DESCRIPTION = (
     "Look up one order of the shop by its order number and the email address "
     "the customer used to place it. Use it whenever the customer asks about "
     "an existing order: what it contains, when it was placed, how much it "
     "cost or what its status is. Both values must come from the customer: "
     "never guess them, and ask for the missing one before calling. It "
-    "returns the order date, status, products and total, or says that no "
-    "order matches, which also happens when the email does not belong to "
-    "that order. It does not return shipping or return details: use "
-    "track_shipment and check_return for those. It never changes an order."
+    "returns the order date, status, delivery address, products and total, "
+    "or says that no order matches, which also happens when the email does "
+    "not belong to that order. It does not return shipping or return "
+    "details: use track_shipment and check_return for those. It never "
+    "changes an order."
 )
 
 TRACK_SHIPMENT_DESCRIPTION = (
@@ -82,6 +101,20 @@ CHECK_RETURN_DESCRIPTION = (
     "can be returned."
 )
 
+CHANGE_DELIVERY_ADDRESS_DESCRIPTION = (
+    "Send one order to another delivery address, by its order number and the "
+    "email address the customer used to place it. Use it only when the "
+    "customer asks to send that order to another address and gives the full "
+    "new address: never because the customer only mentions an address, a "
+    "move or a trip. All three values must come from the customer: never "
+    "guess them. Only an order the shop is still preparing can change its "
+    "address. Before the change is made, the shop shows the customer the old "
+    "and the new address and asks them to confirm. It returns whether the "
+    "address was changed and, when it was not because the order has left the "
+    "shop, the order status. It says that no order matches when the number "
+    "is unknown or the email does not belong to that order."
+)
+
 NOT_FOUND = json.dumps({"found": False})
 
 
@@ -97,6 +130,7 @@ def find_order(conn: sqlite3.Connection, order_number: int, email: str) -> str:
                 "number": order.number,
                 "placed_on": order.placed_on.isoformat(),
                 "status": order.status,
+                "delivery_address": order.delivery_address,
                 "lines": [
                     {
                         "product": line.product,
@@ -162,25 +196,120 @@ def check_return(
 
 
 @dataclass(frozen=True)
+class AddressChange:
+    """A change of delivery address that the customer has to confirm."""
+
+    order_number: int
+    old_address: str
+    new_address: str
+
+
+def address_change(
+    conn: sqlite3.Connection, tool_input: dict[str, Any]
+) -> AddressChange | None:
+    """The change Claude asks for, or None when there is nothing to confirm.
+
+    There is nothing to confirm when the input does not match the tool's
+    schema, because the SDK rejects it before the tool runs, and when no order
+    matches or the order can no longer change its address: the tool itself
+    tells Claude why, and the customer sees nothing about an order that is
+    not theirs.
+    """
+    if not Draft202012Validator(CHANGE_ADDRESS_INPUT_SCHEMA).is_valid(tool_input):
+        return None
+    order = storage.find_order(conn, tool_input["order_number"], tool_input["email"])
+    if order is None or not order.can_change_delivery_address:
+        return None
+    return AddressChange(order.number, order.delivery_address, tool_input["address"])
+
+
+def change_delivery_address(
+    conn: sqlite3.Connection, order_number: int, email: str, address: str
+) -> str:
+    """Send the order to the new address and say as JSON whether it was changed."""
+    order = storage.find_order(conn, order_number, email)
+    if order is None:
+        return NOT_FOUND
+    if not order.can_change_delivery_address:
+        return json.dumps(
+            {"found": True, "changed": False, "order_status": order.status}
+        )
+    storage.change_delivery_address(conn, order.number, address)
+    return json.dumps({"found": True, "changed": True, "delivery_address": address})
+
+
+SERVER_NAME = "shop"
+TOOL_PREFIX = f"mcp__{SERVER_NAME}__"
+# The tools that only read the shop's database: Claude may run several at once.
+READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+# A tool that changes an order: running it twice with the same input is safe,
+# but it replaces what the order had.
+CHANGES_AN_ORDER = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False
+)
+
+
+@dataclass(frozen=True)
 class ShopTool:
-    """A tool of the shop: what Claude reads about it and the code that runs it."""
+    """A tool of the shop: what Claude reads about it and the code that runs it.
+
+    The function gets the database connection and Claude's input, which the
+    schema allows no other property in. The annotations tell Claude Code
+    whether the tool only reads or changes something.
+    """
 
     name: str
     description: str
-    function: Callable[[sqlite3.Connection, int, str], str]
+    function: Callable[..., str]
+    input_schema: dict[str, Any]
+    annotations: ToolAnnotations
+
+    @property
+    def full_name(self) -> str:
+        """The name Claude calls the tool by."""
+        return f"{TOOL_PREFIX}{self.name}"
+
+    @property
+    def read_only(self) -> bool:
+        return bool(self.annotations.read_only_hint)
 
 
-SHOP_TOOLS = (
-    ShopTool("find_order", FIND_ORDER_DESCRIPTION, find_order),
-    ShopTool("track_shipment", TRACK_SHIPMENT_DESCRIPTION, track_shipment),
-    ShopTool("check_return", CHECK_RETURN_DESCRIPTION, check_return),
+CHANGE_ADDRESS_TOOL = ShopTool(
+    "change_delivery_address",
+    CHANGE_DELIVERY_ADDRESS_DESCRIPTION,
+    change_delivery_address,
+    CHANGE_ADDRESS_INPUT_SCHEMA,
+    CHANGES_AN_ORDER,
 )
-SERVER_NAME = "shop"
-TOOL_PREFIX = f"mcp__{SERVER_NAME}__"
-# The full names of the shop's tools, which Claude calls them by.
-ALLOWED_TOOLS = [f"{TOOL_PREFIX}{shop_tool.name}" for shop_tool in SHOP_TOOLS]
-# The tools only read the shop's database, so Claude may run several at once.
-READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
+SHOP_TOOLS = (
+    ShopTool(
+        "find_order",
+        FIND_ORDER_DESCRIPTION,
+        find_order,
+        ORDER_INPUT_SCHEMA,
+        READ_ONLY,
+    ),
+    ShopTool(
+        "track_shipment",
+        TRACK_SHIPMENT_DESCRIPTION,
+        track_shipment,
+        ORDER_INPUT_SCHEMA,
+        READ_ONLY,
+    ),
+    ShopTool(
+        "check_return",
+        CHECK_RETURN_DESCRIPTION,
+        check_return,
+        ORDER_INPUT_SCHEMA,
+        READ_ONLY,
+    ),
+    CHANGE_ADDRESS_TOOL,
+)
+# Only the tools that read run without asking: any tool that changes
+# something goes through the shop's permission check first.
+ALLOWED_TOOLS = [
+    shop_tool.full_name for shop_tool in SHOP_TOOLS if shop_tool.read_only
+]
 
 logger = logging.getLogger(__name__)
 
@@ -212,8 +341,8 @@ def sdk_tool(conn: sqlite3.Connection, shop_tool: ShopTool) -> SdkMcpTool[Any]:
     return tool(
         shop_tool.name,
         shop_tool.description,
-        ORDER_INPUT_SCHEMA,
-        annotations=READ_ONLY,
+        shop_tool.input_schema,
+        annotations=shop_tool.annotations,
     )(handler)
 
 
@@ -228,7 +357,7 @@ def answer_tool_call(
     this, the SDK would send Claude the exception's own message.
     """
     try:
-        content = shop_tool.function(conn, args["order_number"], args["email"])
+        content = shop_tool.function(conn, **args)
     except Exception:
         logger.exception("Tool %s failed", shop_tool.name)
         return {

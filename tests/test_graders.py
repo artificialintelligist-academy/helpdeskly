@@ -87,6 +87,35 @@ def test_no_tool_called_fails_naming_the_tools_that_ran():
     ]
 
 
+def test_tool_not_called_passes_when_claude_ran_only_other_tools():
+    result = grade(
+        checks({"type": "tool_not_called", "tool": "change_delivery_address"}),
+        [turn(RETURN_OPEN, CHECK_RETURN_1043)],
+        no_judge,
+    )
+
+    assert result == []
+
+
+def test_tool_not_called_fails_naming_only_the_calls_of_that_tool():
+    change = ToolCall(
+        "change_delivery_address",
+        {"order_number": 1043, "email": LUCIA, "address": "Calle Mayor 5"},
+        "The customer did not confirm the change.",
+    )
+
+    result = grade(
+        checks({"type": "tool_not_called", "tool": "change_delivery_address"}),
+        [turn(RETURN_OPEN, CHECK_RETURN_1043, change)],
+        no_judge,
+    )
+
+    assert result == [
+        'ran change_delivery_address {"order_number": 1043, "email": '
+        '"lucia.martin@example.com", "address": "Calle Mayor 5"}'
+    ]
+
+
 def test_reply_contains_ignores_capitals():
     result = grade(
         checks({"type": "reply_contains", "text": "cancel"}),

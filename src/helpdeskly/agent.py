@@ -5,7 +5,8 @@ import logging
 import sqlite3
 import tempfile
 import time
-from collections.abc import AsyncIterator, Sequence
+import warnings
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import TracebackType
@@ -14,12 +15,18 @@ from typing import Any, Self
 from anthropic.types.beta import BetaMessage
 from claude_agent_sdk import (
     AssistantMessage,
+    CanUseTool,
+    CanUseToolShadowedWarning,
     ClaudeAgentOptions,
     ClaudeSDKClient,
     Message,
+    PermissionResult,
+    PermissionResultAllow,
+    PermissionResultDeny,
     ResultMessage,
     StreamEvent,
     SystemMessage,
+    ToolPermissionContext,
     ToolResultBlock,
     UserMessage,
 )
@@ -34,7 +41,15 @@ from helpdeskly.client import (
 )
 from helpdeskly.policy import returns_policy_document
 from helpdeskly.pricing import charge, cost_of_models
-from helpdeskly.tools import ALLOWED_TOOLS, SERVER_NAME, shop_server, tool_name
+from helpdeskly.tools import (
+    ALLOWED_TOOLS,
+    CHANGE_ADDRESS_TOOL,
+    SERVER_NAME,
+    AddressChange,
+    address_change,
+    shop_server,
+    tool_name,
+)
 
 MAX_TOOL_ROUNDS = 5
 # Each round of tools is one request to Claude, and the reply is one more.
@@ -89,7 +104,48 @@ API_ERRORS = {
     "server_error": "Claude is not available. Try again later.",
 }
 
+# Shows the customer a change to their order and says whether they confirmed it.
+type Confirm = Callable[[AddressChange], Awaitable[bool]]
+
 logger = logging.getLogger(__name__)
+
+
+async def never_confirm(change: AddressChange) -> bool:
+    """Confirm nothing: with nobody to ask, no order changes."""
+    return False
+
+
+def not_confirmed_message(change: AddressChange) -> str:
+    """Tell Claude that the customer did not confirm, and what to do next."""
+    return (
+        "The customer did not confirm the change, so order "
+        f"{change.order_number} still goes to {change.old_address}. Tell the "
+        "customer, and do not try again unless they ask for the change again."
+    )
+
+
+def shop_permissions(conn: sqlite3.Connection, confirm: Confirm) -> CanUseTool:
+    """Decide on each tool call that Claude Code does not run on its own.
+
+    The tools that only read run without asking, so this sees only the ones
+    that change something. Before an order goes to another address, the
+    customer sees the old and the new address, taken from the shop's
+    database and not from what Claude wrote, and the change is made only if
+    they confirm. A call that has nothing to confirm runs, and the tool says
+    why it changed nothing. Any other tool is denied.
+    """
+
+    async def can_use_tool(
+        name: str, tool_input: dict[str, Any], context: ToolPermissionContext
+    ) -> PermissionResult:
+        if name != CHANGE_ADDRESS_TOOL.full_name:
+            return PermissionResultDeny(message=f"{name} is not a shop tool.")
+        change = address_change(conn, tool_input)
+        if change is None or await confirm(change):
+            return PermissionResultAllow(updated_input=tool_input)
+        return PermissionResultDeny(message=not_confirmed_message(change))
+
+    return can_use_tool
 
 
 class AgentError(Exception):
@@ -128,16 +184,23 @@ class Answer:
 
 
 def agent_options(
-    conn: sqlite3.Connection, folder: Path, model: str, effort: Effort
+    conn: sqlite3.Connection,
+    folder: Path,
+    model: str,
+    effort: Effort,
+    confirm: Confirm,
 ) -> ClaudeAgentOptions:
     """How the Agent SDK must run Claude to answer the shop's customers.
 
     Claude Code comes with tools of its own, which read files and run
     commands, and it loads settings from the disk. A customer must reach none
-    of that: Claude gets only the shop's tools, which run without asking, and
-    it loads no settings. It works in an empty folder of its own, and keeps
-    its own files in another one instead of the home folder, where the
-    computer's own Claude Code keeps its sign-in and its connectors.
+    of that: Claude gets only the shop's tools and it loads no settings. The
+    tools that only read run without asking, and Claude Code asks
+    shop_permissions about every other call. That is why the permission mode
+    is default: dontAsk would deny those calls without asking. Claude works
+    in an empty folder of its own, and keeps its own files in another one
+    instead of the home folder, where the computer's own Claude Code keeps
+    its sign-in and its connectors.
     """
     workdir = folder / "work"
     config = folder / "claude"
@@ -150,7 +213,8 @@ def agent_options(
         tools=[],
         mcp_servers={SERVER_NAME: shop_server(conn)},
         allowed_tools=ALLOWED_TOOLS,
-        permission_mode="dontAsk",
+        permission_mode="default",
+        can_use_tool=shop_permissions(conn, confirm),
         setting_sources=[],
         cwd=workdir,
         max_turns=MAX_TURNS,
@@ -165,8 +229,10 @@ class Conversation:
     The SDK keeps the conversation while it is open, so each message of the
     customer only sends what is new. It runs the tools Claude asks for, keeps
     what every request repeats in the API's cache and summarizes the
-    conversation when it grows past COMPACT_AT_TOKENS. When it closes, what
-    the whole conversation cost goes to the open bill, if there is one.
+    conversation when it grows past COMPACT_AT_TOKENS. Before a tool changes
+    an order, confirm asks the customer; without it, no order changes. When
+    it closes, what the whole conversation cost goes to the open bill, if
+    there is one.
     """
 
     def __init__(
@@ -175,6 +241,7 @@ class Conversation:
         *,
         model: str = MODEL,
         effort: Effort = REPLY_EFFORT,
+        confirm: Confirm = never_confirm,
     ) -> None:
         self.model = model
         self._policy_sent = False
@@ -182,12 +249,18 @@ class Conversation:
         self._last_result: ResultMessage | None = None
         self._workdir = tempfile.TemporaryDirectory(prefix="helpdeskly-")
         self._client = ClaudeSDKClient(
-            agent_options(conn, Path(self._workdir.name), model, effort)
+            agent_options(conn, Path(self._workdir.name), model, effort, confirm)
         )
 
     async def __aenter__(self) -> Self:
         try:
-            await self._client.connect()
+            # The SDK warns that the tools that only read never reach
+            # shop_permissions. That is what Helpdeskly wants, so the warning
+            # would only alarm whoever runs it.
+            with warnings.catch_warnings(
+                action="ignore", category=CanUseToolShadowedWarning
+            ):
+                await self._client.connect()
         except BaseException:
             self._workdir.cleanup()
             raise

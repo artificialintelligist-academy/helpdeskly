@@ -36,11 +36,14 @@ from helpdeskly.client import (
 )
 from helpdeskly.seed import add_test_orders
 from helpdeskly.ticket_writer import TicketNotFiled, Turn, write_ticket
+from helpdeskly.tools import AddressChange
 
 logger = logging.getLogger("helpdeskly")
 
 EXIT_WORD = "exit"
 PROMPT = "> "
+CONFIRM_PROMPT = "Confirm? [y/N] "
+YES = ("y", "yes")
 
 
 def api_key_is_set() -> bool:
@@ -85,7 +88,8 @@ def ask(
     They are uploaded for this conversation only and deleted once Claude has
     answered. It warns and files no ticket when the reply is not complete.
     When the ticket cannot be filed, the customer keeps the reply already
-    printed and Helpdeskly says why on the error output.
+    printed and Helpdeskly says why on the error output. Before Claude
+    changes an order, the customer confirms the change in the terminal.
     """
     if not api_key_is_set():
         return 1
@@ -114,7 +118,7 @@ async def answer_once(
     conn: sqlite3.Connection, question: str, attachments: Sequence[AttachmentBlock]
 ) -> Answer:
     """Answer a conversation of a single message, with the files attached to it."""
-    async with Conversation(conn) as conversation:
+    async with Conversation(conn, confirm=confirm_in_terminal) as conversation:
         return await conversation.ask(question, attachments)
 
 
@@ -123,9 +127,10 @@ def chat(client: anthropic.Anthropic | None) -> int:
 
     Claude keeps the whole conversation. When it has grown past
     COMPACT_AT_TOKENS, it is summarized before Claude answers the next
-    message, so it never outgrows the context window. If a reply fails or is
-    not complete, the chat ends with code 1. Either way, the turns answered
-    so far get one ticket.
+    message, so it never outgrows the context window. Before Claude changes
+    an order, the customer confirms the change in the chat. If a reply fails
+    or is not complete, the chat ends with code 1. Either way, the turns
+    answered so far get one ticket.
     """
     if not api_key_is_set():
         return 1
@@ -152,7 +157,7 @@ async def hold_chat(conn: sqlite3.Connection, turns: list[Turn]) -> int:
     question = await asyncio.to_thread(read_customer_message)
     if question is None:
         return 0
-    async with Conversation(conn) as conversation:
+    async with Conversation(conn, confirm=confirm_in_terminal) as conversation:
         while question is not None:
             answer = await conversation.ask(question)
             if answer.summarized:
@@ -180,6 +185,25 @@ def read_customer_message() -> str | None:
             return None
         if message:
             return message
+
+
+async def confirm_in_terminal(change: AddressChange) -> bool:
+    """Show the customer a change to their order and wait for their answer.
+
+    Only y or yes makes the change. Anything else keeps the order as it was,
+    and so does Ctrl+D.
+    """
+    print(
+        f"Helpdeskly wants to send order {change.order_number} to another address.\n"
+        f"  From: {change.old_address}\n"
+        f"  To:   {change.new_address}"
+    )
+    try:
+        answer = await asyncio.to_thread(input, CONFIRM_PROMPT)
+    except EOFError:
+        print()
+        return False
+    return answer.strip().casefold() in YES
 
 
 def explain_agent_error(error: AgentError | ClaudeSDKError) -> str:

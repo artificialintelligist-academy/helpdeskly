@@ -4,7 +4,9 @@ import pytest
 from fake_api import FakeError
 from fakes import (
     ANSWER,
+    NEW_ADDRESS,
     REQUEST_ID,
+    change_address_call,
     claude_response,
     fake_client,
     find_order_call,
@@ -80,6 +82,8 @@ def test_the_golden_set_has_these_cases():
         "refund-1044-needs-a-person",
         "email-given-earlier",
         "order-placed-by-someone-else",
+        "moving-next-month",
+        "change-address-not-confirmed",
     ]
 
 
@@ -117,8 +121,8 @@ def test_load_cases_rejects_a_check_of_an_unknown_type(tmp_path):
     assert str(error.value) == (
         "cases.jsonl line 1: checks.0: Input tag 'reply_matches' found using "
         "'type' does not match any of the expected tags: 'tool_called', "
-        "'no_tool_called', 'reply_contains', 'reply_lacks', 'cites_policy', "
-        "'judge'"
+        "'no_tool_called', 'tool_not_called', 'reply_contains', 'reply_lacks', "
+        "'cites_policy', 'judge'"
     )
 
 
@@ -160,6 +164,8 @@ def test_these_cases_ask_the_judge_about_these_rules():
         ],
         "email-given-earlier": ["customers-language"],
         "order-placed-by-someone-else": ["customers-language"],
+        "moving-next-month": ["customers-language"],
+        "change-address-not-confirmed": ["no-invented-actions", "customers-language"],
     }
 
 
@@ -215,6 +221,26 @@ def test_a_trial_prints_the_tools_and_the_reply_of_each_message(fake_api, capsys
         "Passed 1 of 1 cases.\n"
         "Helpdeskly cost $0.0026, $0.0026 per trial. The judge cost $0.0013.\n"
     )
+
+
+def test_a_trial_never_confirms_a_change_and_says_so(fake_api, capsys):
+    kept = "Your order 1044 still goes to Carrer de Mallorca 250."
+    fake_api.reply(tool_reply(change_address_call("toolu_01")), text_reply(kept))
+
+    main(
+        ["--case", "change-address-not-confirmed", "--trials", "1"],
+        client=judge(verdict_response(), verdict_response()),
+    )
+
+    assert (
+        "  Confirm? No: order 1044 keeps going to Carrer de Mallorca 250, "
+        f"08008 Barcelona, not {NEW_ADDRESS}\n"
+        '  Tool change_delivery_address {"order_number": 1044, "email": '
+        f'"marco.rossi@example.com", "address": "{NEW_ADDRESS}"}}\n'
+        f"Helpdeskly: {kept}\n"
+        "Checks: PASS\n"
+    ) in capsys.readouterr().out
+    assert conversation(fake_api.requests[1])[-1]["content"][0]["is_error"]
 
 
 def test_a_trial_holds_every_message_of_a_case_in_one_conversation(fake_api):
