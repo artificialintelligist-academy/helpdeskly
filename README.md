@@ -244,6 +244,8 @@ Sources:
 [2] Tostadero Norte returns policy: "Coffee can only be returned in its unopened bag, with the seal intact."
 ```
 
+Claude decides on its own which sentences to cite: the API has no setting that forces it. When it answered in Spanish, it sometimes put the rules in its own words and cited none of them, so the customer got no sources. That happened in 2 of 20 conversations of one case of the golden set. Asked only to cite, it once listed every rule of the policy, even one the customer had not asked about, and added a date it had worked out itself. So the prompt asks Claude to give only the rules that apply to the customer's question and to cite the passages they come from, also when it replies in another language. With that, both cases of the golden set about returns passed 20 of 20 conversations.
+
 The return window in the policy is not written in the file: it is filled in from the same rule that Helpdeskly uses to check the dates, so the two can never disagree. The ticket stores the reply without the sources.
 
 ## When the API fails
