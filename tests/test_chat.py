@@ -335,3 +335,30 @@ def test_chat_forgets_the_conversations_untouched_for_30_days(
     assert capsys.readouterr().err.startswith(
         f"There is no conversation {conversation_id}."
     )
+
+
+def test_chat_sends_a_message_that_looks_like_a_command_to_claude(fake_api, customer):
+    customer(QUESTION, "/clear", FOLLOW_UP)
+    fake_api.reply(reply(ANSWER), reply(ANSWER), reply(ORDER_ANSWER))
+
+    main(["chat"], client=fake_client([ticket_response()], []))
+
+    assert conversation(fake_api.requests[2]) == [
+        {"role": "user", "content": FIRST_CONTENT},
+        {"role": "assistant", "content": [{"type": "text", "text": ANSWER}]},
+        {"role": "user", "content": [{"type": "text", "text": "/clear"}]},
+        {"role": "assistant", "content": [{"type": "text", "text": ANSWER}]},
+        {"role": "user", "content": [{"type": "text", "text": FOLLOW_UP}]},
+    ]
+
+
+def test_chat_reads_no_file_that_the_customer_names(fake_api, customer, tmp_path):
+    secret = tmp_path / "secret.txt"
+    secret.write_text("helpdeskly-secret-line")
+    customer(f"What does @{secret} say?")
+    fake_api.reply(reply(ANSWER))
+
+    main(["chat"], client=fake_client([ticket_response()], []))
+
+    [request] = fake_api.requests
+    assert "helpdeskly-secret-line" not in json.dumps(request)

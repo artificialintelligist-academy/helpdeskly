@@ -79,6 +79,12 @@ Claude Code comes with tools of its own, which read and write files, run command
 
 The Agent SDK also adds a line of its own to the start of the system prompt, and a short description of the environment, such as the folder and the operating system, to the conversation.
 
+### What the customer writes is only text
+
+Claude Code also reads what it is sent as a person at a terminal would type it. A message that starts with `/` runs one of its commands: `/clear` would forget the conversation and the returns policy, `/compact` would summarize it as if it were code, and `/context` would show the shop's tools. Each `@` followed by a path would make Claude Code read that file from the shop's computer and add it to the conversation, even with no tool to read files.
+
+None of that must come from a customer, so Helpdeskly sends each of their messages with [`client_composed`](https://code.claude.com/docs/en/agent-sdk/typescript#sdkusermessage) set, and Claude Code delivers it to Claude exactly as it was written. Helpdeskly's own `/compact`, which summarizes long conversations, is not sent that way, so it still runs. The SDK's `verbatim_prompts` option would mark every message, `/compact` too, so Helpdeskly marks only the customer's.
+
 ### What Claude does alone and what the customer confirms
 
 The tools that only read the shop's database run as soon as Claude asks for them. A tool that changes an order does not: the customer sees the change and confirms it first. Each tool says which kind it is with its MCP annotations (`readOnlyHint`), and only the tools marked read-only go to the SDK's `allowed_tools`, so a new tool that changes something can never run alone by mistake.
