@@ -1,4 +1,4 @@
-"""The SQLite file where Helpdeskly keeps the shop's orders and tickets."""
+"""The SQLite file where Helpdeskly keeps the orders, tickets and conversations."""
 
 import os
 import sqlite3
@@ -56,12 +56,28 @@ CREATE TABLE IF NOT EXISTS ticket_orders (
     order_number INTEGER NOT NULL,
     PRIMARY KEY (ticket_id, order_number)
 );
+
+CREATE TABLE IF NOT EXISTS conversation_entries (
+    id INTEGER PRIMARY KEY,
+    project_key TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    subpath TEXT NOT NULL,
+    uuid TEXT,
+    entry TEXT NOT NULL,
+    stored_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (project_key, session_id, subpath, uuid)
+);
 """
 
 
 def db_path() -> Path:
     """The database file: HELPDESKLY_DB if it is set, the home folder if not."""
     return Path(os.environ.get(DB_VARIABLE) or DEFAULT_DB_PATH)
+
+
+def folder_of(conn: sqlite3.Connection) -> Path:
+    """The folder of the database file that conn has open."""
+    return Path(conn.execute("PRAGMA database_list").fetchone()["file"]).parent
 
 
 def connect(path: Path | None = None) -> sqlite3.Connection:

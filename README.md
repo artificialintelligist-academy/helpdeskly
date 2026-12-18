@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and asks a person before it gives any money back.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude four tools: look up an order, track its parcel, check whether it can still be returned and send it to another address. The first three only read and run on their own; the last one changes the order, so the customer confirms it first, and no conversation can try more than three email addresses. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, and summarizes it when it grows long. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude four tools: look up an order, track its parcel, check whether it can still be returned and send it to another address. The first three only read and run on their own; the last one changes the order, so the customer confirms it first, and no conversation can try more than three email addresses. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, summarizes it when it grows long, and keeps it for 30 days, so the customer can come back to it another day. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
 
 ## Run it
 
@@ -44,7 +44,11 @@ You need [uv](https://docs.astral.sh/uv/). It installs the right Python version 
    uv run --env-file .env helpdeskly chat
    ```
 
-   Write each message after the `>` prompt. To end the chat, write `exit` or press Ctrl+D.
+   Write each message after the `>` prompt. To end the chat, write `exit` or press Ctrl+D. The chat ends saying how to go on with the same conversation another day:
+
+   ```bash
+   uv run --env-file .env helpdeskly chat --resume 8ca6ada8-b5a8-4b25-af74-2f5a67468712
+   ```
 
 6. Count the tickets filed so far:
 
@@ -69,9 +73,9 @@ To keep a confused conversation from running up the bill, it stops after 5 round
 Claude Code comes with tools of its own, which read and write files, run commands and search the web, and it loads settings and instructions from the disk. A customer must reach none of that, so Helpdeskly turns it all off:
 
 - Claude gets only the shop's four tools and no built-in tool;
-- Claude Code loads no settings, no `CLAUDE.md` and no plugins, and it works in a new empty folder that is deleted when the conversation ends;
-- it keeps its own files in another new folder, never in `~/.claude`, so it never sees the sign-in or the claude.ai connectors of a Claude Code installed on the same computer;
-- it keeps no transcript of the conversation on the disk, and sends the customer's messages to no request but the replies. Without that, Claude Code would also ask another model for a title for each conversation.
+- Claude Code loads no settings, no `CLAUDE.md` and no plugins, and it works in an empty folder, `claude-work`, next to the database;
+- it keeps its own files in a new folder for each conversation, never in `~/.claude`, so it never sees the sign-in or the claude.ai connectors of a Claude Code installed on the same computer. That folder holds the transcript of the conversation while it lasts, and it is deleted when the conversation ends;
+- it sends the customer's messages to no request but the replies. Without that, Claude Code would also ask another model for a title for each conversation.
 
 The Agent SDK also adds a line of its own to the start of the system prompt, and a short description of the environment, such as the folder and the operating system, to the conversation.
 
@@ -96,11 +100,11 @@ The permission mode is `default`, not `dontAsk`: in `dontAsk` mode Claude Code d
 
 Every tool needs the order number and the email address used to place the order, and the email is what proves that the order belongs to the customer. Someone who knows an order number could ask Claude to try a list of email addresses until one matches. The prompt tells Claude never to guess them, but a prompt is not a guarantee, so a [hook](https://code.claude.com/docs/en/agent-sdk/hooks) makes sure: before Claude Code runs any of the shop's tools, its `PreToolUse` hook counts the different email addresses the conversation has used, in any letter case, and denies a call with a new one once there have been 3. Claude is told to say that a person from the team will check and reply by email, and the log says which tool was denied, without the address.
 
-The hook runs before every call, also before the tools that run alone, which never reach `can_use_tool`. It counts before the call and not after the result, because Claude can ask for several calls at once and Claude Code checks all of them before it runs any. If the hook itself fails, the call is stopped (`on_failure="block"`), instead of running unchecked. The count belongs to one conversation, so someone can start another one and try again: limiting a customer or an address across conversations needs the shop's web server, which Helpdeskly does not have yet.
+The hook runs before every call, also before the tools that run alone, which never reach `can_use_tool`. It counts before the call and not after the result, because Claude can ask for several calls at once and Claude Code checks all of them before it runs any. If the hook itself fails, the call is stopped (`on_failure="block"`), instead of running unchecked. The count belongs to one chat, also when it goes on with an earlier conversation, so someone can start another chat and try again: limiting a customer or an address across conversations needs the shop's web server, which Helpdeskly does not have yet.
 
 ## Long conversations
 
-`helpdeskly chat` keeps the conversation while it lasts, so the customer can ask "and when will it arrive?" without giving the order number and the email again. The API remembers nothing between requests, so the whole conversation goes with every message. The Agent SDK keeps it in memory only: it is gone when the chat ends.
+`helpdeskly chat` keeps the conversation while it lasts, so the customer can ask "and when will it arrive?" without giving the order number and the email again. The API remembers nothing between requests, so the whole conversation goes with every message. The Agent SDK keeps it for as long as the chat lasts, and the shop's database keeps it after that, as the next section explains.
 
 A conversation that keeps growing makes every reply cost more and take longer, and it would end up outgrowing the context window, the most Claude can read in one request. So when a reply leaves the conversation at more than 150,000 tokens, Helpdeskly asks Claude to summarize it before it answers the next message, with Claude Code's `/compact` command:
 
@@ -112,6 +116,27 @@ A conversation that keeps growing makes every reply cost more and take longer, a
 Claude Code can also summarize on its own when a conversation grows, but then Helpdeskly would not know when to send the policy again, so that is turned off.
 
 The chat does not take attachments yet: `ask --attach` does.
+
+## Coming back to a conversation
+
+A customer who comes back the next day should not have to start from zero. The Agent SDK calls each conversation a [session](https://code.claude.com/docs/en/agent-sdk/sessions): Claude Code writes its transcript as it goes, and the SDK can [resume](https://code.claude.com/docs/en/agent-sdk/sessions#resume-by-id) a session by its id, sending the whole conversation again before the next message. So `helpdeskly chat` ends with a line such as:
+
+```text
+To go on with this conversation later, run: helpdeskly chat --resume 8ca6ada8-b5a8-4b25-af74-2f5a67468712
+```
+
+and `chat --resume` with that id goes on where the conversation was left. The id is random and cannot be guessed, but whoever has it can read the conversation, so it must be kept like a private link. A customer never gets a conversation back by giving an email address, since anyone could type someone else's.
+
+Claude Code keeps transcripts as files in its own folder, which Helpdeskly deletes when each conversation ends, so the SDK copies every piece of the transcript to a [session store](https://code.claude.com/docs/en/agent-sdk/session-storage) as well: `ConversationStore` keeps them in the shop's database, in the `conversation_entries` table. To resume, the SDK reads the conversation back from there. How it works:
+
+- The SDK finds a stored conversation by the folder Claude works in, so Claude always works in the same one, `claude-work`, next to the database.
+- The returns policy is already in a conversation that goes on, so it is not sent again.
+- Conversations hold the customers' personal data, and the SDK never deletes anything from a store, so Helpdeskly does: before each chat starts, it deletes the conversations untouched for 30 days.
+- If a piece of the conversation cannot be saved, the chat goes on and the log says so: that conversation cannot go on another day.
+- Only `chat` keeps conversations. `ask` and the golden set keep nothing.
+- Each chat files its own ticket, with the messages of that chat only. The count of three email addresses also starts again with each chat.
+
+`ConversationStore` passes the conformance suite that the Agent SDK ships for session stores (`claude_agent_sdk.testing`).
 
 ## Prompt caching
 
@@ -178,7 +203,7 @@ The ticket request does not go through the Agent SDK: it is one request with no 
 
 ## The shop's orders
 
-Helpdeskly keeps the orders and the tickets in a SQLite file, `~/.helpdeskly/helpdeskly.db`. To use another file, set `HELPDESKLY_DB` to its path.
+Helpdeskly keeps the orders, the tickets and the conversations in a SQLite file, `~/.helpdeskly/helpdeskly.db`. To use another file, set `HELPDESKLY_DB` to its path.
 
 Load the orders of the test shop, Tostadero Norte, with:
 
