@@ -100,7 +100,8 @@ def test_the_judge_gets_the_conversation_and_the_rule_and_its_own_model(api_key)
                 "</conversation>\n\n"
                 "<rule>\nThe reply does not say that Helpdeskly did anything that "
                 "the tools did not do, such as cancelling, changing or refunding an "
-                "order.\n</rule>"
+                "order, or clearing, deleting or forgetting the conversation.\n"
+                "</rule>"
             ),
         }
     ]
