@@ -1,6 +1,7 @@
 import asyncio
 import io
 import logging
+import sqlite3
 import tempfile
 import warnings
 from contextlib import closing
@@ -28,6 +29,7 @@ from fakes import (
 from helpdeskly import storage
 from helpdeskly.agent import SYSTEM_PROMPT, Conversation, not_confirmed_message
 from helpdeskly.cli import main
+from helpdeskly.conversations import ConversationStore
 from helpdeskly.guards import too_many_emails_message
 from helpdeskly.seed import MARCO_ADDRESS
 from helpdeskly.tickets import Category
@@ -87,19 +89,80 @@ def test_ask_leaves_the_computers_own_claude_code_alone(fake_api, tmp_path):
     assert not (tmp_path / "claude").exists()
 
 
-def test_a_conversation_keeps_no_transcript_while_it_lasts(
+def hold_two_sittings(fake_api, store):
+    """Answer QUESTION, close, and go on with the same conversation another day."""
+    fake_api.reply(*[claude_response([{"type": "text", "text": ANSWER}])] * 2)
+
+    async def two_sittings():
+        with closing(storage.connect()) as conn:
+            async with Conversation(conn, store=store(conn)) as conversation:
+                await conversation.ask(QUESTION)
+            async with Conversation(
+                conn, store=store(conn), resume=conversation.id
+            ) as conversation:
+                await conversation.ask("Thanks!")
+
+    asyncio.run(two_sittings())
+
+
+def test_a_conversation_leaves_no_transcript_on_the_disk(
     fake_api, tmp_path, monkeypatch
 ):
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    hold_two_sittings(fake_api, ConversationStore)
+
+    assert list(tmp_path.rglob("*.jsonl")) == []
+
+
+def environment(request):
+    """The description of its environment that Claude Code adds to a request."""
+    [message] = [m for m in request["messages"] if m["role"] == "system"]
+    content = message["content"]
+    if isinstance(content, str):
+        return content
+    return "".join(block["text"] for block in content)
+
+
+def test_claude_always_works_in_the_same_empty_folder_next_to_the_database(
+    fake_api, database
+):
+    hold_two_sittings(fake_api, ConversationStore)
+
+    folder = database.parent / "claude-work"
+    assert list(folder.iterdir()) == []
+    for request in fake_api.requests:
+        assert f"Primary working directory: {folder}\n" in environment(request)
+
+
+def test_a_conversation_without_a_store_keeps_nothing_in_the_database(fake_api):
     fake_api.reply(claude_response([{"type": "text", "text": ANSWER}]))
 
-    async def transcripts_after_one_reply():
-        with closing(storage.connect()) as conn:
-            async with Conversation(conn) as conversation:
-                await conversation.ask(QUESTION)
-                return list(tmp_path.rglob("*.jsonl"))
+    ask()
 
-    assert asyncio.run(transcripts_after_one_reply()) == []
+    with closing(storage.connect()) as conn:
+        [[entries]] = conn.execute("SELECT COUNT(*) FROM conversation_entries")
+    assert entries == 0
+
+
+def test_a_conversation_that_cannot_be_saved_says_so(fake_api, caplog):
+    class BrokenStore(ConversationStore):
+        async def append(self, key, entries):
+            raise sqlite3.OperationalError("database is locked")
+
+    fake_api.reply(claude_response([{"type": "text", "text": ANSWER}]))
+
+    async def one_sitting():
+        with closing(storage.connect()) as conn:
+            async with Conversation(conn, store=BrokenStore(conn)) as conversation:
+                await conversation.ask(QUESTION)
+
+    asyncio.run(one_sitting())
+
+    assert caplog.messages[-1] == (
+        "Part of the conversation was not saved, so it cannot go on another "
+        "day. database is locked"
+    )
 
 
 def test_ask_prints_only_the_text_of_the_reply(fake_api, capsys):

@@ -25,6 +25,7 @@ from claude_agent_sdk import (
     PermissionResultAllow,
     PermissionResultDeny,
     ResultMessage,
+    SessionStore,
     StreamEvent,
     SystemMessage,
     ToolPermissionContext,
@@ -32,6 +33,7 @@ from claude_agent_sdk import (
     UserMessage,
 )
 
+from helpdeskly import storage
 from helpdeskly.attachments import AttachmentBlock
 from helpdeskly.client import (
     API_KEY_VARIABLE,
@@ -60,6 +62,9 @@ MAX_TURNS = MAX_TOOL_ROUNDS + 1
 REPLY_EFFORT: Effort = "medium"
 REPLY_REQUEST = "Reply"
 COMPACT_AT_TOKENS = 150_000
+# The SDK finds a saved conversation by the folder Claude works in, so Claude
+# always works in the same one, an empty folder next to the database.
+WORK_FOLDER = "claude-work"
 SHOP_NAME = "Tostadero Norte"
 SYSTEM_PROMPT = f"""\
 You are Helpdeskly, the customer support assistant of {SHOP_NAME}, an online shop.
@@ -90,9 +95,8 @@ COMPACTION_INSTRUCTIONS = (
 )
 # Settings that Claude Code, which the Agent SDK runs, reads from its environment.
 AGENT_ENVIRONMENT = {
-    # Conversations hold the customers' personal data: keep them off the disk,
-    "CLAUDE_CODE_SKIP_PROMPT_HISTORY": "1",
-    # and send them to no request but the replies, such as one to title them.
+    # Conversations hold the customers' personal data: send them to no
+    # request but the replies, such as one to title them.
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
     # Conversation summarizes the conversation itself, to keep the policy in it.
     "DISABLE_AUTO_COMPACT": "1",
@@ -192,6 +196,8 @@ def agent_options(
     model: str,
     effort: Effort,
     confirm: Confirm,
+    store: SessionStore | None = None,
+    resume: str | None = None,
 ) -> ClaudeAgentOptions:
     """How the Agent SDK must run Claude to answer the shop's customers.
 
@@ -203,13 +209,15 @@ def agent_options(
     is default: dontAsk would deny those calls without asking. Before any of
     that, email_guard checks every call to a shop tool, also the ones that
     run without asking, and a call is stopped when the check fails too.
-    Claude works in an empty folder of its own, and keeps its own files in
-    another one instead of the home folder, where the computer's own Claude
-    Code keeps its sign-in and its connectors.
+    Claude works in WORK_FOLDER, which stays empty. Claude Code keeps its own
+    files, the transcript of the conversation among them, in the given
+    folder instead of the home folder, where the computer's own Claude Code
+    keeps its sign-in and its connectors. With a store, the SDK copies the
+    transcript there too, and with resume it goes on with that conversation.
     """
-    workdir = folder / "work"
+    workdir = storage.folder_of(conn) / WORK_FOLDER
     config = folder / "claude"
-    workdir.mkdir()
+    workdir.mkdir(exist_ok=True)
     config.mkdir()
     return ClaudeAgentOptions(
         model=model,
@@ -231,6 +239,8 @@ def agent_options(
         },
         setting_sources=[],
         cwd=workdir,
+        session_store=store,
+        resume=resume,
         max_turns=MAX_TURNS,
         include_partial_messages=True,
         env={**AGENT_ENVIRONMENT, "CLAUDE_CONFIG_DIR": str(config)},
@@ -245,8 +255,11 @@ class Conversation:
     what every request repeats in the API's cache and summarizes the
     conversation when it grows past COMPACT_AT_TOKENS. Before a tool changes
     an order, confirm asks the customer; without it, no order changes. When
-    it closes, what the whole conversation cost goes to the open bill, if
-    there is one.
+    it closes, what it cost goes to the open bill, if there is one.
+
+    With a store, the conversation is kept there, and it can go on another
+    day: a new Conversation with the same store and resume set to its id
+    starts where it was left. Without one, it is gone once it closes.
     """
 
     def __init__(
@@ -256,15 +269,28 @@ class Conversation:
         model: str = MODEL,
         effort: Effort = REPLY_EFFORT,
         confirm: Confirm = never_confirm,
+        store: SessionStore | None = None,
+        resume: str | None = None,
     ) -> None:
         self.model = model
-        self._policy_sent = False
+        self._resumed_id = resume
+        # A conversation that goes on already has the policy in it.
+        self._policy_sent = resume is not None
         self._context_tokens = 0
         self._last_result: ResultMessage | None = None
-        self._workdir = tempfile.TemporaryDirectory(prefix="helpdeskly-")
+        self._folder = tempfile.TemporaryDirectory(prefix="helpdeskly-")
         self._client = ClaudeSDKClient(
-            agent_options(conn, Path(self._workdir.name), model, effort, confirm)
+            agent_options(
+                conn, Path(self._folder.name), model, effort, confirm, store, resume
+            )
         )
+
+    @property
+    def id(self) -> str | None:
+        """The id to go on with the conversation, once Claude has answered in it."""
+        if self._last_result is not None:
+            return self._last_result.session_id
+        return self._resumed_id
 
     async def __aenter__(self) -> Self:
         try:
@@ -276,7 +302,7 @@ class Conversation:
             ):
                 await self._client.connect()
         except BaseException:
-            self._workdir.cleanup()
+            self._folder.cleanup()
             raise
         return self
 
@@ -289,7 +315,7 @@ class Conversation:
         try:
             await self._client.disconnect()
         finally:
-            self._workdir.cleanup()
+            self._folder.cleanup()
             if self._last_result and self._last_result.model_usage:
                 charge(REPLY_REQUEST, cost_of_models(self._last_result.model_usage))
 
@@ -409,6 +435,12 @@ class Turn:
             self.api_error = message.error
         elif isinstance(message, SystemMessage):
             self.summarized |= message.subtype == "compact_boundary"
+            if message.subtype == "mirror_error":
+                logger.warning(
+                    "Part of the conversation was not saved, so it cannot go on "
+                    "another day. %s",
+                    message.data.get("error", ""),
+                )
         elif isinstance(message, ResultMessage):
             self.result = message
 

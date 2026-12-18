@@ -1,5 +1,6 @@
 import io
 import json
+import re
 from contextlib import closing
 
 import pytest
@@ -100,7 +101,7 @@ def test_chat_prints_each_reply_after_the_prompt(fake_api, customer, capsys):
 
     output = capsys.readouterr()
     assert output.out == f"> {ANSWER}\n> {ORDER_ANSWER}\n> \n"
-    assert output.err == "Write exit or press Ctrl+D to end the chat.\n"
+    assert output.err.startswith("Write exit or press Ctrl+D to end the chat.\n")
 
 
 def test_chat_ends_when_the_customer_writes_exit(fake_api, customer):
@@ -193,8 +194,9 @@ def test_chat_summarizes_a_long_conversation_before_the_next_reply(
         {"role": "assistant", "content": [{"type": "text", "text": ANSWER}]},
     ]
     assert COMPACTION_INSTRUCTIONS in summary_request[-1]["content"]
-    assert capsys.readouterr().err.endswith(
+    assert (
         "Summarized the conversation: it had grown past 150000 tokens.\n"
+        in capsys.readouterr().err
     )
 
 
@@ -250,4 +252,86 @@ def test_a_failed_reply_ends_the_chat_and_files_the_answered_turns(
     )
     assert capsys.readouterr().err.endswith(
         "The API refused the request. API Error: 400 Bad request\n"
+    )
+
+
+RESUME_LINE = re.compile(
+    r"To go on with this conversation later, run: "
+    r"helpdeskly chat --resume ([0-9a-f-]{36})\n"
+)
+UNKNOWN_CONVERSATION = "4b1e9a62-1c1f-4c8e-9d1a-6f0c2a7e5b30"
+
+
+def chat_once(fake_api, customer, capsys, *lines):
+    """Hold a chat with these messages, and return the id to go on with it."""
+    customer(*lines)
+    fake_api.reply(*[reply(ANSWER)] * len(lines))
+    main(["chat"], client=fake_client([ticket_response()], []))
+    return RESUME_LINE.search(capsys.readouterr().err).group(1)
+
+
+def test_chat_ends_saying_how_to_go_on_with_the_conversation(
+    fake_api, customer, capsys
+):
+    customer(QUESTION)
+    fake_api.reply(reply(ANSWER))
+
+    main(["chat"], client=fake_client([ticket_response()], []))
+
+    assert RESUME_LINE.fullmatch(capsys.readouterr().err.splitlines(True)[-1])
+
+
+def test_chat_resume_goes_on_where_the_conversation_was_left(
+    fake_api, customer, capsys
+):
+    conversation_id = chat_once(fake_api, customer, capsys, QUESTION)
+    customer(FOLLOW_UP)
+    fake_api.reply(reply(ORDER_ANSWER))
+
+    exit_code = main(
+        ["chat", "--resume", conversation_id],
+        client=fake_client([ticket_response()], []),
+    )
+
+    assert exit_code == 0
+    assert conversation(fake_api.requests[1]) == [
+        {"role": "user", "content": FIRST_CONTENT},
+        {"role": "assistant", "content": [{"type": "text", "text": ANSWER}]},
+        {"role": "user", "content": [{"type": "text", "text": FOLLOW_UP}]},
+    ]
+    assert RESUME_LINE.search(capsys.readouterr().err).group(1) == conversation_id
+
+
+def test_chat_resume_says_when_there_is_no_such_conversation(
+    fake_api, customer, capsys
+):
+    customer(QUESTION)
+
+    exit_code = main(
+        ["chat", "--resume", UNKNOWN_CONVERSATION], client=fake_client([], [])
+    )
+
+    assert exit_code == 1
+    assert capsys.readouterr().err == (
+        f"There is no conversation {UNKNOWN_CONVERSATION}. Conversations are "
+        "kept for 30 days after their last message.\n"
+    )
+    assert fake_api.requests == []
+
+
+def test_chat_forgets_the_conversations_untouched_for_30_days(
+    fake_api, customer, capsys
+):
+    conversation_id = chat_once(fake_api, customer, capsys, QUESTION)
+    with closing(storage.connect()) as conn, conn:
+        conn.execute(
+            "UPDATE conversation_entries SET stored_at = datetime('now', '-31 days')"
+        )
+    customer(FOLLOW_UP)
+
+    exit_code = main(["chat", "--resume", conversation_id], client=fake_client([], []))
+
+    assert exit_code == 1
+    assert capsys.readouterr().err.startswith(
+        f"There is no conversation {conversation_id}."
     )

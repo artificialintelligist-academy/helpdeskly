@@ -34,6 +34,12 @@ from helpdeskly.client import (
     make_client,
     reply_text,
 )
+from helpdeskly.conversations import (
+    KEEP_CONVERSATIONS_DAYS,
+    ConversationStore,
+    conversation_exists,
+    forget_old_conversations,
+)
 from helpdeskly.seed import add_test_orders
 from helpdeskly.ticket_writer import TicketNotFiled, Turn, write_ticket
 from helpdeskly.tools import AddressChange
@@ -122,7 +128,7 @@ async def answer_once(
         return await conversation.ask(question, attachments)
 
 
-def chat(client: anthropic.Anthropic | None) -> int:
+def chat(client: anthropic.Anthropic | None, resume: str | None) -> int:
     """Hold a conversation with a customer until they write exit or press Ctrl+D.
 
     Claude keeps the whole conversation. When it has grown past
@@ -130,16 +136,28 @@ def chat(client: anthropic.Anthropic | None) -> int:
     message, so it never outgrows the context window. Before Claude changes
     an order, the customer confirms the change in the chat. If a reply fails
     or is not complete, the chat ends with code 1. Either way, the turns
-    answered so far get one ticket.
+    answered in this chat get one ticket.
+
+    The conversation is kept in the database, and the chat ends saying how
+    to go on with it another day: with resume set to its id. Conversations
+    untouched for KEEP_CONVERSATIONS_DAYS are deleted before the chat starts.
     """
     if not api_key_is_set():
         return 1
     client = client or make_client()
-    print(f"Write {EXIT_WORD} or press Ctrl+D to end the chat.", file=sys.stderr)
     turns: list[Turn] = []
     with closing(storage.connect()) as conn:
+        forget_old_conversations(conn)
+        if resume is not None and not conversation_exists(conn, resume):
+            print(
+                f"There is no conversation {resume}. Conversations are kept "
+                f"for {KEEP_CONVERSATIONS_DAYS} days after their last message.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"Write {EXIT_WORD} or press Ctrl+D to end the chat.", file=sys.stderr)
         try:
-            exit_code = asyncio.run(hold_chat(conn, turns))
+            exit_code = asyncio.run(hold_chat(conn, turns, resume))
         except (AgentError, ClaudeSDKError) as error:
             print(explain_agent_error(error), file=sys.stderr)
             exit_code = 1
@@ -148,28 +166,51 @@ def chat(client: anthropic.Anthropic | None) -> int:
         return file_ticket(client, conn, turns) or exit_code
 
 
-async def hold_chat(conn: sqlite3.Connection, turns: list[Turn]) -> int:
+async def hold_chat(
+    conn: sqlite3.Connection, turns: list[Turn], resume: str | None
+) -> int:
     """Answer each message of the customer, adding the turns answered to turns.
 
     Nothing is started until the customer writes the first message, so a chat
-    without messages calls nobody.
+    without messages calls nobody. Once Claude has answered, the chat ends
+    saying how to go on with the conversation, also when a reply fails.
     """
     question = await asyncio.to_thread(read_customer_message)
     if question is None:
         return 0
-    async with Conversation(conn, confirm=confirm_in_terminal) as conversation:
-        while question is not None:
-            answer = await conversation.ask(question)
-            if answer.summarized:
+    async with Conversation(
+        conn,
+        confirm=confirm_in_terminal,
+        store=ConversationStore(conn),
+        resume=resume,
+    ) as conversation:
+        try:
+            return await answer_each_message(conversation, question, turns)
+        finally:
+            if conversation.id is not None:
                 print(
-                    "Summarized the conversation: it had grown past "
-                    f"{COMPACT_AT_TOKENS} tokens.",
+                    "To go on with this conversation later, run: "
+                    f"helpdeskly chat --resume {conversation.id}",
                     file=sys.stderr,
                 )
-            if not show_reply(answer):
-                return 1
-            turns.append(Turn(question, reply_text(answer.reply)))
-            question = await asyncio.to_thread(read_customer_message)
+
+
+async def answer_each_message(
+    conversation: Conversation, question: str | None, turns: list[Turn]
+) -> int:
+    """Answer the customer until they end the chat or a reply fails."""
+    while question is not None:
+        answer = await conversation.ask(question)
+        if answer.summarized:
+            print(
+                "Summarized the conversation: it had grown past "
+                f"{COMPACT_AT_TOKENS} tokens.",
+                file=sys.stderr,
+            )
+        if not show_reply(answer):
+            return 1
+        turns.append(Turn(question, reply_text(answer.reply)))
+        question = await asyncio.to_thread(read_customer_message)
     return 0
 
 
@@ -299,7 +340,14 @@ def main(
             "Repeat it to attach more files"
         ),
     )
-    commands.add_parser("chat", help="hold a conversation with a customer")
+    chat_command = commands.add_parser(
+        "chat", help="hold a conversation with a customer"
+    )
+    chat_command.add_argument(
+        "--resume",
+        metavar="ID",
+        help="go on with the conversation that has this id, where it was left",
+    )
     commands.add_parser("seed", help="load the test shop's orders")
     commands.add_parser("tickets", help="count the tickets filed so far")
     args = parser.parse_args(argv)
@@ -307,7 +355,7 @@ def main(
     if args.command == "ask":
         return ask(args.question, args.attach, client)
     if args.command == "chat":
-        return chat(client)
+        return chat(client, args.resume)
     if args.command == "seed":
         return seed()
     if args.command == "tickets":
