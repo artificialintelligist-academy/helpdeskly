@@ -3,7 +3,8 @@ from contextlib import closing
 from datetime import date
 from functools import partial
 
-from fakes import NEW_ADDRESS
+from fake_stripe import FakeStripe
+from fakes import NEW_ADDRESS, fake_shop
 
 from helpdeskly import storage
 from helpdeskly.cli import main
@@ -18,6 +19,7 @@ from helpdeskly.tools import (
     change_delivery_address,
     check_return,
     find_order,
+    refund_order,
     sdk_tool,
     track_shipment,
 )
@@ -27,13 +29,15 @@ def test_claude_gets_exactly_these_tools_and_only_the_ones_that_read_run_alone()
     main(["seed"])
 
     with closing(storage.connect()) as conn:
-        tools = {tool.name: tool for tool in map(partial(sdk_tool, conn), SHOP_TOOLS)}
+        shop = fake_shop(conn)
+        tools = {tool.name: tool for tool in map(partial(sdk_tool, shop), SHOP_TOOLS)}
 
     assert {name: tool.input_schema for name, tool in tools.items()} == {
         "find_order": ORDER_INPUT_SCHEMA,
         "track_shipment": ORDER_INPUT_SCHEMA,
         "check_return": ORDER_INPUT_SCHEMA,
         "change_delivery_address": CHANGE_ADDRESS_INPUT_SCHEMA,
+        "refund_order": ORDER_INPUT_SCHEMA,
     }
     assert not ORDER_INPUT_SCHEMA["additionalProperties"]
     assert not CHANGE_ADDRESS_INPUT_SCHEMA["additionalProperties"]
@@ -42,8 +46,12 @@ def test_claude_gets_exactly_these_tools_and_only_the_ones_that_read_run_alone()
         "track_shipment": True,
         "check_return": True,
         "change_delivery_address": False,
+        "refund_order": False,
     }
     assert tools["change_delivery_address"].annotations.destructive_hint
+    assert not tools["change_delivery_address"].annotations.open_world_hint
+    assert tools["refund_order"].annotations.destructive_hint
+    assert tools["refund_order"].annotations.open_world_hint
     assert ALLOWED_TOOLS == [
         "mcp__shop__find_order",
         "mcp__shop__track_shipment",
@@ -55,7 +63,7 @@ def test_find_order_describes_the_order_with_prices_in_euros():
     main(["seed"])
 
     with closing(storage.connect()) as conn:
-        result = find_order(conn, 1042, "lucia.martin@example.com")
+        result = find_order(fake_shop(conn), 1042, "lucia.martin@example.com")
 
     assert json.loads(result) == {
         "found": True,
@@ -85,7 +93,7 @@ def test_find_order_says_when_no_order_matches():
     main(["seed"])
 
     with closing(storage.connect()) as conn:
-        result = find_order(conn, 1042, "marco.rossi@example.com")
+        result = find_order(fake_shop(conn), 1042, "marco.rossi@example.com")
 
     assert json.loads(result) == {"found": False}
 
@@ -94,7 +102,7 @@ def test_track_shipment_describes_a_parcel_on_its_way():
     main(["seed"])
 
     with closing(storage.connect()) as conn:
-        result = track_shipment(conn, 1042, "lucia.martin@example.com")
+        result = track_shipment(fake_shop(conn), 1042, "lucia.martin@example.com")
 
     assert json.loads(result) == {
         "found": True,
@@ -112,7 +120,7 @@ def test_track_shipment_says_when_the_order_has_not_left_the_shop():
     main(["seed"])
 
     with closing(storage.connect()) as conn:
-        result = track_shipment(conn, 1044, "marco.rossi@example.com")
+        result = track_shipment(fake_shop(conn), 1044, "marco.rossi@example.com")
 
     assert json.loads(result) == {
         "found": True,
@@ -126,7 +134,7 @@ def test_check_return_gives_the_status_and_the_last_day_to_return():
 
     with closing(storage.connect()) as conn:
         result = check_return(
-            conn, 1043, "lucia.martin@example.com", today=date(2026, 12, 13)
+            fake_shop(conn), 1043, "lucia.martin@example.com", today=date(2026, 12, 13)
         )
 
     assert json.loads(result) == {
@@ -140,7 +148,7 @@ def test_change_delivery_address_sends_an_order_being_prepared_to_the_new_addres
 
     with closing(storage.connect()) as conn:
         result = change_delivery_address(
-            conn, 1044, "marco.rossi@example.com", NEW_ADDRESS
+            fake_shop(conn), 1044, "marco.rossi@example.com", NEW_ADDRESS
         )
         order = storage.get_order(conn, 1044)
 
@@ -157,7 +165,7 @@ def test_change_delivery_address_leaves_an_order_that_has_left_the_shop():
 
     with closing(storage.connect()) as conn:
         result = change_delivery_address(
-            conn, 1042, "lucia.martin@example.com", NEW_ADDRESS
+            fake_shop(conn), 1042, "lucia.martin@example.com", NEW_ADDRESS
         )
         order = storage.get_order(conn, 1042)
 
@@ -174,7 +182,7 @@ def test_change_delivery_address_says_when_no_order_matches():
 
     with closing(storage.connect()) as conn:
         result = change_delivery_address(
-            conn, 1044, "lucia.martin@example.com", NEW_ADDRESS
+            fake_shop(conn), 1044, "lucia.martin@example.com", NEW_ADDRESS
         )
         order = storage.get_order(conn, 1044)
 
@@ -202,3 +210,56 @@ def test_only_a_change_the_order_can_make_is_shown_to_the_customer():
         None,
         None,
     ]
+
+
+def paid_shop(conn, stripe):
+    """The test shop with every order paid in the fake Stripe."""
+    for order in storage.orders_without_payment(conn):
+        storage.set_payment(conn, order.number, stripe.add_payment(order.total_cents))
+    return fake_shop(conn, stripe)
+
+
+def test_refund_order_refunds_a_cancelled_order():
+    main(["seed"])
+    stripe = FakeStripe()
+
+    with closing(storage.connect()) as conn:
+        result = refund_order(paid_shop(conn, stripe), 1045, "marco.rossi@example.com")
+
+    assert json.loads(result) == {
+        "found": True,
+        "order_status": "cancelled",
+        "refund": {"status": "refunded", "amount": "9.50 EUR"},
+    }
+    assert [request.path for request in stripe.requests] == [
+        "/v1/payment_intents/pi_test_4",
+        "/v1/refunds",
+    ]
+
+
+def test_refund_order_refunds_nothing_when_the_order_is_not_cancelled():
+    main(["seed"])
+    stripe = FakeStripe()
+
+    with closing(storage.connect()) as conn:
+        result = refund_order(paid_shop(conn, stripe), 1044, "marco.rossi@example.com")
+
+    assert json.loads(result) == {
+        "found": True,
+        "order_status": "processing",
+        "refund": None,
+    }
+    assert stripe.requests == []
+
+
+def test_refund_order_says_when_no_order_matches():
+    main(["seed"])
+    stripe = FakeStripe()
+
+    with closing(storage.connect()) as conn:
+        result = refund_order(
+            paid_shop(conn, stripe), 1045, "lucia.martin@example.com"
+        )
+
+    assert json.loads(result) == {"found": False}
+    assert stripe.requests == []

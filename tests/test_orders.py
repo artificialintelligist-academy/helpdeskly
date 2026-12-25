@@ -85,3 +85,24 @@ def test_only_an_order_still_being_prepared_can_go_to_another_address():
         OrderStatus.DELIVERED: False,
         OrderStatus.CANCELLED: False,
     }
+
+
+def test_only_a_cancelled_order_can_be_refunded():
+    orders = {
+        status: Order(
+            number=1045,
+            email="marco.rossi@example.com",
+            placed_on=date(2026, 12, 1),
+            status=status,
+            delivery_address=ADDRESS,
+            lines=LINES,
+        )
+        for status in OrderStatus
+    }
+
+    assert {status: order.can_be_refunded for status, order in orders.items()} == {
+        OrderStatus.PROCESSING: False,
+        OrderStatus.SHIPPED: False,
+        OrderStatus.DELIVERED: False,
+        OrderStatus.CANCELLED: True,
+    }

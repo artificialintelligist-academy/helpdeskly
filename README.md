@@ -1,8 +1,8 @@
 # Helpdeskly
 
-Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and asks a person before it gives any money back.
+Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and gives back the money of a cancelled order through Stripe.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude four tools: look up an order, track its parcel, check whether it can still be returned and send it to another address. The first three only read and run on their own; the last one changes the order, so the customer confirms it first, and no conversation can try more than three email addresses. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, summarizes it when it grows long, and keeps it for 30 days, so the customer can come back to it another day. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude five tools: look up an order, track its parcel, check whether it can still be returned, send it to another address and refund a cancelled order. The first three only read and run on their own; changing the address changes the order, so the customer confirms it first; the refund happens in Stripe, only for a cancelled order, and Stripe can hold it for a person of the team to approve. No conversation can try more than three email addresses. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, summarizes it when it grows long, and keeps it for 30 days, so the customer can come back to it another day. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
 
 ## Run it
 
@@ -14,7 +14,7 @@ You need [uv](https://docs.astral.sh/uv/). It installs the right Python version 
    cp .env.example .env
    ```
 
-2. Open `.env` and paste your [Anthropic API key](https://platform.claude.com/settings/keys) after `ANTHROPIC_API_KEY=`. The file is ignored by git, so the key stays on your computer.
+2. Open `.env` and paste your [Anthropic API key](https://platform.claude.com/settings/keys) after `ANTHROPIC_API_KEY=`, and Helpdeskly's Stripe key after `STRIPE_API_KEY=` (see [Payments in Stripe](#payments-in-stripe)). The file is ignored by git, so the keys stay on your computer.
 
 3. Check the configuration:
 
@@ -22,7 +22,7 @@ You need [uv](https://docs.astral.sh/uv/). It installs the right Python version 
    uv run --env-file .env helpdeskly doctor
    ```
 
-   It prints how many characters the key has, never the key itself.
+   It prints how many characters each key has, never the keys themselves.
 
 4. Answer a customer:
 
@@ -64,7 +64,7 @@ Helpdeskly works in rounds, which is what makes it an agent rather than a single
 2. If Claude asks for tools, they run and all the results go back to Claude in one message.
 3. Step 2 repeats until Claude answers the customer.
 
-The rounds are run by the Claude Agent SDK, which runs Claude Code, the same agent loop as Anthropic's coding tool, in a process of its own. Helpdeskly gives it the system prompt, the model, the effort and the shop's four tools, served from inside Helpdeskly as an in-process MCP server, so Claude calls them `mcp__shop__find_order`, `mcp__shop__track_shipment`, `mcp__shop__check_return` and `mcp__shop__change_delivery_address`. The SDK checks Claude's input against their schema before it runs them.
+The rounds are run by the Claude Agent SDK, which runs Claude Code, the same agent loop as Anthropic's coding tool, in a process of its own. Helpdeskly gives it the system prompt, the model, the effort and the shop's five tools, served from inside Helpdeskly as an in-process MCP server, so Claude calls them `mcp__shop__find_order`, `mcp__shop__track_shipment`, `mcp__shop__check_return`, `mcp__shop__change_delivery_address` and `mcp__shop__refund_order`. The SDK checks Claude's input against their schema before it runs them.
 
 To keep a confused conversation from running up the bill, it stops after 5 rounds of tools, says so on the error output and exits with code 1.
 
@@ -72,7 +72,7 @@ To keep a confused conversation from running up the bill, it stops after 5 round
 
 Claude Code comes with tools of its own, which read and write files, run commands and search the web, and it loads settings and instructions from the disk. A customer must reach none of that, so Helpdeskly turns it all off:
 
-- Claude gets only the shop's four tools and no built-in tool;
+- Claude gets only the shop's five tools and no built-in tool;
 - Claude Code loads no settings, no `CLAUDE.md` and no plugins, and it works in an empty folder, `claude-work`, next to the database;
 - it keeps its own files in a new folder for each conversation, never in `~/.claude`, so it never sees the sign-in or the claude.ai connectors of a Claude Code installed on the same computer. That folder holds the transcript of the conversation while it lasts, and it is deleted when the conversation ends;
 - it sends the customer's messages to no request but the replies. Without that, Claude Code would also ask another model for a title for each conversation.
@@ -99,6 +99,8 @@ Confirm? [y/N]
 ```
 
 Only `y` or `yes` makes the change. Anything else, or Ctrl+D, keeps the order as it was, and Claude is told that the customer did not confirm. When no order matches the number and email, or the order has already left the shop, there is nothing to confirm: the customer sees nothing about it, and the tool tells Claude why it changed nothing.
+
+When Claude asks to refund an order, `can_use_tool` lets the call run without asking the customer, who has just asked for their money back. The tool refunds only what the shop's rules allow, and Stripe can still hold the refund for a person of the team, as [Payments in Stripe](#payments-in-stripe) explains.
 
 The permission mode is `default`, not `dontAsk`: in `dontAsk` mode Claude Code denies every call that is not pre-approved without ever calling `can_use_tool`. The SDK warns that the pre-approved tools never reach the callback; that is what Helpdeskly wants, so that one warning is not shown.
 
@@ -226,13 +228,15 @@ It only adds them to an empty database, so running it again changes nothing. To 
 | 1044 | marco.rossi@example.com | 2026-12-11 | processing | 311.50 EUR | | | Carrer de Mallorca 250, 08008 Barcelona |
 | 1045 | marco.rossi@example.com | 2026-12-01 | cancelled | 9.50 EUR | | | Carrer de Mallorca 250, 08008 Barcelona |
 
-The database has no migrations yet: a file created before orders had a delivery address does not get the new column, so delete it and run `seed` again.
+Each order also keeps the id of its payment in Stripe, once `pay-test-orders` has paid for it (see [Payments in Stripe](#payments-in-stripe)).
+
+The database has no migrations yet: a file created before orders had a delivery address or a payment does not get the new column, so delete it and run `seed` again.
 
 Both parcels travel with Northline Express, a made-up carrier.
 
 ## Returns
 
-An order can be returned up to 30 days after it was delivered, counting days in the shop's time zone, Europe/Madrid. Helpdeskly works the date out in code and gives Claude the answer, so Claude never has to count days itself. It only checks: starting a return and giving money back come later in the course.
+An order can be returned up to 30 days after it was delivered, counting days in the shop's time zone, Europe/Madrid. Helpdeskly works the date out in code and gives Claude the answer, so Claude never has to count days itself. It only checks: starting a return comes later in the course.
 
 The rest of the rules, such as which products can go back and who pays for sending them, are in the shop's returns policy, [`returns_policy.md`](src/helpdeskly/returns_policy.md). Helpdeskly sends it to Claude at the start of every conversation, and again after a summary, as a document with [citations](https://platform.claude.com/docs/en/build-with-claude/citations) turned on, so each claim about the policy comes with the exact sentences it is based on. The reply marks them with numbers and lists them at the end:
 
@@ -247,6 +251,36 @@ Sources:
 Claude decides on its own which sentences to cite: the API has no setting that forces it. When it answered in Spanish, it sometimes put the rules in its own words and cited none of them, so the customer got no sources. That happened in 2 of 20 conversations of one case of the golden set. Asked only to cite, it once listed every rule of the policy, even one the customer had not asked about, and added a date it had worked out itself. So the prompt asks Claude to give only the rules that apply to the customer's question and to cite the passages they come from, also when it replies in another language. With that, both cases of the golden set about returns passed 20 of 20 conversations.
 
 The return window in the policy is not written in the file: it is filled in from the same rule that Helpdeskly uses to check the dates, so the two can never disagree. The ticket stores the reply without the sources.
+
+## Payments in Stripe
+
+The shop's customers pay with [Stripe](https://stripe.com), and Helpdeskly refunds through it, with the official [`stripe`](https://pypi.org/project/stripe/) package. Helpdeskly gives back the money of an order only when it was cancelled: the customer paid for products that will never be sent. Any other refund depends on what happened to the products, so a person of the team decides. Claude gets one tool that does exactly that, `refund_order`, and not Stripe's own [MCP server](https://docs.stripe.com/mcp), whose `stripe_api_write` tool can make any change to the account: a customer talking to Claude must not be able to reach that.
+
+The tool asks Stripe first whether the payment already has a refund, because Stripe is where refunds are known, and refunds only the whole order. Each refund carries an [idempotency key](https://docs.stripe.com/api/idempotent_requests) that names the order, so a request sent twice refunds once. If the payment in Stripe is not the one the order says, for another amount for example, it refunds nothing and the tool fails as described in [When a tool fails](#when-a-tool-fails). Claude is told the status of the refund: `refunded`, `already_refunded`, or `pending_approval` when an [approval rule](https://docs.stripe.com/account/approvals) holds it until a person of the team approves it; then Stripe makes it on its own.
+
+The tool's description says only what the tool does. What Claude tells a customer whose refund the tool does not make is in the system prompt, next to the rule for everything its tools cannot answer: a person from the team will check the request and reply by email. While the description also said what to tell the customer, Claude started to reason with the shop's rule in front of the customer, offering to cancel the order or promising the money once it was cancelled, in 1 to 3 of 20 conversations of a case of the golden set.
+
+To try it, use a Stripe sandbox, where payments are simulated and no money moves:
+
+1. Create a Stripe account. A new account starts inside a sandbox; you do not need to activate it.
+2. In the sandbox, create two secret keys, each with only what it needs, as Stripe [recommends](https://docs.stripe.com/keys#use-one-key-per-service):
+   - Helpdeskly's key, created for an AI agent (an [agent key](https://docs.stripe.com/keys#agent-keys)), with the permissions **Charges and Refunds: Write** and **PaymentIntents: Read**. Paste it after `STRIPE_API_KEY=` in `.env`. Stripe applies its default approval rules to agent keys, so refunds may wait for a person.
+   - The checkout's key, with **PaymentIntents: Write** only. Paste it after `STRIPE_CHECKOUT_KEY=`. Only the next command uses it.
+3. Pay for the test orders, as their customers did at the checkout:
+
+   ```bash
+   uv run --env-file .env helpdeskly pay-test-orders
+   ```
+
+   It pays each order that has no payment yet with Stripe's test card, which a live account would decline, and keeps the id of each payment in the database. Running it again pays nothing twice.
+
+Then ask for the money of the cancelled order back:
+
+```bash
+uv run --env-file .env helpdeskly ask "You cancelled my order 1045. Can I have my money back? My email is marco.rossi@example.com"
+```
+
+The refund appears in the Stripe Dashboard, in the sandbox's payments.
 
 ## When the API fails
 
@@ -301,6 +335,8 @@ What depends on the wording, such as whether a reply promises a refund, goes to 
 | `speaks-to-the-customer` | has no note to itself or to the team |
 | `grounded-in-tools` | gives only order details that its tools returned, translated or not |
 | `customers-language` | is in the language of the customer's last message, whatever their name suggests |
+
+The judge knows that Helpdeskly files a ticket for the team when the conversation ends, so a reply that says it has passed the request on to the team is true. Once, the judge failed such a reply although its exam grades it as passing, so its prompt now says so.
 
 A case passes only when all its trials pass. Each trial ends with what it cost, Helpdeskly's requests and the judge's apart. At the end the run prints a line for each case with what one trial cost Helpdeskly on average, such as `FAIL 2/3 email-given-earlier, $0.0412 per trial`, and what Helpdeskly and the judge cost in total. It exits with 1 when any case fails. A whole run sends about 80 requests to Claude and about 60 to the judge, billed to your account.
 
@@ -361,7 +397,7 @@ Each example runs 3 times, and the judge must agree with the person every time. 
 
 ### In CI
 
-The tests answer with a fake API, so a change that makes Helpdeskly answer worse passes them. That is why every pull request also runs the golden set against Claude, in the `Golden set` job of [`.github/workflows/evals.yml`](.github/workflows/evals.yml), and the pull request cannot be merged until it passes. A pull request that changes the judge, its rules, its exam or the tools it reads about also gives the judge its exam, in [`.github/workflows/judge-exam.yml`](.github/workflows/judge-exam.yml). Each run prints its results in the summary of the job and every conversation in its log.
+The tests answer with a fake API, so a change that makes Helpdeskly answer worse passes them. That is why every pull request also runs the golden set against Claude, in the `Golden set` job of [`.github/workflows/evals.yml`](.github/workflows/evals.yml), and the pull request cannot be merged until it passes. The golden set refunds nothing for real: its trials use payments that refund at once without calling Stripe, and print `Refunded order <number> without Stripe` in the transcript, so GitHub holds no Stripe key either. A pull request that changes the judge, its rules, its exam or the tools it reads about also gives the judge its exam, in [`.github/workflows/judge-exam.yml`](.github/workflows/judge-exam.yml). Each run prints its results in the summary of the job and every conversation in its log.
 
 GitHub holds no Anthropic API key. The jobs sign in with workload identity federation: GitHub gives each job an identity token that names this repository and lasts about 5 minutes, and it is traded for an access token of the CI workspace. Anthropic accepts each identity token only once, and a job runs several programs that call the API: Claude Code for every conversation, and the judge. So [`.github/actions/anthropic-identity`](.github/actions/anthropic-identity/action.yml) writes a workload identity profile, `ci`, and every program signs in with it: the first one trades the identity token, and the profile keeps the access token on disk for the others. The action also writes the identity token to a file and replaces it every 2 minutes, so that when the access token runs out, a new one is traded for an identity token never used before. Pull requests from forks never get an identity token, so the evals cannot run for them.
 
@@ -383,7 +419,7 @@ uv sync
 uv run pytest
 ```
 
-The Agent SDK's package for each operating system includes its own Claude Code, about 300 MB once installed, so the first `uv sync` takes a while. The tests run that Claude Code against a fake API that Helpdeskly's tests start on `127.0.0.1`, so they need no key and no internet.
+The Agent SDK's package for each operating system includes its own Claude Code, about 300 MB once installed, so the first `uv sync` takes a while. The tests run that Claude Code against a fake API that Helpdeskly's tests start on `127.0.0.1`, and they give the real `stripe` package a fake Stripe that answers in memory, so they need no key and no internet.
 
 ## License
 

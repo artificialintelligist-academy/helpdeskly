@@ -54,8 +54,9 @@ def test_without_verbose_no_request_is_logged(fake_api, caplog):
     assert caplog.messages == []
 
 
-def test_ask_does_not_call_claude_without_a_key(monkeypatch, capsys):
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+@pytest.mark.parametrize("variable", ["ANTHROPIC_API_KEY", "STRIPE_API_KEY"])
+def test_ask_does_not_call_claude_without_a_key(api_key, monkeypatch, capsys, variable):
+    monkeypatch.delenv(variable)
     requests = []
     reply = claude_response([{"type": "text", "text": ANSWER}])
     client = fake_client([reply], requests)
@@ -64,11 +65,11 @@ def test_ask_does_not_call_claude_without_a_key(monkeypatch, capsys):
 
     assert exit_code == 1
     assert requests == []
-    assert capsys.readouterr().err.startswith("ANTHROPIC_API_KEY: missing\n")
+    assert capsys.readouterr().err.startswith(f"{variable}: missing\n")
 
 
-def test_the_commands_are_doctor_ask_chat_seed_and_tickets(capsys):
+def test_the_commands_are_doctor_ask_chat_seed_pay_test_orders_and_tickets(capsys):
     with pytest.raises(SystemExit):
         main(["--help"])
 
-    assert "{doctor,ask,chat,seed,tickets}" in capsys.readouterr().out
+    assert "{doctor,ask,chat,seed,pay-test-orders,tickets}" in capsys.readouterr().out

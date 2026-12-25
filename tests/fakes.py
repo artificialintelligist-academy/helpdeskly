@@ -7,11 +7,13 @@ from contextlib import closing
 import anthropic
 import httpx2
 from anthropic.lib.credentials import WorkloadIdentityCredentials
+from fake_stripe import FakeStripe
 
 from helpdeskly import storage
 from helpdeskly.client import make_client
+from helpdeskly.payments import StripePayments
 from helpdeskly.policy import RETURNS_POLICY_TITLE, returns_policy_document
-from helpdeskly.tools import TOOL_PREFIX, find_order
+from helpdeskly.tools import TOOL_PREFIX, Shop, find_order
 
 QUESTION = "Where is my order 1042?"
 ANSWER = "A person from the team will check order 1042 and reply by email."
@@ -220,6 +222,11 @@ def track_shipment_call(tool_use_id, order_number):
     return {**find_order_call(tool_use_id, order_number), "name": "track_shipment"}
 
 
+def refund_order_call(tool_use_id, order_number, email="marco.rossi@example.com"):
+    call = find_order_call(tool_use_id, order_number, email)
+    return {**call, "name": "refund_order"}
+
+
 def change_address_call(
     tool_use_id, order_number=1044, email="marco.rossi@example.com"
 ):
@@ -249,10 +256,20 @@ def tool_result(tool_use_id, text):
     }
 
 
+def payments(stripe=None):
+    """Helpdeskly's payments in a fake Stripe, a new one unless given one."""
+    return StripePayments((stripe or FakeStripe()).client())
+
+
+def fake_shop(conn, stripe=None):
+    """The shop the tools work with, with its payments in a fake Stripe."""
+    return Shop(conn, payments(stripe))
+
+
 def order_1042():
     """What find_order returns for order 1042 of the test shop."""
     with closing(storage.connect()) as conn:
-        return find_order(conn, 1042, "lucia.martin@example.com")
+        return find_order(fake_shop(conn), 1042, "lucia.martin@example.com")
 
 
 def without_cache_control(blocks):

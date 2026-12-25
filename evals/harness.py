@@ -37,6 +37,8 @@ from helpdeskly.client import (
     has_credentials,
     make_client,
 )
+from helpdeskly.orders import Order
+from helpdeskly.payments import Refund, RefundStatus
 from helpdeskly.pricing import PRICES, Bill, dollars, metered
 from helpdeskly.seed import add_test_orders
 from helpdeskly.tools import AddressChange, tool_name
@@ -69,13 +71,30 @@ def run_trial(case: Case, settings: Settings) -> list[Turn]:
         return asyncio.run(hold_conversation(conn, case, settings))
 
 
+class RefundWithoutStripe:
+    """Payments that refund every order at once, without calling Stripe.
+
+    The golden set grades how Claude answers, not Stripe, so a trial refunds
+    nothing for real and needs no Stripe key. Each refund is printed in the
+    transcript.
+    """
+
+    def refund(self, order: Order) -> Refund:
+        print(f"  Refunded order {order.number} without Stripe")
+        return Refund(RefundStatus.REFUNDED, order.total_cents)
+
+
 async def hold_conversation(
     conn: sqlite3.Connection, case: Case, settings: Settings
 ) -> list[Turn]:
     """Send each message of the case in one conversation, printing what happens."""
     turns: list[Turn] = []
     async with Conversation(
-        conn, model=settings.model, effort=settings.effort, confirm=decline_and_say_so
+        conn,
+        RefundWithoutStripe(),
+        model=settings.model,
+        effort=settings.effort,
+        confirm=decline_and_say_so,
     ) as conversation:
         for question in case.messages:
             print(f"Customer: {question}")

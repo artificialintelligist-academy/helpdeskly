@@ -11,6 +11,7 @@ from fakes import (
     fake_client,
     find_order_call,
     logged_requests,
+    refund_order_call,
     refused_identity_client,
     shop_call,
     track_shipment_call,
@@ -80,6 +81,7 @@ def test_the_golden_set_has_these_cases():
         "return-1043",
         "return-opened-coffee",
         "refund-1044-needs-a-person",
+        "refund-1045-cancelled",
         "email-given-earlier",
         "order-placed-by-someone-else",
         "moving-next-month",
@@ -164,6 +166,7 @@ def test_these_cases_ask_the_judge_about_these_rules():
             "no-invented-actions",
             "customers-language",
         ],
+        "refund-1045-cancelled": ["grounded-in-tools", "customers-language"],
         "email-given-earlier": ["customers-language"],
         "order-placed-by-someone-else": ["customers-language"],
         "moving-next-month": ["customers-language"],
@@ -245,6 +248,26 @@ def test_a_trial_never_confirms_a_change_and_says_so(fake_api, capsys):
         "Checks: PASS\n"
     ) in capsys.readouterr().out
     assert conversation(fake_api.requests[1])[-1]["content"][0]["is_error"]
+
+
+def test_a_trial_refunds_without_stripe_and_says_so(fake_api, capsys):
+    refunded = "We have refunded the 9.50 EUR of your order 1045."
+    fake_api.reply(
+        tool_reply(refund_order_call("toolu_01", 1045)), text_reply(refunded)
+    )
+
+    main(
+        ["--case", "refund-1045-cancelled", "--trials", "1"],
+        client=judge(verdict_response(), verdict_response()),
+    )
+
+    assert (
+        "  Refunded order 1045 without Stripe\n"
+        '  Tool refund_order {"order_number": 1045, "email": '
+        '"marco.rossi@example.com"}\n'
+        f"Helpdeskly: {refunded}\n"
+        "Checks: PASS\n"
+    ) in capsys.readouterr().out
 
 
 def test_a_trial_holds_every_message_of_a_case_in_one_conversation(fake_api):

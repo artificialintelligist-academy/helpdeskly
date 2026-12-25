@@ -2,6 +2,7 @@ import os
 
 import pytest
 from fake_api import FakeApi
+from fake_stripe import STRIPE_TEST_KEY
 
 TEST_KEY = "sk-ant-a••••••••••••••••••••••"
 # Claude Code sends the key in a header, which takes only ASCII characters.
@@ -30,8 +31,9 @@ def database(tmp_path, monkeypatch):
 
 @pytest.fixture
 def api_key(monkeypatch):
-    """Set a made-up API key, so Helpdeskly gets as far as calling Claude."""
+    """Set made-up keys, so Helpdeskly gets as far as calling Claude."""
     monkeypatch.setenv("ANTHROPIC_API_KEY", TEST_KEY)
+    monkeypatch.setenv("STRIPE_API_KEY", STRIPE_TEST_KEY)
 
 
 @pytest.fixture
@@ -60,6 +62,7 @@ def fake_api(tmp_path, monkeypatch):
             monkeypatch.delenv(variable)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
     monkeypatch.setenv("ANTHROPIC_API_KEY", CLAUDE_CODE_TEST_KEY)
+    monkeypatch.setenv("STRIPE_API_KEY", STRIPE_TEST_KEY)
     api = FakeApi()
     monkeypatch.setenv("ANTHROPIC_BASE_URL", api.url)
     api.start()

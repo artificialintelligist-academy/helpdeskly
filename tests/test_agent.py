@@ -7,6 +7,7 @@ import warnings
 from contextlib import closing
 
 from fake_api import FakeError
+from fake_stripe import FakeStripe
 from fakes import (
     ANSWER,
     FIRST_CONTENT,
@@ -17,8 +18,11 @@ from fakes import (
     cited_reply,
     claude_response,
     fake_client,
+    fake_shop,
     find_order_call,
     order_1042,
+    payments,
+    refund_order_call,
     shop_call,
     ticket_response,
     tool_result,
@@ -36,6 +40,7 @@ from helpdeskly.tickets import Category
 from helpdeskly.tools import SHOP_TOOLS, AddressChange, track_shipment
 
 ADDRESS_ANSWER = "Done: order 1044 will go to Calle Mayor 5, 28013 Madrid."
+REFUND_ANSWER = "Done: we have refunded the 9.50 EUR of order 1045 to your card."
 
 
 def ask(question=QUESTION):
@@ -95,10 +100,12 @@ def hold_two_sittings(fake_api, store):
 
     async def two_sittings():
         with closing(storage.connect()) as conn:
-            async with Conversation(conn, store=store(conn)) as conversation:
+            async with Conversation(
+                conn, payments(), store=store(conn)
+            ) as conversation:
                 await conversation.ask(QUESTION)
             async with Conversation(
-                conn, store=store(conn), resume=conversation.id
+                conn, payments(), store=store(conn), resume=conversation.id
             ) as conversation:
                 await conversation.ask("Thanks!")
 
@@ -154,7 +161,9 @@ def test_a_conversation_that_cannot_be_saved_says_so(fake_api, caplog):
 
     async def one_sitting():
         with closing(storage.connect()) as conn:
-            async with Conversation(conn, store=BrokenStore(conn)) as conversation:
+            async with Conversation(
+                conn, payments(), store=BrokenStore(conn)
+            ) as conversation:
                 await conversation.ask(QUESTION)
 
     asyncio.run(one_sitting())
@@ -284,6 +293,35 @@ def test_ask_keeps_the_address_and_tells_claude_when_the_customer_does_not_confi
             "is_error": True,
         }
     ]
+
+
+def test_ask_refunds_a_cancelled_order_without_asking_anybody(fake_api, capsys):
+    main(["seed"])
+    stripe = FakeStripe()
+    main(["pay-test-orders"], stripe_client=stripe.client())
+    capsys.readouterr()
+    fake_api.reply(
+        claude_response(
+            [shop_call(refund_order_call("toolu_01A", 1045))], stop_reason="tool_use"
+        ),
+        claude_response([{"type": "text", "text": REFUND_ANSWER}]),
+    )
+
+    main(
+        ["ask", "I want my money back for order 1045."],
+        client=fake_client([ticket_response()], []),
+        stripe_client=stripe.client(),
+    )
+
+    assert capsys.readouterr().out == REFUND_ANSWER + "\n"
+    assert sent_back(fake_api) == [
+        tool_result(
+            "toolu_01A",
+            '{"found": true, "order_status": "cancelled", "refund": '
+            '{"status": "refunded", "amount": "9.50 EUR"}}',
+        )
+    ]
+    assert stripe.charges["ch_test_4"]["amount_refunded"] == 950
 
 
 def test_ask_shows_nothing_about_an_order_placed_with_another_email(
@@ -455,7 +493,9 @@ def test_ask_tells_claude_when_a_tool_fails_and_logs_why(fake_api, capsys, caplo
     assert exit_code == 0
     assert capsys.readouterr().out == ORDER_ANSWER + "\n"
     with closing(storage.connect()) as conn:
-        order_1043 = track_shipment(conn, 1043, "lucia.martin@example.com")
+        order_1043 = track_shipment(
+            fake_shop(conn), 1043, "lucia.martin@example.com"
+        )
     last_message = fake_api.requests[1]["messages"][-1]
     assert without_cache_control(last_message["content"]) == [
         {

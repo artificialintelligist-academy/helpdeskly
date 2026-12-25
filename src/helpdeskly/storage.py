@@ -20,7 +20,8 @@ CREATE TABLE IF NOT EXISTS orders (
     email TEXT NOT NULL,
     placed_on TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ({STATUSES})),
-    delivery_address TEXT NOT NULL CHECK (delivery_address != '')
+    delivery_address TEXT NOT NULL CHECK (delivery_address != ''),
+    payment_id TEXT UNIQUE
 );
 
 CREATE TABLE IF NOT EXISTS order_lines (
@@ -104,14 +105,15 @@ def add_orders(conn: sqlite3.Connection, orders: Iterable[Order]) -> None:
         for order in orders:
             conn.execute(
                 "INSERT INTO orders "
-                "(number, email, placed_on, status, delivery_address) "
-                "VALUES (?, ?, ?, ?, ?)",
+                "(number, email, placed_on, status, delivery_address, payment_id) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
                 (
                     order.number,
                     normalize_email(order.email),
                     order.placed_on.isoformat(),
                     order.status,
                     order.delivery_address,
+                    order.payment_id,
                 ),
             )
             conn.executemany(
@@ -176,6 +178,7 @@ def get_order(conn: sqlite3.Connection, number: int) -> Order | None:
             for line in lines
         ),
         shipment=_shipment_from_row(shipment_row),
+        payment_id=row["payment_id"],
     )
 
 
@@ -212,6 +215,23 @@ def change_delivery_address(
         conn.execute(
             "UPDATE orders SET delivery_address = ? WHERE number = ?",
             (address, number),
+        )
+
+
+def orders_without_payment(conn: sqlite3.Connection) -> list[Order]:
+    """The orders that have no payment yet, by order number."""
+    rows = conn.execute(
+        "SELECT number FROM orders WHERE payment_id IS NULL ORDER BY number"
+    ).fetchall()
+    orders = (get_order(conn, row["number"]) for row in rows)
+    return [order for order in orders if order is not None]
+
+
+def set_payment(conn: sqlite3.Connection, number: int, payment_id: str) -> None:
+    """Record the payment the order was paid with."""
+    with conn:
+        conn.execute(
+            "UPDATE orders SET payment_id = ? WHERE number = ?", (payment_id, number)
         )
 
 
