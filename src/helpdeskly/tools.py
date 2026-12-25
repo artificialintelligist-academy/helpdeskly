@@ -20,6 +20,7 @@ from jsonschema import Draft202012Validator
 
 from helpdeskly import storage
 from helpdeskly.orders import RETURN_WINDOW_DAYS, format_price, shop_today
+from helpdeskly.payments import Payments
 
 ORDER_INPUT_SCHEMA = {
     "type": "object",
@@ -115,12 +116,36 @@ CHANGE_DELIVERY_ADDRESS_DESCRIPTION = (
     "is unknown or the email does not belong to that order."
 )
 
+REFUND_ORDER_DESCRIPTION = (
+    "Give the customer back the money they paid for one cancelled order, by "
+    "its order number and the email address the customer used to place it. "
+    "Use it only when the customer asks for their money back. Both values "
+    "must come from the customer: never guess them, and ask for the missing "
+    "one before calling. It refunds the whole order to the card the customer "
+    "paid with, once. It returns the order status and the refund, with its "
+    "amount and status: refunded (the refund is made), pending_approval (a "
+    "person of the team has to approve it before it is made) or "
+    "already_refunded (the order had been refunded before). When the order "
+    "is not cancelled, it refunds nothing and the refund is null. It says "
+    "that no order matches when the number is unknown or the email does not "
+    "belong to that order. It does not say when the money will reach the "
+    "customer's account."
+)
+
 NOT_FOUND = json.dumps({"found": False})
 
 
-def find_order(conn: sqlite3.Connection, order_number: int, email: str) -> str:
+@dataclass(frozen=True)
+class Shop:
+    """What the shop's tools work with: the database and the payments."""
+
+    conn: sqlite3.Connection
+    payments: Payments
+
+
+def find_order(shop: Shop, order_number: int, email: str) -> str:
     """Describe the order for Claude as JSON, or say that none matches."""
-    order = storage.find_order(conn, order_number, email)
+    order = storage.find_order(shop.conn, order_number, email)
     if order is None:
         return NOT_FOUND
     return json.dumps(
@@ -145,9 +170,9 @@ def find_order(conn: sqlite3.Connection, order_number: int, email: str) -> str:
     )
 
 
-def track_shipment(conn: sqlite3.Connection, order_number: int, email: str) -> str:
+def track_shipment(shop: Shop, order_number: int, email: str) -> str:
     """Describe where the order's parcel is as JSON, or say that none matches."""
-    order = storage.find_order(conn, order_number, email)
+    order = storage.find_order(shop.conn, order_number, email)
     if order is None:
         return NOT_FOUND
     shipment = order.shipment
@@ -170,7 +195,7 @@ def track_shipment(conn: sqlite3.Connection, order_number: int, email: str) -> s
 
 
 def check_return(
-    conn: sqlite3.Connection,
+    shop: Shop,
     order_number: int,
     email: str,
     today: date | None = None,
@@ -180,7 +205,7 @@ def check_return(
     `today` is only for tests: Claude cannot send it, because the input schema
     does not allow extra properties.
     """
-    order = storage.find_order(conn, order_number, email)
+    order = storage.find_order(shop.conn, order_number, email)
     if order is None:
         return NOT_FOUND
     return_by = order.return_by
@@ -224,18 +249,40 @@ def address_change(
 
 
 def change_delivery_address(
-    conn: sqlite3.Connection, order_number: int, email: str, address: str
+    shop: Shop, order_number: int, email: str, address: str
 ) -> str:
     """Send the order to the new address and say as JSON whether it was changed."""
-    order = storage.find_order(conn, order_number, email)
+    order = storage.find_order(shop.conn, order_number, email)
     if order is None:
         return NOT_FOUND
     if not order.can_change_delivery_address:
         return json.dumps(
             {"found": True, "changed": False, "order_status": order.status}
         )
-    storage.change_delivery_address(conn, order.number, address)
+    storage.change_delivery_address(shop.conn, order.number, address)
     return json.dumps({"found": True, "changed": True, "delivery_address": address})
+
+
+def refund_order(shop: Shop, order_number: int, email: str) -> str:
+    """Refund a cancelled order and say as JSON what became of the refund."""
+    order = storage.find_order(shop.conn, order_number, email)
+    if order is None:
+        return NOT_FOUND
+    if not order.can_be_refunded:
+        return json.dumps(
+            {"found": True, "order_status": order.status, "refund": None}
+        )
+    refund = shop.payments.refund(order)
+    return json.dumps(
+        {
+            "found": True,
+            "order_status": order.status,
+            "refund": {
+                "status": refund.status,
+                "amount": format_price(refund.amount_cents),
+            },
+        }
+    )
 
 
 SERVER_NAME = "shop"
@@ -247,14 +294,19 @@ READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 CHANGES_AN_ORDER = ToolAnnotations(
     readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False
 )
+# A tool that moves money in Stripe, outside the shop's database: running it
+# twice with the same input refunds once.
+MOVES_MONEY = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True
+)
 
 
 @dataclass(frozen=True)
 class ShopTool:
     """A tool of the shop: what Claude reads about it and the code that runs it.
 
-    The function gets the database connection and Claude's input, which the
-    schema allows no other property in. The annotations tell Claude Code
+    The function gets the shop and Claude's input, which the schema allows
+    no other property in. The annotations tell Claude Code
     whether the tool only reads or changes something.
     """
 
@@ -281,6 +333,13 @@ CHANGE_ADDRESS_TOOL = ShopTool(
     CHANGE_ADDRESS_INPUT_SCHEMA,
     CHANGES_AN_ORDER,
 )
+REFUND_TOOL = ShopTool(
+    "refund_order",
+    REFUND_ORDER_DESCRIPTION,
+    refund_order,
+    ORDER_INPUT_SCHEMA,
+    MOVES_MONEY,
+)
 SHOP_TOOLS = (
     ShopTool(
         "find_order",
@@ -304,6 +363,7 @@ SHOP_TOOLS = (
         READ_ONLY,
     ),
     CHANGE_ADDRESS_TOOL,
+    REFUND_TOOL,
 )
 # Only the tools that read run without asking: any tool that changes
 # something goes through the shop's permission check first.
@@ -314,7 +374,7 @@ ALLOWED_TOOLS = [
 logger = logging.getLogger(__name__)
 
 
-def shop_server(conn: sqlite3.Connection) -> McpSdkServerConfig:
+def shop_server(shop: Shop) -> McpSdkServerConfig:
     """The shop's tools, served to Claude from inside Helpdeskly's own process.
 
     The Agent SDK offers tools to Claude through MCP servers. This one runs
@@ -324,11 +384,11 @@ def shop_server(conn: sqlite3.Connection) -> McpSdkServerConfig:
     return create_sdk_mcp_server(
         name=SERVER_NAME,
         version=version("helpdeskly"),
-        tools=[sdk_tool(conn, shop_tool) for shop_tool in SHOP_TOOLS],
+        tools=[sdk_tool(shop, shop_tool) for shop_tool in SHOP_TOOLS],
     )
 
 
-def sdk_tool(conn: sqlite3.Connection, shop_tool: ShopTool) -> SdkMcpTool[Any]:
+def sdk_tool(shop: Shop, shop_tool: ShopTool) -> SdkMcpTool[Any]:
     """A shop tool as the Agent SDK runs it, with its input schema and handler.
 
     The SDK checks Claude's input against the schema before it calls the
@@ -336,7 +396,7 @@ def sdk_tool(conn: sqlite3.Connection, shop_tool: ShopTool) -> SdkMcpTool[Any]:
     """
 
     async def handler(args: dict[str, Any]) -> dict[str, Any]:
-        return answer_tool_call(conn, shop_tool, args)
+        return answer_tool_call(shop, shop_tool, args)
 
     return tool(
         shop_tool.name,
@@ -347,7 +407,7 @@ def sdk_tool(conn: sqlite3.Connection, shop_tool: ShopTool) -> SdkMcpTool[Any]:
 
 
 def answer_tool_call(
-    conn: sqlite3.Connection, shop_tool: ShopTool, args: dict[str, Any]
+    shop: Shop, shop_tool: ShopTool, args: dict[str, Any]
 ) -> dict[str, Any]:
     """Run one tool call and answer it, even when the tool fails.
 
@@ -357,7 +417,7 @@ def answer_tool_call(
     this, the SDK would send Claude the exception's own message.
     """
     try:
-        content = shop_tool.function(conn, **args)
+        content = shop_tool.function(shop, **args)
     except Exception:
         logger.exception("Tool %s failed", shop_tool.name)
         return {

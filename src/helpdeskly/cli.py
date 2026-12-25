@@ -11,6 +11,7 @@ from contextlib import closing
 from pathlib import Path
 
 import anthropic
+import stripe
 from claude_agent_sdk import ClaudeSDKError
 
 from helpdeskly import storage
@@ -40,6 +41,15 @@ from helpdeskly.conversations import (
     conversation_exists,
     forget_old_conversations,
 )
+from helpdeskly.orders import format_price
+from helpdeskly.payments import (
+    CHECKOUT_KEY_VARIABLE,
+    STRIPE_KEY_VARIABLE,
+    Payments,
+    StripePayments,
+    make_stripe_client,
+    pay,
+)
 from helpdeskly.seed import add_test_orders
 from helpdeskly.ticket_writer import TicketNotFiled, Turn, write_ticket
 from helpdeskly.tools import AddressChange
@@ -52,25 +62,30 @@ CONFIRM_PROMPT = "Confirm? [y/N] "
 YES = ("y", "yes")
 
 
-def api_key_is_set() -> bool:
-    """Tell whether the key is set, explaining how to fix it when it is not."""
-    if os.environ.get(API_KEY_VARIABLE, ""):
-        return True
-    print(f"{API_KEY_VARIABLE}: missing", file=sys.stderr)
-    print(
-        "Copy .env.example to .env, paste your key there and run: "
-        "uv run --env-file .env helpdeskly doctor",
-        file=sys.stderr,
-    )
-    return False
+# The keys Helpdeskly needs to answer customers: Claude's and Stripe's.
+AGENT_KEYS = (API_KEY_VARIABLE, STRIPE_KEY_VARIABLE)
+
+
+def keys_are_set(*variables: str) -> bool:
+    """Tell whether the keys are set, explaining how to fix it when one is not."""
+    missing = [variable for variable in variables if not os.environ.get(variable)]
+    for variable in missing:
+        print(f"{variable}: missing", file=sys.stderr)
+    if missing:
+        print(
+            "Copy .env.example to .env, paste your keys there and run: "
+            "uv run --env-file .env helpdeskly doctor",
+            file=sys.stderr,
+        )
+    return not missing
 
 
 def doctor() -> int:
     """Check the configuration without ever showing a secret."""
-    if not api_key_is_set():
+    if not keys_are_set(*AGENT_KEYS):
         return 1
-    api_key = os.environ[API_KEY_VARIABLE]
-    print(f"{API_KEY_VARIABLE}: set ({len(api_key)} characters)")
+    for variable in AGENT_KEYS:
+        print(f"{variable}: set ({len(os.environ[variable])} characters)")
     return 0
 
 
@@ -85,8 +100,50 @@ def seed() -> int:
     return 0
 
 
+def pay_test_orders(checkout: stripe.StripeClient | None) -> int:
+    """Pay in Stripe for the orders that have no payment yet, as their customers did.
+
+    It uses the checkout's key, not Helpdeskly's, and Stripe's test card,
+    which only a sandbox accepts. Each payment is recorded as soon as it is
+    made, so running it again pays only the orders still without one.
+    """
+    if checkout is None:
+        if not keys_are_set(CHECKOUT_KEY_VARIABLE):
+            return 1
+        checkout = make_stripe_client(os.environ[CHECKOUT_KEY_VARIABLE])
+    with closing(storage.connect()) as conn:
+        orders = storage.orders_without_payment(conn)
+        if not orders:
+            print("Every order already has a payment, nothing to pay.")
+        for order in orders:
+            try:
+                payment_id = pay(checkout, order)
+            except stripe.StripeError as error:
+                print(
+                    f"Stripe could not pay order {order.number}: {error}",
+                    file=sys.stderr,
+                )
+                return 1
+            storage.set_payment(conn, order.number, payment_id)
+            print(
+                f"Paid order {order.number}: "
+                f"{format_price(order.total_cents)} with {payment_id}."
+            )
+    return 0
+
+
+def payments_of(stripe_client: stripe.StripeClient | None) -> Payments:
+    """Helpdeskly's payments in Stripe, with its own key unless given a client."""
+    return StripePayments(
+        stripe_client or make_stripe_client(os.environ[STRIPE_KEY_VARIABLE])
+    )
+
+
 def ask(
-    question: str, attachments: Sequence[Path], client: anthropic.Anthropic | None
+    question: str,
+    attachments: Sequence[Path],
+    client: anthropic.Anthropic | None,
+    stripe_client: stripe.StripeClient | None,
 ) -> int:
     """Answer one customer message and file a ticket for the conversation.
 
@@ -97,7 +154,7 @@ def ask(
     printed and Helpdeskly says why on the error output. Before Claude
     changes an order, the customer confirms the change in the terminal.
     """
-    if not api_key_is_set():
+    if not keys_are_set(*AGENT_KEYS):
         return 1
     try:
         check_attachments(attachments)
@@ -105,10 +162,11 @@ def ask(
         print(error, file=sys.stderr)
         return 1
     client = client or make_client()
+    payments = payments_of(stripe_client)
     with closing(storage.connect()) as conn:
         try:
             with uploaded_attachments(client, attachments) as files:
-                answer = asyncio.run(answer_once(conn, question, files))
+                answer = asyncio.run(answer_once(conn, payments, question, files))
         except (anthropic.APIStatusError, anthropic.APIConnectionError) as error:
             print(explain_api_error(error), file=sys.stderr)
             return 1
@@ -121,14 +179,23 @@ def ask(
 
 
 async def answer_once(
-    conn: sqlite3.Connection, question: str, attachments: Sequence[AttachmentBlock]
+    conn: sqlite3.Connection,
+    payments: Payments,
+    question: str,
+    attachments: Sequence[AttachmentBlock],
 ) -> Answer:
     """Answer a conversation of a single message, with the files attached to it."""
-    async with Conversation(conn, confirm=confirm_in_terminal) as conversation:
+    async with Conversation(
+        conn, payments, confirm=confirm_in_terminal
+    ) as conversation:
         return await conversation.ask(question, attachments)
 
 
-def chat(client: anthropic.Anthropic | None, resume: str | None) -> int:
+def chat(
+    client: anthropic.Anthropic | None,
+    stripe_client: stripe.StripeClient | None,
+    resume: str | None,
+) -> int:
     """Hold a conversation with a customer until they write exit or press Ctrl+D.
 
     Claude keeps the whole conversation. When it has grown past
@@ -142,9 +209,10 @@ def chat(client: anthropic.Anthropic | None, resume: str | None) -> int:
     to go on with it another day: with resume set to its id. Conversations
     untouched for KEEP_CONVERSATIONS_DAYS are deleted before the chat starts.
     """
-    if not api_key_is_set():
+    if not keys_are_set(*AGENT_KEYS):
         return 1
     client = client or make_client()
+    payments = payments_of(stripe_client)
     turns: list[Turn] = []
     with closing(storage.connect()) as conn:
         forget_old_conversations(conn)
@@ -157,7 +225,7 @@ def chat(client: anthropic.Anthropic | None, resume: str | None) -> int:
             return 1
         print(f"Write {EXIT_WORD} or press Ctrl+D to end the chat.", file=sys.stderr)
         try:
-            exit_code = asyncio.run(hold_chat(conn, turns, resume))
+            exit_code = asyncio.run(hold_chat(conn, payments, turns, resume))
         except (AgentError, ClaudeSDKError) as error:
             print(explain_agent_error(error), file=sys.stderr)
             exit_code = 1
@@ -167,7 +235,10 @@ def chat(client: anthropic.Anthropic | None, resume: str | None) -> int:
 
 
 async def hold_chat(
-    conn: sqlite3.Connection, turns: list[Turn], resume: str | None
+    conn: sqlite3.Connection,
+    payments: Payments,
+    turns: list[Turn],
+    resume: str | None,
 ) -> int:
     """Answer each message of the customer, adding the turns answered to turns.
 
@@ -180,6 +251,7 @@ async def hold_chat(
         return 0
     async with Conversation(
         conn,
+        payments,
         confirm=confirm_in_terminal,
         store=ConversationStore(conn),
         resume=resume,
@@ -314,7 +386,9 @@ def configure_logging(verbose: bool) -> None:
 
 
 def main(
-    argv: list[str] | None = None, client: anthropic.Anthropic | None = None
+    argv: list[str] | None = None,
+    client: anthropic.Anthropic | None = None,
+    stripe_client: stripe.StripeClient | None = None,
 ) -> int:
     parser = argparse.ArgumentParser(
         prog="helpdeskly",
@@ -349,15 +423,21 @@ def main(
         help="go on with the conversation that has this id, where it was left",
     )
     commands.add_parser("seed", help="load the test shop's orders")
+    commands.add_parser(
+        "pay-test-orders",
+        help="pay for the test orders in Stripe's sandbox, as their customers did",
+    )
     commands.add_parser("tickets", help="count the tickets filed so far")
     args = parser.parse_args(argv)
     configure_logging(args.verbose)
     if args.command == "ask":
-        return ask(args.question, args.attach, client)
+        return ask(args.question, args.attach, client, stripe_client)
     if args.command == "chat":
-        return chat(client, args.resume)
+        return chat(client, stripe_client, args.resume)
     if args.command == "seed":
         return seed()
+    if args.command == "pay-test-orders":
+        return pay_test_orders(stripe_client)
     if args.command == "tickets":
         return tickets()
     return doctor()

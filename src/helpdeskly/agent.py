@@ -43,14 +43,17 @@ from helpdeskly.client import (
     Effort,
 )
 from helpdeskly.guards import email_guard
+from helpdeskly.payments import Payments
 from helpdeskly.policy import returns_policy_document
 from helpdeskly.pricing import charge, cost_of_models
 from helpdeskly.tools import (
     ALLOWED_TOOLS,
     CHANGE_ADDRESS_TOOL,
+    REFUND_TOOL,
     SERVER_NAME,
     TOOL_PREFIX,
     AddressChange,
+    Shop,
     address_change,
     shop_server,
     tool_name,
@@ -78,7 +81,9 @@ guess them. If the customer gave an email address earlier in the conversation, \
 use it instead of asking for it again.
 Only give order details that come from your tools. Never invent order details, \
 dates or amounts. When your tools cannot answer, say that a person from the \
-team will check and reply by email.
+team will check and reply by email. That includes a refund that refund_order \
+does not make: say that a person from the team will check the request and \
+reply by email, and do not offer other ways to get the money back.
 The shop's returns policy comes in the conversation. Answer questions \
 about returns, refunds and their costs only from the policy, and never promise \
 anything it does not say. Give only the rules that apply to the customer's \
@@ -144,12 +149,16 @@ def shop_permissions(conn: sqlite3.Connection, confirm: Confirm) -> CanUseTool:
     customer sees the old and the new address, taken from the shop's
     database and not from what Claude wrote, and the change is made only if
     they confirm. A call that has nothing to confirm runs, and the tool says
-    why it changed nothing. Any other tool is denied.
+    why it changed nothing. A refund runs: the tool refunds only a cancelled
+    order, and Stripe can hold it until a person of the team approves it.
+    Any other tool is denied.
     """
 
     async def can_use_tool(
         name: str, tool_input: dict[str, Any], context: ToolPermissionContext
     ) -> PermissionResult:
+        if name == REFUND_TOOL.full_name:
+            return PermissionResultAllow(updated_input=tool_input)
         if name != CHANGE_ADDRESS_TOOL.full_name:
             return PermissionResultDeny(message=f"{name} is not a shop tool.")
         change = address_change(conn, tool_input)
@@ -197,6 +206,7 @@ class Answer:
 
 def agent_options(
     conn: sqlite3.Connection,
+    payments: Payments,
     folder: Path,
     model: str,
     effort: Effort,
@@ -229,7 +239,7 @@ def agent_options(
         effort=effort,
         system_prompt=SYSTEM_PROMPT,
         tools=[],
-        mcp_servers={SERVER_NAME: shop_server(conn)},
+        mcp_servers={SERVER_NAME: shop_server(Shop(conn, payments))},
         allowed_tools=ALLOWED_TOOLS,
         permission_mode="default",
         can_use_tool=shop_permissions(conn, confirm),
@@ -259,8 +269,9 @@ class Conversation:
     customer only sends what is new. It runs the tools Claude asks for, keeps
     what every request repeats in the API's cache and summarizes the
     conversation when it grows past COMPACT_AT_TOKENS. Before a tool changes
-    an order, confirm asks the customer; without it, no order changes. When
-    it closes, what it cost goes to the open bill, if there is one.
+    an order, confirm asks the customer; without it, no order changes.
+    Refunds go to payments. When it closes, what it cost goes to the open
+    bill, if there is one.
 
     With a store, the conversation is kept there, and it can go on another
     day: a new Conversation with the same store and resume set to its id
@@ -270,6 +281,7 @@ class Conversation:
     def __init__(
         self,
         conn: sqlite3.Connection,
+        payments: Payments,
         *,
         model: str = MODEL,
         effort: Effort = REPLY_EFFORT,
@@ -286,7 +298,14 @@ class Conversation:
         self._folder = tempfile.TemporaryDirectory(prefix="helpdeskly-")
         self._client = ClaudeSDKClient(
             agent_options(
-                conn, Path(self._folder.name), model, effort, confirm, store, resume
+                conn,
+                payments,
+                Path(self._folder.name),
+                model,
+                effort,
+                confirm,
+                store,
+                resume,
             )
         )
 

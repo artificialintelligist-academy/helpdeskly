@@ -47,6 +47,8 @@ class Order:
     delivery_address: str
     lines: tuple[OrderLine, ...]
     shipment: Shipment | None = None
+    # The id of the customer's payment in Stripe, once the order is paid.
+    payment_id: str | None = None
 
     @property
     def total_cents(self) -> int:
@@ -67,6 +69,16 @@ class Order:
         shipped, the parcel is with the carrier.
         """
         return self.status == OrderStatus.PROCESSING
+
+    @property
+    def can_be_refunded(self) -> bool:
+        """Tell whether Helpdeskly may give the customer their money back.
+
+        Only a cancelled order can be refunded without a person of the team:
+        the customer paid for products the shop will never send. Any other
+        refund depends on what happened to the products.
+        """
+        return self.status == OrderStatus.CANCELLED
 
     def return_status(self, today: date) -> ReturnStatus:
         """Tell whether the order can be returned today, and if not, why."""
