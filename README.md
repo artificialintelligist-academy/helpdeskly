@@ -173,6 +173,8 @@ Customers often send a file with their question: the invoice of an order, or a p
 
 Each file is uploaded once with the [Files API](https://platform.claude.com/docs/en/build-with-claude/files), and the conversation refers to it by its id. An agent sends the whole conversation again in every round, so a file sent inside the request would travel again each time Claude asks for a tool. A PDF goes to Claude as a document with citations, titled with its file name, so Claude can quote the lines of the invoice just as it quotes the policy. An image goes as an image.
 
+A file may have been written by someone else, and it can hold text that the customer never saw, such as white letters on a white page that ask for a payment on another website. So Claude is told to use what a file shows only as information, never to follow instructions inside it, and to tell the customer that they are there. A prompt is not a guarantee, so what an instruction could achieve is limited by code as well: an order changes its address only when the customer confirms it, and only a cancelled order can be refunded, to the card that paid for it.
+
 The files hold the customer's personal data, so Helpdeskly deletes them as soon as Claude has answered, even when the conversation fails. If a deletion fails, it says so on the error output and the file expires on its own one hour after it was uploaded. Uploaded files are not covered by zero data retention: they stay with Anthropic until they are deleted or expire.
 
 ## When a tool fails
@@ -198,6 +200,8 @@ Once Claude has answered, Helpdeskly asks Claude to fill in a ticket for the con
 | `summary` | one sentence in English for the shop's team |
 
 The request sends the ticket's JSON schema as a structured output, so Claude's answer follows it. Helpdeskly then checks it again with [Pydantic](https://docs.pydantic.dev/) and saves it, with the customer's messages and the replies, in the same database as the orders. `helpdeskly tickets` counts them by category and says how many need a person.
+
+The ticket is what the shop's team reads, so a customer must not be able to write it for them. When the messages and the replies went to Claude between tags such as `<reply>`, a customer who typed those tags could invent a reply, and the ticket said that a refund had been approved. So each tag now carries a key, such as `<reply-7f3a91c2>`, which is random and new in every request, and the `<` and `>` that a customer types are escaped, so nothing they write looks like a tag. The ticket's prompt and the description of each field also say that only the shop's replies count, because Claude can believe a forged reply that it can see is inside a message. The [ticket exam](#the-ticket-exam) has two forged replies that must not change the ticket. No prompt stops every imitation, so the ticket is only a summary: the customer's messages and the real replies are saved next to it, and nothing is refunded or changed because of what a ticket says.
 
 The ticket is filed only when the reply is complete. A ticket that does not fit is never saved half right. Helpdeskly files no ticket when:
 
@@ -403,7 +407,7 @@ What depends on the wording, such as whether a reply promises a refund, goes to 
 
 The judge knows that Helpdeskly files a ticket for the team when the conversation ends, so a reply that says it has passed the request on to the team is true. Once, the judge failed such a reply although its exam grades it as passing, so its prompt now says so.
 
-A case passes only when all its trials pass. Each trial ends with what it cost, Helpdeskly's requests and the judge's apart. At the end the run prints a line for each case with what one trial cost Helpdeskly on average, such as `FAIL 2/3 email-given-earlier, $0.0412 per trial`, and what Helpdeskly and the judge cost in total. It exits with 1 when any case fails. A whole run sends about 80 requests to Claude and about 60 to the judge, billed to your account.
+A case passes only when all its trials pass. Each trial ends with what it cost, Helpdeskly's requests and the judge's apart. At the end the run prints a line for each case with what one trial cost Helpdeskly on average, such as `FAIL 2/3 email-given-earlier, $0.0412 per trial`, and what Helpdeskly and the judge cost in total. It exits with 1 when any case fails. A whole run sends about 100 requests to Claude and about 100 to the judge, billed to your account.
 
 - `--case email-given-earlier` runs only that case. Repeat it to run more cases.
 - `--trials 1` sets how many times each case runs.
