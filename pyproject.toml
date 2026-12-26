@@ -13,6 +13,7 @@ dependencies = [
     "anthropic>=2.20.0",
     "claude-agent-sdk>=0.2.195",
     "jsonschema>=4.26.0",
+    "mcp>=2.4.1",
     "pydantic>=2.14.4",
     "stripe>=17.2.0",
 ]

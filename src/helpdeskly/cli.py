@@ -41,6 +41,7 @@ from helpdeskly.conversations import (
     conversation_exists,
     forget_old_conversations,
 )
+from helpdeskly.mcp_server import serve
 from helpdeskly.orders import format_price
 from helpdeskly.payments import (
     CHECKOUT_KEY_VARIABLE,
@@ -374,6 +375,16 @@ def tickets() -> int:
     return 0
 
 
+def mcp() -> int:
+    """Serve the shop's lookups to an assistant of the team, which starts this command.
+
+    It needs no key: the assistant brings its own model, and nothing here
+    moves money.
+    """
+    asyncio.run(serve())
+    return 0
+
+
 def configure_logging(verbose: bool) -> None:
     """Send Helpdeskly's log to the error output.
 
@@ -428,6 +439,9 @@ def main(
         help="pay for the test orders in Stripe's sandbox, as their customers did",
     )
     commands.add_parser("tickets", help="count the tickets filed so far")
+    commands.add_parser(
+        "mcp", help="serve the shop's lookups to another assistant over MCP"
+    )
     args = parser.parse_args(argv)
     configure_logging(args.verbose)
     if args.command == "ask":
@@ -440,4 +454,6 @@ def main(
         return pay_test_orders(stripe_client)
     if args.command == "tickets":
         return tickets()
+    if args.command == "mcp":
+        return mcp()
     return doctor()

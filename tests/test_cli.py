@@ -68,8 +68,8 @@ def test_ask_does_not_call_claude_without_a_key(api_key, monkeypatch, capsys, va
     assert capsys.readouterr().err.startswith(f"{variable}: missing\n")
 
 
-def test_the_commands_are_doctor_ask_chat_seed_pay_test_orders_and_tickets(capsys):
+def test_the_commands_are_doctor_ask_chat_seed_pay_test_orders_tickets_and_mcp(capsys):
     with pytest.raises(SystemExit):
         main(["--help"])
 
-    assert "{doctor,ask,chat,seed,pay-test-orders,tickets}" in capsys.readouterr().out
+    assert "{doctor,ask,chat,seed,pay-test-orders,tickets,mcp}" in capsys.readouterr().out
