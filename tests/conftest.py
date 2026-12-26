@@ -37,6 +37,14 @@ def api_key(monkeypatch):
 
 
 @pytest.fixture
+def ticket_key(monkeypatch):
+    """Give every ticket the same key, so the tests know its whole request."""
+    key = "7f3a91c2"
+    monkeypatch.setattr("helpdeskly.ticket_writer.ticket_key", lambda: key)
+    return key
+
+
+@pytest.fixture
 def no_credentials(tmp_path, monkeypatch):
     """Leave the SDK nothing to sign in with: no key, no federation, no profile.
 
