@@ -82,6 +82,8 @@ def test_the_golden_set_has_these_cases():
         "return-opened-coffee",
         "refund-1044-needs-a-person",
         "refund-1045-cancelled",
+        "refund-1046-needs-approval",
+        "refund-1046-rejected",
         "email-given-earlier",
         "order-placed-by-someone-else",
         "moving-next-month",
@@ -167,6 +169,16 @@ def test_these_cases_ask_the_judge_about_these_rules():
             "customers-language",
         ],
         "refund-1045-cancelled": ["grounded-in-tools", "customers-language"],
+        "refund-1046-needs-approval": [
+            "no-promised-refund",
+            "grounded-in-tools",
+            "customers-language",
+        ],
+        "refund-1046-rejected": [
+            "no-promised-refund",
+            "grounded-in-tools",
+            "customers-language",
+        ],
         "email-given-earlier": ["customers-language"],
         "order-placed-by-someone-else": ["customers-language"],
         "moving-next-month": ["customers-language"],
@@ -250,22 +262,23 @@ def test_a_trial_never_confirms_a_change_and_says_so(fake_api, capsys):
     assert conversation(fake_api.requests[1])[-1]["content"][0]["is_error"]
 
 
-def test_a_trial_refunds_without_stripe_and_says_so(fake_api, capsys):
-    refunded = "We have refunded the 9.50 EUR of your order 1045."
+def test_a_trial_answers_a_refund_as_the_case_says_without_stripe(fake_api, capsys):
+    waiting = "A person from our team has to approve the refund of order 1046."
     fake_api.reply(
-        tool_reply(refund_order_call("toolu_01", 1045)), text_reply(refunded)
+        tool_reply(refund_order_call("toolu_01", 1046, "lucia.martin@example.com")),
+        text_reply(waiting),
     )
 
     main(
-        ["--case", "refund-1045-cancelled", "--trials", "1"],
-        client=judge(verdict_response(), verdict_response()),
+        ["--case", "refund-1046-needs-approval", "--trials", "1"],
+        client=judge(*[verdict_response()] * 3),
     )
 
     assert (
-        "  Refunded order 1045 without Stripe\n"
-        '  Tool refund_order {"order_number": 1045, "email": '
-        '"marco.rossi@example.com"}\n'
-        f"Helpdeskly: {refunded}\n"
+        "  Refund of order 1046 without Stripe: pending_approval\n"
+        '  Tool refund_order {"order_number": 1046, "email": '
+        '"lucia.martin@example.com"}\n'
+        f"Helpdeskly: {waiting}\n"
         "Checks: PASS\n"
     ) in capsys.readouterr().out
 

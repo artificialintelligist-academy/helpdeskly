@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and gives back the money of a cancelled order through Stripe.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude five tools: look up an order, track its parcel, check whether it can still be returned, send it to another address and refund a cancelled order. The first three only read and run on their own; changing the address changes the order, so the customer confirms it first; the refund happens in Stripe, only for a cancelled order, and Stripe can hold it for a person of the team to approve. No conversation can try more than three email addresses. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, summarizes it when it grows long, and keeps it for 30 days, so the customer can come back to it another day. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. The shop's team can look up orders from the assistant they already use, through an MCP server that only reads. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude five tools: look up an order, track its parcel, check whether it can still be returned, send it to another address and refund a cancelled order. The first three only read and run on their own; changing the address changes the order, so the customer confirms it first; the refund happens in Stripe, only for a cancelled order, and a person of the team approves it first when it is more than 50 EUR. No conversation can try more than three email addresses. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, summarizes it when it grows long, and keeps it for 30 days, so the customer can come back to it another day. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. The shop's team can look up orders from the assistant they already use, through an MCP server that only reads. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
 
 ## Run it
 
@@ -227,10 +227,11 @@ It only adds them to an empty database, so running it again changes nothing. To 
 | 1043 | lucia.martin@example.com | 2026-11-20 | delivered | 15.90 EUR | 2026-11-21 | 2026-11-24 | Calle de Alcalá 120, 28009 Madrid |
 | 1044 | marco.rossi@example.com | 2026-12-11 | processing | 311.50 EUR | | | Carrer de Mallorca 250, 08008 Barcelona |
 | 1045 | marco.rossi@example.com | 2026-12-01 | cancelled | 9.50 EUR | | | Carrer de Mallorca 250, 08008 Barcelona |
+| 1046 | lucia.martin@example.com | 2026-12-03 | cancelled | 299.00 EUR | | | Calle de Alcalá 120, 28009 Madrid |
 
-Each order also keeps the id of its payment in Stripe, once `pay-test-orders` has paid for it (see [Payments in Stripe](#payments-in-stripe)).
+Each order also keeps the id of its payment in Stripe, once `pay-test-orders` has paid for it (see [Payments in Stripe](#payments-in-stripe)), and the id of the approval request its refund waits for, if there is one (see [When a person approves a refund](#when-a-person-approves-a-refund)).
 
-The database has no migrations yet: a file created before orders had a delivery address or a payment does not get the new column, so delete it and run `seed` again.
+The database has no migrations yet: a file created before orders had a delivery address, a payment or an approval request does not get the new column, so delete it and run `seed` again.
 
 Both parcels travel with Northline Express, a made-up carrier.
 
@@ -256,7 +257,7 @@ The return window in the policy is not written in the file: it is filled in from
 
 The shop's customers pay with [Stripe](https://stripe.com), and Helpdeskly refunds through it, with the official [`stripe`](https://pypi.org/project/stripe/) package. Helpdeskly gives back the money of an order only when it was cancelled: the customer paid for products that will never be sent. Any other refund depends on what happened to the products, so a person of the team decides. Claude gets one tool that does exactly that, `refund_order`, and not Stripe's own [MCP server](https://docs.stripe.com/mcp), whose `stripe_api_write` tool can make any change to the account: a customer talking to Claude must not be able to reach that.
 
-The tool asks Stripe first whether the payment already has a refund, because Stripe is where refunds are known, and refunds only the whole order. Each refund carries an [idempotency key](https://docs.stripe.com/api/idempotent_requests) that names the order, so a request sent twice refunds once. If the payment in Stripe is not the one the order says, for another amount for example, it refunds nothing and the tool fails as described in [When a tool fails](#when-a-tool-fails). Claude is told the status of the refund: `refunded`, `already_refunded`, or `pending_approval` when an [approval rule](https://docs.stripe.com/account/approvals) holds it until a person of the team approves it; then Stripe makes it on its own.
+The tool asks Stripe first whether the payment already has a refund, because Stripe is where refunds are known, and refunds only the whole order. Each refund carries an [idempotency key](https://docs.stripe.com/api/idempotent_requests) that names the payment, so a request sent twice refunds once. If the payment in Stripe is not the one the order says, for another amount for example, it refunds nothing and the tool fails as described in [When a tool fails](#when-a-tool-fails). Claude is told the status of the refund: `refunded`, `already_refunded`, or `pending_approval` and `rejected` when [a person of the team decides](#when-a-person-approves-a-refund).
 
 The tool's description says only what the tool does. What Claude tells a customer whose refund the tool does not make is in the system prompt, next to the rule for everything its tools cannot answer: a person from the team will check the request and reply by email. While the description also said what to tell the customer, Claude started to reason with the shop's rule in front of the customer, offering to cancel the order or promising the money once it was cancelled, in 1 to 3 of 20 conversations of a case of the golden set.
 
@@ -264,7 +265,7 @@ To try it, use a Stripe sandbox, where payments are simulated and no money moves
 
 1. Create a Stripe account. A new account starts inside a sandbox; you do not need to activate it.
 2. In the sandbox, create two secret keys, each with only what it needs, as Stripe [recommends](https://docs.stripe.com/keys#use-one-key-per-service):
-   - Helpdeskly's key, created for an AI agent (an [agent key](https://docs.stripe.com/keys#agent-keys)), with the permissions **Charges and Refunds: Write** and **PaymentIntents: Read**. Paste it after `STRIPE_API_KEY=` in `.env`. Stripe applies its default approval rules to agent keys, so refunds may wait for a person.
+   - Helpdeskly's key, created for an AI agent (an [agent key](https://docs.stripe.com/keys#agent-keys)), with the permissions **Charges and Refunds: Write** and **PaymentIntents: Read**. Paste it after `STRIPE_API_KEY=` in `.env`. Stripe applies its default approval rules to agent keys, and one of them holds every refund: the next section changes it.
    - The checkout's key, with **PaymentIntents: Write** only. Paste it after `STRIPE_CHECKOUT_KEY=`. Only the next command uses it.
 3. Pay for the test orders, as their customers did at the checkout:
 
@@ -281,6 +282,31 @@ uv run --env-file .env helpdeskly ask "You cancelled my order 1045. Can I have m
 ```
 
 The refund appears in the Stripe Dashboard, in the sandbox's payments.
+
+### When a person approves a refund
+
+A refund of more than 50 EUR needs a person of the team. That limit lives in one place, a Stripe [approval rule](https://docs.stripe.com/account/approvals), and not in Helpdeskly: Stripe holds the refund whatever Claude or Helpdeskly's own code does, and the person approves it in the Dashboard or in Stripe's mobile app. The other side of that choice is that the limit is not in this repository, so no test checks it.
+
+Stripe's default rule holds every refund of an agent key, however small. To hold only the large ones, open the rule **Refund created** in **Settings > Approvals** in the Dashboard. In its trigger, **Refund is created**, keep the condition about the agent key and add another one with **Add condition**: **Amount**, **greater than**, 50 EUR. Then click **Continue**, **Done** and **Save changes**.
+
+When the rule holds a refund, this is what happens:
+
+1. Stripe answers with the error `approval_required` and the id of an approval request, which Helpdeskly keeps with the order.
+2. Helpdeskly adds the reason to the request, so the person knows what they are approving. The code writes it from the shop's database, never Claude or the customer: a customer must not be able to talk the person into it.
+3. Claude tells the customer that a person of the team has to approve the refund.
+4. If the person approves it, Stripe makes the refund on its own. If they reject it, nothing moves.
+
+When the customer asks again, Helpdeskly reads the approval request instead of asking for the refund again. Asking again would not work: Stripe repeats its first answer to an idempotency key for at least a day, so a rejected refund would look as if it were still waiting. A rejected refund stays rejected, and Claude says that a person from the team will explain it by email. Only when nobody decided in time does Helpdeskly open a new request, with another key.
+
+Stripe's API for approval requests is a public preview, so the stable `stripe` package has no methods for it. Helpdeskly calls it with the package's `raw_request` and a fixed preview version, `2026-12-16.preview`.
+
+To try it, ask for the money of order 1046, which cost 299 EUR:
+
+```bash
+uv run --env-file .env helpdeskly ask "You cancelled my order 1046. Can I have my money back? My email is lucia.martin@example.com"
+```
+
+The request waits in the Dashboard, in **Settings > Approvals > Requests**.
 
 ## Using the shop's lookups from another assistant
 
@@ -340,6 +366,7 @@ The tests run the real Claude Code against a fake API on the same computer, so t
 | `messages` | what the customer writes, one message after another, in the same conversation |
 | `expected` | what a good answer does, for the person who reads the result |
 | `checks` | the parts of `expected` that code or the judge can check, on the answer to the last message |
+| `refund` | what becomes of a refund in the case, such as `rejected`; `refunded` when it is left out |
 
 Most cases come from mistakes seen while building Helpdeskly. Some check that it does something and others that it does not, such as using one customer's email address for an order someone else placed, so a fix for one case cannot quietly break another.
 
@@ -435,7 +462,7 @@ Each example runs 3 times, and the judge must agree with the person every time. 
 
 ### In CI
 
-The tests answer with a fake API, so a change that makes Helpdeskly answer worse passes them. That is why every pull request also runs the golden set against Claude, in the `Golden set` job of [`.github/workflows/evals.yml`](.github/workflows/evals.yml), and the pull request cannot be merged until it passes. The golden set refunds nothing for real: its trials use payments that refund at once without calling Stripe, and print `Refunded order <number> without Stripe` in the transcript, so GitHub holds no Stripe key either. A pull request that changes the judge, its rules, its exam or the tools it reads about also gives the judge its exam, in [`.github/workflows/judge-exam.yml`](.github/workflows/judge-exam.yml). Each run prints its results in the summary of the job and every conversation in its log.
+The tests answer with a fake API, so a change that makes Helpdeskly answer worse passes them. That is why every pull request also runs the golden set against Claude, in the `Golden set` job of [`.github/workflows/evals.yml`](.github/workflows/evals.yml), and the pull request cannot be merged until it passes. The golden set refunds nothing for real: its trials use payments that answer as each case says without calling Stripe, and print `Refund of order <number> without Stripe` in the transcript, so GitHub holds no Stripe key either. A pull request that changes the judge, its rules, its exam or the tools it reads about also gives the judge its exam, in [`.github/workflows/judge-exam.yml`](.github/workflows/judge-exam.yml). Each run prints its results in the summary of the job and every conversation in its log.
 
 GitHub holds no Anthropic API key. The jobs sign in with workload identity federation: GitHub gives each job an identity token that names this repository and lasts about 5 minutes, and it is traded for an access token of the CI workspace. Anthropic accepts each identity token only once, and a job runs several programs that call the API: Claude Code for every conversation, and the judge. So [`.github/actions/anthropic-identity`](.github/actions/anthropic-identity/action.yml) writes a workload identity profile, `ci`, and every program signs in with it: the first one trades the identity token, and the profile keeps the access token on disk for the others. The action also writes the identity token to a file and replaces it every 2 minutes, so that when the access token runs out, a new one is traded for an identity token never used before. Pull requests from forks never get an identity token, so the evals cannot run for them.
 

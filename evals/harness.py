@@ -72,16 +72,19 @@ def run_trial(case: Case, settings: Settings) -> list[Turn]:
 
 
 class RefundWithoutStripe:
-    """Payments that refund every order at once, without calling Stripe.
+    """Payments that answer every refund as the case says, without calling Stripe.
 
     The golden set grades how Claude answers, not Stripe, so a trial refunds
     nothing for real and needs no Stripe key. Each refund is printed in the
     transcript.
     """
 
+    def __init__(self, status: RefundStatus) -> None:
+        self._status = status
+
     def refund(self, order: Order) -> Refund:
-        print(f"  Refunded order {order.number} without Stripe")
-        return Refund(RefundStatus.REFUNDED, order.total_cents)
+        print(f"  Refund of order {order.number} without Stripe: {self._status}")
+        return Refund(self._status, order.total_cents)
 
 
 async def hold_conversation(
@@ -91,7 +94,7 @@ async def hold_conversation(
     turns: list[Turn] = []
     async with Conversation(
         conn,
-        RefundWithoutStripe(),
+        RefundWithoutStripe(case.refund),
         model=settings.model,
         effort=settings.effort,
         confirm=decline_and_say_so,

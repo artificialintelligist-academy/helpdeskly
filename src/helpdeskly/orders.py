@@ -49,6 +49,8 @@ class Order:
     shipment: Shipment | None = None
     # The id of the customer's payment in Stripe, once the order is paid.
     payment_id: str | None = None
+    # The id of the approval request in Stripe, once a refund had to wait for one.
+    approval_request_id: str | None = None
 
     @property
     def total_cents(self) -> int:

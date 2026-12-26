@@ -21,7 +21,8 @@ CREATE TABLE IF NOT EXISTS orders (
     placed_on TEXT NOT NULL,
     status TEXT NOT NULL CHECK (status IN ({STATUSES})),
     delivery_address TEXT NOT NULL CHECK (delivery_address != ''),
-    payment_id TEXT UNIQUE
+    payment_id TEXT UNIQUE,
+    approval_request_id TEXT UNIQUE
 );
 
 CREATE TABLE IF NOT EXISTS order_lines (
@@ -179,6 +180,7 @@ def get_order(conn: sqlite3.Connection, number: int) -> Order | None:
         ),
         shipment=_shipment_from_row(shipment_row),
         payment_id=row["payment_id"],
+        approval_request_id=row["approval_request_id"],
     )
 
 
@@ -232,6 +234,17 @@ def set_payment(conn: sqlite3.Connection, number: int, payment_id: str) -> None:
     with conn:
         conn.execute(
             "UPDATE orders SET payment_id = ? WHERE number = ?", (payment_id, number)
+        )
+
+
+def set_approval_request(
+    conn: sqlite3.Connection, number: int, approval_request_id: str
+) -> None:
+    """Record the approval request the refund of the order waits for."""
+    with conn:
+        conn.execute(
+            "UPDATE orders SET approval_request_id = ? WHERE number = ?",
+            (approval_request_id, number),
         )
 
 

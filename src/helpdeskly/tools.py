@@ -119,12 +119,15 @@ CHANGE_DELIVERY_ADDRESS_DESCRIPTION = (
 REFUND_ORDER_DESCRIPTION = (
     "Give the customer back the money they paid for one cancelled order, by "
     "its order number and the email address the customer used to place it. "
-    "Use it only when the customer asks for their money back. Both values "
+    "Use it only when the customer asks for their money back, or asks about a "
+    "refund they asked for before: calling it again never refunds twice, and "
+    "it returns how that refund is going now. Both values "
     "must come from the customer: never guess them, and ask for the missing "
     "one before calling. It refunds the whole order to the card the customer "
     "paid with, once. It returns the order status and the refund, with its "
     "amount and status: refunded (the refund is made), pending_approval (a "
-    "person of the team has to approve it before it is made) or "
+    "person of the team has to approve it before it is made), rejected (a "
+    "person of the team decided not to make it) or "
     "already_refunded (the order had been refunded before). When the order "
     "is not cancelled, it refunds nothing and the refund is null. It says "
     "that no order matches when the number is unknown or the email does not "
@@ -273,6 +276,10 @@ def refund_order(shop: Shop, order_number: int, email: str) -> str:
             {"found": True, "order_status": order.status, "refund": None}
         )
     refund = shop.payments.refund(order)
+    if refund.approval_request_id is not None:
+        storage.set_approval_request(
+            shop.conn, order.number, refund.approval_request_id
+        )
     return json.dumps(
         {
             "found": True,
