@@ -1,0 +1,142 @@
+"""The shop's lookups, served over MCP to the assistants the shop's team uses."""
+
+from contextlib import closing
+from importlib.metadata import version
+
+from jsonschema import Draft202012Validator
+from mcp.server import Server, ServerRequestContext
+from mcp.server.stdio import stdio_server
+from mcp.shared.exceptions import MCPError
+from mcp.types import (
+    INVALID_PARAMS,
+    CallToolRequestParams,
+    CallToolResult,
+    ListToolsResult,
+    PaginatedRequestParams,
+    TextContent,
+    Tool,
+)
+
+from helpdeskly import storage
+from helpdeskly.orders import Order
+from helpdeskly.payments import Refund
+from helpdeskly.policy import RETURNS_POLICY_TITLE, returns_policy
+from helpdeskly.tools import (
+    READ_ONLY,
+    SHOP_TOOLS,
+    Shop,
+    ShopTool,
+    answer_tool_call,
+)
+
+INSTRUCTIONS = (
+    "Look up the orders of the online shop Tostadero Norte for the shop's own "
+    "team, who answer its customers. These tools only read: they cannot change "
+    "an order or give money back. Only give order details that come from the "
+    "tools, and check every question about returns against read_returns_policy."
+)
+
+READ_RETURNS_POLICY_DESCRIPTION = (
+    "Read the shop's returns policy: which products can be returned and in "
+    "what condition, who pays for sending them back, what happens with damaged "
+    "or wrong products and when the customer gets their money. Use it for any "
+    "question about returns or refunds, together with check_return, which only "
+    "checks the dates of one order. It returns the whole policy, as text."
+)
+
+
+def read_returns_policy(shop: Shop) -> str:
+    """The returns policy, under the same title Helpdeskly's agent cites it by."""
+    return f"{RETURNS_POLICY_TITLE}\n\n{returns_policy()}"
+
+
+# Helpdeskly's own agent gets the policy with every conversation. Another
+# assistant has to ask for it.
+RETURNS_POLICY_TOOL = ShopTool(
+    "read_returns_policy",
+    READ_RETURNS_POLICY_DESCRIPTION,
+    read_returns_policy,
+    {"type": "object", "properties": {}, "additionalProperties": False},
+    READ_ONLY,
+)
+# Only what reads. The customer's confirmation and the limit of email
+# addresses live in Helpdeskly's agent, so no other assistant applies them.
+SERVED_TOOLS = {
+    shop_tool.name: shop_tool
+    for shop_tool in (*SHOP_TOOLS, RETURNS_POLICY_TOOL)
+    if shop_tool.read_only
+}
+
+
+class NoPayments:
+    """Payments for a server that gives no money back, so it needs no Stripe key."""
+
+    def refund(self, order: Order) -> Refund:
+        raise NotImplementedError("The MCP server gives no money back.")
+
+
+async def list_tools(
+    context: ServerRequestContext, params: PaginatedRequestParams | None
+) -> ListToolsResult:
+    """Describe the tools to the assistant."""
+    return ListToolsResult(
+        tools=[
+            Tool(
+                name=shop_tool.name,
+                description=shop_tool.description,
+                input_schema=shop_tool.input_schema,
+                annotations=shop_tool.annotations,
+            )
+            for shop_tool in SERVED_TOOLS.values()
+        ]
+    )
+
+
+async def call_tool(
+    context: ServerRequestContext, params: CallToolRequestParams
+) -> CallToolResult:
+    """Run one tool, or tell the assistant what is wrong with its call.
+
+    The MCP server checks nothing on its own, so the name and the input are
+    checked here. Each call opens the database and closes it again: a server
+    runs for as long as the assistant is open, and a connection that stays
+    open after reading would keep the rest of Helpdeskly from writing.
+    """
+    shop_tool = SERVED_TOOLS.get(params.name)
+    if shop_tool is None:
+        raise MCPError(INVALID_PARAMS, f"Unknown tool: {params.name}")
+    args = params.arguments or {}
+    errors = Draft202012Validator(shop_tool.input_schema).iter_errors(args)
+    if messages := [error.message for error in errors]:
+        return error_result(f"Input validation error: {'; '.join(messages)}")
+    with closing(storage.connect()) as conn:
+        result = answer_tool_call(Shop(conn, NoPayments()), shop_tool, args)
+    return CallToolResult.model_validate(result, by_name=True)
+
+
+def error_result(message: str) -> CallToolResult:
+    """An error the assistant can read and correct."""
+    return CallToolResult(
+        content=[TextContent(type="text", text=message)], is_error=True
+    )
+
+
+def mcp_server() -> Server:
+    """The MCP server, ready to run over any transport."""
+    return Server(
+        "helpdeskly",
+        title="Helpdeskly",
+        version=version("helpdeskly"),
+        instructions=INSTRUCTIONS,
+        on_list_tools=list_tools,
+        on_call_tool=call_tool,
+    )
+
+
+async def serve() -> None:
+    """Serve one assistant over the standard input and output until it leaves."""
+    server = mcp_server()
+    async with stdio_server() as (read_stream, write_stream):
+        await server.run(
+            read_stream, write_stream, server.create_initialization_options()
+        )

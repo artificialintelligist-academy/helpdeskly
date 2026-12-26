@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and gives back the money of a cancelled order through Stripe.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude five tools: look up an order, track its parcel, check whether it can still be returned, send it to another address and refund a cancelled order. The first three only read and run on their own; changing the address changes the order, so the customer confirms it first; the refund happens in Stripe, only for a cancelled order, and Stripe can hold it for a person of the team to approve. No conversation can try more than three email addresses. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, summarizes it when it grows long, and keeps it for 30 days, so the customer can come back to it another day. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude five tools: look up an order, track its parcel, check whether it can still be returned, send it to another address and refund a cancelled order. The first three only read and run on their own; changing the address changes the order, so the customer confirms it first; the refund happens in Stripe, only for a cancelled order, and Stripe can hold it for a person of the team to approve. No conversation can try more than three email addresses. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, summarizes it when it grows long, and keeps it for 30 days, so the customer can come back to it another day. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. The shop's team can look up orders from the assistant they already use, through an MCP server that only reads. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
 
 ## Run it
 
@@ -281,6 +281,44 @@ uv run --env-file .env helpdeskly ask "You cancelled my order 1045. Can I have m
 ```
 
 The refund appears in the Stripe Dashboard, in the sandbox's payments.
+
+## Using the shop's lookups from another assistant
+
+The shop's team can also look up orders from an assistant they already use, such as Claude Desktop or Claude Code. `helpdeskly mcp` serves the shop's lookups over the [Model Context Protocol](https://modelcontextprotocol.io) (MCP), the open standard that connects assistants to tools. The assistant brings its own model, so this command needs no key.
+
+It serves four tools, and all of them only read:
+
+| Tool | What it does |
+| --- | --- |
+| `find_order` | describes an order |
+| `track_shipment` | says where its parcel is |
+| `check_return` | says whether it can still be returned today |
+| `read_returns_policy` | gives the shop's returns policy, which Helpdeskly's own agent gets with every conversation |
+
+Changing an address and refunding an order are not served. The customer's confirmation and the limit of email addresses are part of Helpdeskly's own agent, so another assistant would skip them.
+
+The assistant starts the command itself and talks to it over its standard input and output, so nothing listens on the network and only that assistant can use it. The command must run on the computer that holds the shop's database. It opens the database for each call and closes it again: a connection left open after reading would stop the rest of Helpdeskly from saving anything.
+
+To add it to Claude Code, run this in the folder of this repository:
+
+```bash
+claude mcp add --scope user --transport stdio helpdeskly -- "$(which uv)" run --directory "$PWD" helpdeskly mcp
+```
+
+To add it to Claude Desktop, open **Settings > Developer > Edit Config**, add the server with the full paths of `uv` (`which uv` prints it) and of this repository, and restart Claude Desktop:
+
+```json
+{
+  "mcpServers": {
+    "helpdeskly": {
+      "command": "/opt/homebrew/bin/uv",
+      "args": ["run", "--directory", "/Users/carolina/helpdeskly", "helpdeskly", "mcp"]
+    }
+  }
+}
+```
+
+Then ask it, for example, "Where is order 1042? The customer's email is lucia.martin@example.com". What the tools return, customers' data included, goes to the model of that assistant.
 
 ## When the API fails
 
