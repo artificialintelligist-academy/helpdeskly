@@ -76,7 +76,7 @@ Claude Code comes with tools of its own, which read and write files, run command
 - Claude Code loads no settings, no `CLAUDE.md` and no plugins, and it works in an empty folder, `claude-work`, next to the database;
 - it keeps its own files in a new folder for each conversation, never in `~/.claude`, so it never sees the sign-in or the claude.ai connectors of a Claude Code installed on the same computer. That folder holds the transcript of the conversation while it lasts, and it is deleted when the conversation ends;
 - it sends the customer's messages to no request but the replies. Without that, Claude Code would also ask another model for a title for each conversation;
-- it does not get the Stripe keys. The process of Claude Code inherits every variable of Helpdeskly, so Helpdeskly empties those two for it. This keeps the keys away from a program that has no use for them, but it is not a wall: a program of the same user can still read them from Helpdeskly's own process.
+- it does not get the Stripe keys. The process of Claude Code inherits every variable of Helpdeskly, so Helpdeskly empties those two for it. This keeps the keys away from a program that has no use for them, but it is not a wall: a program of the same user can still read them from Helpdeskly's own process. In [the sandbox](#running-it-in-a-sandbox) the keys are not there to be read.
 
 All of this decides which tools Claude has. It does not limit what the Claude Code program itself could reach if something went wrong in it, because it runs as you, on your computer. For that, see [Running it in a sandbox](#running-it-in-a-sandbox).
 
@@ -372,7 +372,7 @@ Run straight on your computer, Helpdeskly and the Claude Code it starts are prog
 ```bash
 docker compose build
 docker compose run --rm helpdeskly seed
-docker compose run --rm -e STRIPE_CHECKOUT_KEY helpdeskly pay-test-orders
+docker compose run --rm checkout
 docker compose run --rm helpdeskly ask "Where is my order 1042? My email is lucia.martin@example.com"
 ```
 
@@ -382,17 +382,21 @@ Every command of Helpdeskly works the same way after `docker compose run --rm he
 docker compose run --rm -v "$PWD/invoice-1042.pdf:/files/invoice-1042.pdf:ro" helpdeskly ask "Where is my order? My invoice is attached." --attach /files/invoice-1042.pdf
 ```
 
-[`compose.yaml`](compose.yaml) starts two containers:
+[`compose.yaml`](compose.yaml) has three containers:
 
-- **`helpdeskly`** sees none of your files. It does not run as root and has none of root's powers, its disk is read-only, and its memory and its processes have a limit. It writes only in `/data`, a volume with a database of its own, apart from the one in `~/.helpdeskly`, and in `/tmp`, which is gone when it ends and from where no program can run. Of the keys in `.env` it gets the two it needs, and the checkout's key only when a command is given it with `-e`, as `pay-test-orders` is.
-- **`proxy`** is its only way out. The network of `helpdeskly` has no exit to the internet, so every connection goes through [Squid](https://www.squid-cache.org/), which lets through only `api.anthropic.com` and `api.stripe.com`, the two names in [`sandbox/squid.conf`](sandbox/squid.conf). `docker compose logs proxy` lists every connection, also the refused ones.
+- **`helpdeskly`** sees none of your files. It does not run as root and has none of root's powers, its disk is read-only, and its memory and its processes have a limit. It writes only in `/data`, a volume with a database of its own, apart from the one in `~/.helpdeskly`, and in `/tmp`, which is gone when it ends and from where no program can run. It gets no key: where the keys go, it has the text `kept-in-the-gateway`, which is also what `doctor` finds there.
+- **`gateway`** is its only way out, and it keeps the keys of Anthropic and Stripe. The network of `helpdeskly` has no exit to the internet, so it calls Claude and Stripe through [nginx](https://nginx.org/), which puts the real key in each request and sends it on, encrypted. This is the pattern Anthropic [recommends](https://code.claude.com/docs/en/agent-sdk/secure-deployment#the-proxy-pattern): a program that goes wrong in the sandbox has no key to steal. [`sandbox/gateway.conf`](sandbox/gateway.conf) lists the few requests that Helpdeskly makes, and any other one gets a 403, also when the key would allow it, such as listing the payments of every customer. `docker compose logs gateway` lists every request, also the refused ones.
+- **`checkout`** pays for the test orders and ends. It stands for the shop's checkout, another program with a key of its own, so it calls Stripe directly, and only it gets that key. Claude does not run in it.
 
-To stop the proxy, run `docker compose down`. Adding `--volumes` also deletes the sandbox's database.
+To change a key, for example because it may have leaked, [rotate it](https://docs.stripe.com/keys#rolling-keys) in Stripe's Dashboard or create another one in the Claude Console, paste the new one in `.env` and run `docker compose up --detach gateway`. Nothing else has the keys. In Stripe the old one can go on working for up to 7 days, which gives time to change it without a cut.
+
+To stop the gateway, run `docker compose down`. Adding `--volumes` also deletes the sandbox's database.
 
 What the sandbox does not do:
 
-- it does not protect what is inside it: Helpdeskly needs the orders and its two keys to work, so they are in there with Claude Code;
-- the proxy sees the name of the site and not what is sent, because the connection is encrypted, so data could still go to the two services it allows;
+- it does not protect the orders: Helpdeskly needs them to work, so they are in there with Claude Code;
+- the gateway does not know the shop's rules. A program that goes wrong in the sandbox cannot take the key away, but while it runs there it can still ask the gateway for a refund, or send data to Claude. What stops a large refund is Stripe's [approval rule](#when-a-person-approves-a-refund);
+- it does not hide the keys from you or from whoever controls Docker on this computer: they are in `.env` and in the gateway. On a server they belong in the platform's secrets vault;
 - containers share the kernel of the computer that runs them, or of Docker Desktop's virtual machine on a Mac. Code nobody trusts deserves a stronger wall, such as [gVisor](https://gvisor.dev/docs/) or a virtual machine of its own. Claude runs no code here.
 
 ## When the API fails
@@ -520,7 +524,7 @@ How this repository is set up:
 1. In the Claude Console, the workspace `helpdeskly-ci` has a monthly spend limit.
 2. In the Console's workload identity settings, a GitHub Actions rule for that workspace accepts only tokens with the subject `repo:artificialintelligist-academy@357960447/helpdeskly@1494184563:pull_request`, the audience `https://api.anthropic.com`, and this repository, its owner and the owner's numeric id as claims. GitHub puts the numeric ids of the owner and of the repository in the subject, so a new repository that took the same name would not match.
 3. The repository variables `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID` and `ANTHROPIC_SERVICE_ACCOUNT_ID` hold the ids the Console gave, and the action writes them into the profile. They name the rule and are not secrets.
-4. The ruleset of `main` requires the checks `Tests` and `Golden set`.
+4. The ruleset of `main` requires the checks `Tests`, `Sandbox` and `Golden set`.
 
 ### Notes
 
