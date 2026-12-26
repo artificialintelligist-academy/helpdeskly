@@ -43,7 +43,11 @@ from helpdeskly.client import (
     Effort,
 )
 from helpdeskly.guards import email_guard
-from helpdeskly.payments import Payments
+from helpdeskly.payments import (
+    CHECKOUT_KEY_VARIABLE,
+    STRIPE_KEY_VARIABLE,
+    Payments,
+)
 from helpdeskly.policy import returns_policy_document
 from helpdeskly.pricing import charge, cost_of_models
 from helpdeskly.tools import (
@@ -127,6 +131,10 @@ AGENT_ENVIRONMENT = {
     "DISABLE_AUTO_COMPACT": "1",
     "CLAUDE_CODE_MAX_RETRIES": str(MAX_RETRIES),
     "API_TIMEOUT_MS": str(TIMEOUT_SECONDS * 1000),
+    # Claude Code gets every variable of Helpdeskly, and the SDK cannot take one
+    # away, so the keys it has no use for reach it empty.
+    STRIPE_KEY_VARIABLE: "",
+    CHECKOUT_KEY_VARIABLE: "",
 }
 API_ERRORS = {
     "authentication_failed": (

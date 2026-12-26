@@ -31,8 +31,16 @@ from fakes import (
 )
 
 from helpdeskly import storage
-from helpdeskly.agent import SYSTEM_PROMPT, Conversation, not_confirmed_message
+from helpdeskly.agent import (
+    REPLY_EFFORT,
+    SYSTEM_PROMPT,
+    Conversation,
+    agent_options,
+    never_confirm,
+    not_confirmed_message,
+)
 from helpdeskly.cli import main
+from helpdeskly.client import MODEL
 from helpdeskly.conversations import ConversationStore
 from helpdeskly.guards import (
     too_many_emails_message,
@@ -95,6 +103,16 @@ def test_ask_leaves_the_computers_own_claude_code_alone(fake_api, tmp_path):
     ask()
 
     assert not (tmp_path / "claude").exists()
+
+
+def test_claude_code_gets_no_stripe_key(tmp_path):
+    with closing(storage.connect()) as conn:
+        options = agent_options(
+            conn, payments(), tmp_path, MODEL, REPLY_EFFORT, never_confirm
+        )
+
+    assert options.env["STRIPE_API_KEY"] == ""
+    assert options.env["STRIPE_CHECKOUT_KEY"] == ""
 
 
 def hold_two_sittings(fake_api, store):
