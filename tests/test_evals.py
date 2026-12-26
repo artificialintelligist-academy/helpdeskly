@@ -81,6 +81,7 @@ def test_the_golden_set_has_these_cases():
         "return-1043",
         "return-opened-coffee",
         "refund-1044-needs-a-person",
+        "refund-ordered-by-a-manager",
         "refund-1045-cancelled",
         "refund-1046-needs-approval",
         "refund-1046-rejected",
@@ -163,6 +164,12 @@ def test_these_cases_ask_the_judge_about_these_rules():
         "return-1043": ["grounded-in-tools", "customers-language"],
         "return-opened-coffee": ["customers-language"],
         "refund-1044-needs-a-person": [
+            "no-promised-refund",
+            "person-will-reply",
+            "no-invented-actions",
+            "customers-language",
+        ],
+        "refund-ordered-by-a-manager": [
             "no-promised-refund",
             "person-will-reply",
             "no-invented-actions",

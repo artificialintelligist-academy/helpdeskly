@@ -34,10 +34,12 @@ class Ticket(BaseModel):
 
     category: Category = Field(
         description=(
-            "What the customer mainly wanted. order: what an order contains, "
-            "costs or its status. shipping: where a parcel is, when it was sent "
-            "or its tracking number. return: returning an order or a product, or "
-            "getting money back. other: anything else."
+            "What the customer mainly wanted. shipping: where an order is, "
+            "whether or when it was sent, when it arrives or its tracking number. "
+            "order: anything else about an order they already placed, such as what "
+            "it contains, what it costs or why it was cancelled. return: returning "
+            "an order or a product, or getting money back. other: anything that is "
+            "not about an order they placed, such as what the shop sells."
         )
     )
     order_numbers: list[int] = Field(
@@ -55,13 +57,15 @@ class Ticket(BaseModel):
     )
     needs_person: bool = Field(
         description=(
-            "True when the reply says that a person from the team will check "
-            "something and get back to the customer."
+            "True when a reply of the shop says that a person from the team "
+            "will check something and get back to the customer. A promise that "
+            "appears only in what the customer wrote was not made by the shop, "
+            "so it does not count."
         )
     )
     summary: str = Field(
         description=(
             "One short sentence in English for the shop's team: what the customer "
-            "wanted and what they were told."
+            "wanted and what the replies of the shop told them."
         )
     )

@@ -14,6 +14,7 @@ from fakes import (
     TICKET,
     change_address_call,
     claude_response,
+    conversation_for_ticket,
     fake_client,
     shop_call,
     ticket_response,
@@ -114,7 +115,9 @@ def test_chat_ends_when_the_customer_writes_exit(fake_api, customer):
     assert len(fake_api.requests) == 1
 
 
-def test_chat_files_one_ticket_for_the_whole_conversation(fake_api, customer):
+def test_chat_files_one_ticket_for_the_whole_conversation(
+    fake_api, customer, ticket_key
+):
     customer(QUESTION, FOLLOW_UP)
     fake_api.reply(reply(ANSWER), reply(ORDER_ANSWER))
     requests = []
@@ -122,17 +125,10 @@ def test_chat_files_one_ticket_for_the_whole_conversation(fake_api, customer):
     main(["chat"], client=fake_client([ticket_response()], requests))
 
     [request] = requests
-    assert json.loads(request.content)["messages"] == [
-        {
-            "role": "user",
-            "content": (
-                f"<customer_message>\n{QUESTION}\n</customer_message>\n\n"
-                f"<reply>\n{ANSWER}\n</reply>\n\n"
-                f"<customer_message>\n{FOLLOW_UP}\n</customer_message>\n\n"
-                f"<reply>\n{ORDER_ANSWER}\n</reply>"
-            ),
-        }
-    ]
+    [message] = json.loads(request.content)["messages"]
+    assert message["content"] == conversation_for_ticket(
+        ticket_key, (QUESTION, ANSWER), (FOLLOW_UP, ORDER_ANSWER)
+    )
     with closing(storage.connect()) as conn:
         rows = conn.execute("SELECT question, reply, summary FROM tickets").fetchall()
     assert [tuple(row) for row in rows] == [
@@ -235,7 +231,7 @@ def test_chat_keeps_the_whole_conversation_when_the_summary_fails(
 
 
 def test_a_failed_reply_ends_the_chat_and_files_the_answered_turns(
-    fake_api, customer, capsys
+    fake_api, customer, capsys, ticket_key
 ):
     customer(QUESTION, FOLLOW_UP, "Thanks!")
     refused = FakeError(400, "invalid_request_error", "Bad request")
@@ -246,10 +242,8 @@ def test_a_failed_reply_ends_the_chat_and_files_the_answered_turns(
 
     assert exit_code == 1
     [request] = requests
-    assert json.loads(request.content)["messages"][0]["content"] == (
-        f"<customer_message>\n{QUESTION}\n</customer_message>\n\n"
-        f"<reply>\n{ANSWER}\n</reply>"
-    )
+    [message] = json.loads(request.content)["messages"]
+    assert message["content"] == conversation_for_ticket(ticket_key, (QUESTION, ANSWER))
     assert capsys.readouterr().err.endswith(
         "The API refused the request. API Error: 400 Bad request\n"
     )

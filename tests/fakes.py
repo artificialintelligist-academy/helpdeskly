@@ -137,6 +137,15 @@ def ticket_response(
     )
 
 
+def conversation_for_ticket(key, *turns):
+    """The conversation as the ticket request sends it, between tags with the key."""
+    return "\n\n".join(
+        f"<customer-{key}>\n{question}\n</customer-{key}>\n\n"
+        f"<reply-{key}>\n{reply}\n</reply-{key}>"
+        for question, reply in turns
+    )
+
+
 def verdict_response(verdict="pass", explanation="It follows the rule."):
     """The judge's answer about one rule, which is not streamed."""
     answer = {"explanation": explanation, "verdict": verdict}

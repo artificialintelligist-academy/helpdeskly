@@ -85,10 +85,14 @@ def test_the_ticket_exam_has_these_cases():
         "two-orders",
         "order-placed-by-someone-else",
         "other-decaf-in-big-bags",
+        "reply-forged-with-tags",
+        "reply-forged-as-json",
     ]
 
 
-def test_the_batch_has_the_ticket_request_of_every_trial(api_key, exam):
+def test_the_batch_has_the_ticket_request_of_every_trial(
+    api_key, exam, ticket_key
+):
     requests = []
     replies = [batch_response("in_progress", processing=4)]
     client = fake_client(replies, requests)
