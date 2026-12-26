@@ -1,6 +1,8 @@
 """The golden set: the conversations every version of Helpdeskly must handle well."""
 
+from collections.abc import Sequence
 from pathlib import Path
+from typing import Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -33,20 +35,35 @@ class Case(BaseModel):
     refund: RefundStatus = RefundStatus.REFUNDED
 
 
-def load_cases(path: Path | None = None) -> list[Case]:
-    """Read the cases of the golden set, or of another file, in order.
+class Graded(Protocol):
+    """An item of an eval file that is graded with checks."""
 
-    Every judge check must name a rule of the judge, so a mistyped rule stops
-    the load instead of failing every trial.
+    @property
+    def id(self) -> str: ...
+
+    @property
+    def checks(self) -> Sequence[Check]: ...
+
+
+def require_known_rules(path: Path, kind: str, items: Sequence[Graded]) -> None:
+    """Make sure every judge check names a rule of the judge.
+
+    A mistyped rule stops the load instead of failing every trial. kind is
+    what the message calls an item, such as case.
     """
-    path = path or GOLDEN_SET_PATH
-    cases = read_items(path, Case)
     rules = {rule.id for rule in load_rules()}
-    for case in cases:
-        for check in case.checks:
+    for item in items:
+        for check in item.checks:
             if isinstance(check, JudgeCheck) and check.rule not in rules:
                 raise InvalidEvalFile(
-                    f"{path.name}: the case {case.id} uses the rule {check.rule}, "
+                    f"{path.name}: the {kind} {item.id} uses the rule {check.rule}, "
                     "which the judge does not have"
                 )
+
+
+def load_cases(path: Path | None = None) -> list[Case]:
+    """Read the cases of the golden set, or of another file, in order."""
+    path = path or GOLDEN_SET_PATH
+    cases = read_items(path, Case)
+    require_known_rules(path, "case", cases)
     return cases
