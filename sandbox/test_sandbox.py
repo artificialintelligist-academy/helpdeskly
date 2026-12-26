@@ -18,10 +18,12 @@ KEYS = {
     "STRIPE_API_KEY": "made-up-stripe-key",
     "STRIPE_CHECKOUT_KEY": "made-up-checkout-key",
 }
-OPEN_URL = """
+CALL = """
 import sys, urllib.error, urllib.request
+method, url = sys.argv[1:]
 try:
-    print(urllib.request.urlopen(sys.argv[1], timeout=20).status)
+    request = urllib.request.Request(url, method=method)
+    print(urllib.request.urlopen(request, timeout=20).status)
 except urllib.error.HTTPError as error:
     print(error.code)
 except OSError as error:
@@ -41,9 +43,9 @@ def compose(*args):
 
 @pytest.fixture(scope="module", autouse=True)
 def sandbox():
-    """Build the image and start the proxy once, and leave nothing behind."""
+    """Build the image and start the gateway once, and leave nothing behind."""
     try:
-        for step in (["build"], ["up", "--detach", "--wait", "proxy"]):
+        for step in (["build"], ["up", "--detach", "--wait", "gateway"]):
             result = compose(*step)
             assert result.returncode == 0, result.stderr
         yield
@@ -79,29 +81,76 @@ def test_it_writes_only_its_data_and_temporary_files():
     assert in_sandbox(code) == "/data /tmp"
 
 
-def test_it_gets_only_the_keys_it_needs():
-    code = "import os; print(*sorted(name for name in os.environ if 'KEY' in name))"
+def test_no_program_in_it_can_read_a_key():
+    code = (
+        "import os; print(*sorted(f'{name}={value}' "
+        "for name, value in os.environ.items() if 'KEY' in name))"
+    )
 
-    assert in_sandbox(code) == "ANTHROPIC_API_KEY STRIPE_API_KEY"
+    assert in_sandbox(code) == (
+        "ANTHROPIC_API_KEY=kept-in-the-gateway STRIPE_API_KEY=kept-in-the-gateway"
+    )
+
+
+def test_the_gateway_adds_the_key_of_anthropic():
+    code = """
+import json, urllib.error, urllib.request
+try:
+    urllib.request.urlopen("http://gateway:8080/v1/messages", data=b"{}", timeout=20)
+except urllib.error.HTTPError as error:
+    print(json.load(error)["error"]["message"])
+"""
+
+    # The request has no key, but Anthropic got one: the made-up one.
+    assert in_sandbox(code) == "invalid x-api-key"
+
+
+def test_the_gateway_adds_the_key_of_stripe():
+    code = """
+import os, stripe
+from helpdeskly.payments import make_stripe_client
+try:
+    client = make_stripe_client(os.environ["STRIPE_API_KEY"])
+    client.v1.payment_intents.retrieve("pi_1042")
+except stripe.AuthenticationError as error:
+    print(error.user_message)
+"""
+
+    # Stripe shows only the start and the end of the key it got.
+    answer = in_sandbox(code)
+
+    assert answer.startswith("Invalid API Key provided: made")
+    assert answer.endswith("-key")
 
 
 @pytest.mark.parametrize(
-    "url", ["https://api.anthropic.com/v1/models", "https://api.stripe.com/v1/charges"]
+    ("method", "url"),
+    [
+        ("GET", "http://gateway:8080/v1/models"),
+        ("GET", "http://gateway:8080/v1/files"),
+        ("GET", "http://gateway:8080/v1/files/file_1042"),
+        ("GET", "http://gateway:8081/v1/payment_intents"),
+        ("POST", "http://gateway:8081/v1/payment_intents/pi_1042"),
+        ("GET", "http://gateway:8081/v1/refunds"),
+        ("GET", "http://gateway:8081/v1/refunds/../charges"),
+        ("POST", "http://gateway:8081/v2/core/approval_requests/apreq_1042/cancel"),
+    ],
 )
-def test_it_reaches_the_services_it_calls(url):
-    # Without a key, the service itself answers 401.
-    assert in_sandbox(OPEN_URL, url) == "401"
+def test_the_gateway_refuses_what_helpdeskly_never_asks_for(method, url):
+    assert in_sandbox(CALL, method, url) == "403"
 
 
-def test_the_proxy_refuses_any_other_site():
-    answer = in_sandbox(OPEN_URL, "https://example.com")
-
-    assert "Tunnel connection failed: 403 Forbidden" in answer
-
-
-def test_nothing_gets_out_without_the_proxy():
-    code = f"import os; del os.environ['HTTPS_PROXY']\n{OPEN_URL}"
-
-    answer = in_sandbox(code, "https://1.1.1.1")
+def test_nothing_gets_out_without_the_gateway():
+    answer = in_sandbox(CALL, "GET", "https://1.1.1.1")
 
     assert "Network is unreachable" in answer
+
+
+def test_the_checkout_pays_with_its_own_key():
+    compose("run", "--rm", "-T", "helpdeskly", "seed")
+
+    result = compose("run", "--rm", "-T", "checkout")
+
+    assert result.returncode == 1
+    assert "Stripe could not pay order 1042: " in result.stderr
+    assert "Invalid API Key provided: made" in result.stderr

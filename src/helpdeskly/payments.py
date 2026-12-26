@@ -1,6 +1,7 @@
 """The shop's payments, which live in Stripe: paying for an order and refunding it."""
 
 import logging
+import os
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
@@ -15,6 +16,9 @@ STRIPE_KEY_VARIABLE = "STRIPE_API_KEY"
 # The key of the shop's checkout, which takes the payments. Only the command
 # that pays for the test orders uses it.
 CHECKOUT_KEY_VARIABLE = "STRIPE_CHECKOUT_KEY"
+# Where Stripe's API is, when it is not called directly: in the sandbox, a
+# gateway that adds the key.
+STRIPE_URL_VARIABLE = "HELPDESKLY_STRIPE_URL"
 CURRENCY = "eur"
 # Stripe's card for tests that is always accepted.
 TEST_CARD = "pm_card_visa"
@@ -73,7 +77,12 @@ class Payments(Protocol):
 
 def make_stripe_client(api_key: str) -> stripe.StripeClient:
     """A Stripe client that retries the requests that fail on the way."""
-    return stripe.StripeClient(api_key, max_network_retries=MAX_NETWORK_RETRIES)
+    url = os.environ.get(STRIPE_URL_VARIABLE)
+    return stripe.StripeClient(
+        api_key,
+        max_network_retries=MAX_NETWORK_RETRIES,
+        base_addresses={"api": url} if url else None,
+    )
 
 
 class StripePayments:

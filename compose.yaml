@@ -1,21 +1,22 @@
-# Helpdeskly in a sandbox: it cannot see this computer's disk, and it can only
-# talk to Anthropic and Stripe, through the proxy.
+# Helpdeskly in a sandbox: it cannot see this computer's disk, it can only talk
+# to Anthropic and Stripe, through the gateway, and it never gets their keys.
 name: helpdeskly
 
 services:
-  helpdeskly:
+  helpdeskly: &helpdeskly
     build: .
     image: helpdeskly
     environment:
-      # Compose takes the keys from .env. The checkout's key is not among them.
-      ANTHROPIC_API_KEY:
-      STRIPE_API_KEY:
-      HTTPS_PROXY: http://proxy:3128
+      # The gateway puts the real keys in their place.
+      ANTHROPIC_API_KEY: kept-in-the-gateway
+      STRIPE_API_KEY: kept-in-the-gateway
+      ANTHROPIC_BASE_URL: http://gateway:8080
+      HELPDESKLY_STRIPE_URL: http://gateway:8081
     volumes:
       - data:/data
     networks: [inside]
     depends_on:
-      proxy:
+      gateway:
         condition: service_healthy
     read_only: true
     tmpfs:
@@ -25,21 +26,42 @@ services:
     pids_limit: 200
     mem_limit: 2g
 
-  proxy:
-    image: ubuntu/squid:7.2-26.04_stable@sha256:70dc38bde1704c88ec1d8c1e05a915f88ea0530236468b53b19942aafa264698
-    command: ["--verbose"]
+  gateway:
+    image: nginx:1.30.9-alpine-slim@sha256:2192246648c6f5e77d39051cc572201eca0eb006a4bad0347eeab4768415b682
+    user: nginx
+    environment:
+      # Compose takes the keys from .env, and stops when one is missing.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:?paste it in .env}
+      STRIPE_API_KEY: ${STRIPE_API_KEY:?paste it in .env}
     volumes:
-      - ./sandbox/squid.conf:/etc/squid/squid.conf:ro
+      - ./sandbox/gateway.conf:/etc/nginx/templates/default.conf.template:ro
     networks: [inside, outside]
     healthcheck:
-      test: ["CMD", "squid-gnutls", "-k", "check"]
+      test: ["CMD", "nc", "-z", "127.0.0.1", "8081"]
       interval: 2s
       retries: 15
+    read_only: true
+    tmpfs:
+      - /etc/nginx/conf.d:mode=1777
+      - /var/cache/nginx:mode=1777
+      - /run:mode=1777
+      - /tmp:mode=1777
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
 
+  # The shop's checkout, a program of its own with its own key. Claude does
+  # not run in it, so it calls Stripe directly.
+  checkout:
+    <<: *helpdeskly
+    profiles: [checkout]
+    command: [pay-test-orders]
+    environment:
+      STRIPE_CHECKOUT_KEY:
+    networks: [outside]
+    depends_on: []
+
 networks:
-  # Internal: nothing in it has a way out, except the proxy.
+  # Internal: nothing in it has a way out, except the gateway.
   inside:
     internal: true
   outside:
