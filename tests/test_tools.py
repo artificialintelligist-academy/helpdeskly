@@ -237,6 +237,23 @@ def test_refund_order_refunds_a_cancelled_order():
     ]
 
 
+def test_refund_order_remembers_the_approval_request_and_says_it_was_rejected():
+    main(["seed"])
+    stripe = FakeStripe()
+    stripe.approval_required = True
+
+    with closing(storage.connect()) as conn:
+        shop = paid_shop(conn, stripe)
+        first = refund_order(shop, 1046, "lucia.martin@example.com")
+        stripe.review("apreq_test_1", "rejected")
+        second = refund_order(shop, 1046, "lucia.martin@example.com")
+
+    assert [json.loads(result)["refund"] for result in (first, second)] == [
+        {"status": "pending_approval", "amount": "299.00 EUR"},
+        {"status": "rejected", "amount": "299.00 EUR"},
+    ]
+
+
 def test_refund_order_refunds_nothing_when_the_order_is_not_cancelled():
     main(["seed"])
     stripe = FakeStripe()

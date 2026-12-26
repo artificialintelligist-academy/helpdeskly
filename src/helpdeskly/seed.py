@@ -54,6 +54,14 @@ TEST_ORDERS = (
         delivery_address=MARCO_ADDRESS,
         lines=(OrderLine("Decaf coffee beans 250 g", 1, 950),),
     ),
+    Order(
+        number=1046,
+        email="lucia.martin@example.com",
+        placed_on=date(2026, 12, 3),
+        status=OrderStatus.CANCELLED,
+        delivery_address=LUCIA_ADDRESS,
+        lines=(OrderLine("Espresso machine", 1, 29900),),
+    ),
 )
 
 

@@ -11,9 +11,9 @@ def test_seed_adds_the_test_orders(database, capsys):
     exit_code = main(["seed"])
 
     assert exit_code == 0
-    assert capsys.readouterr().out == f"Added 4 test orders to {database}.\n"
+    assert capsys.readouterr().out == f"Added 5 test orders to {database}.\n"
     with closing(storage.connect()) as conn:
-        assert storage.count_orders(conn) == 4
+        assert storage.count_orders(conn) == 5
 
 
 def test_seed_does_nothing_when_there_are_orders(database, capsys):
@@ -27,7 +27,7 @@ def test_seed_does_nothing_when_there_are_orders(database, capsys):
         f"{database} already has orders, nothing to add.\n"
     )
     with closing(storage.connect()) as conn:
-        assert storage.count_orders(conn) == 4
+        assert storage.count_orders(conn) == 5
 
 
 def test_get_order_returns_its_lines_in_order_and_its_total():

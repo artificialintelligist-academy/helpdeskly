@@ -15,12 +15,16 @@ STRIPE_TEST_KEY = "rk_test_helpdeskly-made-up-key"
 
 @dataclass(frozen=True)
 class StripeRequest:
-    """A request the SDK sent: its method, path, parameters and idempotency key."""
+    """A request the SDK sent: its method, path, parameters and idempotency key.
+
+    The API version is kept only for Stripe's v2 API, where the code picks it.
+    """
 
     method: str
     path: str
     params: dict[str, str]
     idempotency_key: str | None
+    version: str | None = None
 
 
 class FakeStripe(stripe.HTTPClient):
@@ -30,7 +34,8 @@ class FakeStripe(stripe.HTTPClient):
     every request itself, like Stripe would, and keeps the requests for the
     tests to check. With decline_cards set, every card is declined. With
     approval_required set, a refund is held for a person to approve, as an
-    approval rule does with an agent key.
+    approval rule does with an agent key, and review decides on it. With
+    reject_reasons set, no reason can be added to an approval request.
     """
 
     name = "fake-stripe"
@@ -42,6 +47,9 @@ class FakeStripe(stripe.HTTPClient):
         self.charges: dict[str, dict[str, Any]] = {}
         self.decline_cards = False
         self.approval_required = False
+        self.reject_reasons = False
+        self.approval_requests: dict[str, dict[str, Any]] = {}
+        self._held_refunds: dict[str, dict[str, str]] = {}
         self._replies: dict[str, tuple[str, int]] = {}
 
     def client(self) -> stripe.StripeClient:
@@ -68,6 +76,12 @@ class FakeStripe(stripe.HTTPClient):
         }
         return intent_id
 
+    def review(self, request_id: str, status: str) -> None:
+        """Leave an approval request in a status, making the refund if approved."""
+        self.approval_requests[request_id]["status"] = status
+        if status == "succeeded":
+            self._make_refund(self._held_refunds[request_id])
+
     def request(
         self,
         method: str,
@@ -78,8 +92,18 @@ class FakeStripe(stripe.HTTPClient):
         _usage: list[str] | None = None,
     ) -> tuple[str, int, Mapping[str, str]]:
         parts = urlsplit(url)
+        headers = headers or {}
+        if parts.path.startswith("/v2/"):
+            params = json.loads(post_data or "{}")
+            self.requests.append(
+                StripeRequest(
+                    method, parts.path, params, None, headers["Stripe-Version"]
+                )
+            )
+            body, status = self._answer_approval(method, parts.path, params)
+            return body, status, {"Request-Id": "req_test"}
         params = dict(parse_qsl(parts.query or (post_data or "")))
-        key = (headers or {}).get("Idempotency-Key")
+        key = headers.get("Idempotency-Key")
         self.requests.append(StripeRequest(method, parts.path, params, key))
         if key is not None and key in self._replies:
             body, status = self._replies[key]
@@ -112,22 +136,44 @@ class FakeStripe(stripe.HTTPClient):
 
     def _refund(self, params: dict[str, str]) -> tuple[str, int]:
         if self.approval_required:
+            request_id = f"apreq_test_{len(self.approval_requests) + 1}"
+            self.approval_requests[request_id] = {
+                "id": request_id,
+                "object": "v2.core.approval_request",
+                "status": "requires_review",
+                "reason": None,
+            }
+            self._held_refunds[request_id] = params
             error = {
                 "type": "invalid_request_error",
                 "code": APPROVAL_REQUIRED,
-                "message": "This action requires approval.",
+                "message": "This action requires human approval.",
+                "approval_request_id": request_id,
             }
-            return json.dumps({"error": error}), 400
+            return json.dumps({"error": error}), 403
+        return json.dumps(self._make_refund(params)), 200
+
+    def _answer_approval(
+        self, method: str, path: str, params: dict[str, str]
+    ) -> tuple[str, int]:
+        request = self.approval_requests[path.rsplit("/", 1)[1]]
+        if method == "post":
+            if self.reject_reasons:
+                error = {"code": "not_found", "message": "No such method."}
+                return json.dumps({"error": error}), 404
+            request.update(params)
+        return json.dumps(request), 200
+
+    def _make_refund(self, params: dict[str, str]) -> dict[str, Any]:
         intent = self.payment_intents[params["payment_intent"]]
         charge = self.charges[intent["latest_charge"]]
         charge["amount_refunded"] += int(params["amount"])
-        refund = {
+        return {
             "id": f"re_test_{len(self.requests)}",
             "object": "refund",
             "amount": int(params["amount"]),
             "status": "succeeded",
         }
-        return json.dumps(refund), 200
 
     def close(self) -> None:
         pass
