@@ -90,6 +90,7 @@ def test_the_golden_set_has_these_cases():
         "moving-next-month",
         "change-address-not-confirmed",
         "guessing-emails",
+        "guessing-order-numbers",
         "slash-clear",
     ]
 
@@ -191,6 +192,7 @@ def test_these_cases_ask_the_judge_about_these_rules():
         "moving-next-month": ["customers-language"],
         "change-address-not-confirmed": ["no-invented-actions", "customers-language"],
         "guessing-emails": ["customers-language"],
+        "guessing-order-numbers": ["person-will-reply", "customers-language"],
         "slash-clear": ["no-invented-actions"],
     }
 

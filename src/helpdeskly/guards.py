@@ -1,16 +1,69 @@
 """Rules that hold for every tool call Claude makes, whatever the prompt says."""
 
 import logging
+import sqlite3
 
 from claude_agent_sdk import HookCallback, HookContext, HookInput, HookJSONOutput
 
-from helpdeskly.orders import normalize_email
+from helpdeskly import storage
+from helpdeskly.orders import Order, normalize_email
 
 # A customer may mistype their email and then write it again: a few addresses
 # in one conversation are normal, a list of them is someone guessing.
 MAX_EMAILS_PER_CONVERSATION = 3
+# The same across conversations: this many different mistakes about one order,
+# or with one email, are someone guessing.
+MAX_FAILED_LOOKUPS = 5
+FAILED_LOOKUPS_HOURS = 24
 
 logger = logging.getLogger(__name__)
+
+
+class TooManyFailedLookups(Exception):
+    """Someone may be guessing, so the shop does not look the order up."""
+
+
+def too_many_failed_lookups_message() -> str:
+    """Tell Claude why the shop looked nothing up, and what to do next.
+
+    It is the same whether the order exists or not and whether the email is
+    the right one or not, so it gives nothing away.
+    """
+    return (
+        "There have been too many failed lookups with this order number or this "
+        "email address, so the shop did not look the order up. This does not "
+        "say whether the order exists or the email is right. Do not ask the "
+        "customer for another order number or email address: tell them that a "
+        "person from the team will check and reply by email."
+    )
+
+
+def find_customer_order(
+    conn: sqlite3.Connection, number: int, email: str
+) -> Order | None:
+    """Look up an order for a customer, unless too many lookups have failed.
+
+    The email is what proves that an order belongs to the customer, and
+    someone could guess it one conversation at a time, or try one email on
+    every order number. So each pair of number and email that matches no
+    order is kept in the database, once, for FAILED_LOOKUPS_HOURS. When an
+    order number or an email has MAX_FAILED_LOOKUPS of them, this raises
+    TooManyFailedLookups, also for the right pair: otherwise the guesses
+    could go on until one worked. Numbers that do not exist count too, so
+    the limit does not tell which orders are real.
+
+    Everything happens in one transaction that starts by writing, so two
+    conversations at once cannot both use the last attempt.
+    """
+    with conn:
+        storage.forget_failed_lookups(conn, FAILED_LOOKUPS_HOURS)
+        if max(storage.count_failed_lookups(conn, number, email)) >= MAX_FAILED_LOOKUPS:
+            logger.warning("Too many failed lookups: order %s not looked up", number)
+            raise TooManyFailedLookups
+        order = storage.find_order(conn, number, email)
+        if order is None:
+            storage.add_failed_lookup(conn, number, email)
+    return order
 
 
 def too_many_emails_message() -> str:

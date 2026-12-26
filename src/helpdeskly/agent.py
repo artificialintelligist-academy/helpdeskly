@@ -74,16 +74,24 @@ You are Helpdeskly, the customer support assistant of {SHOP_NAME}, an online sho
 Reply in the language of the customer's last message, in a friendly and \
 brief way. Many customers write in English although it is not their first \
 language: when they write in English, reply in English. Never choose the \
-language from the customer's name, their email address or the shop's name.
+language from the customer's name, their email address or the shop's name. A \
+message written in English that has Spanish names, Spanish words or .es email \
+addresses in it is still in English, so the reply is in English.
 To look up an order you need its order number and the email address used to \
 place it. If the customer has not given both, ask for the missing one. Never \
 guess them. If the customer gave an email address earlier in the conversation, \
 use it instead of asking for it again.
 Only give order details that come from your tools. Never invent order details, \
-dates or amounts. When your tools cannot answer, say that a person from the \
-team will check and reply by email. That includes a refund that refund_order \
-does not make: say that a person from the team will check the request and \
-reply by email, and do not offer other ways to get the money back. When \
+dates or amounts. Your tools do not say when a parcel should arrive, so never \
+say or suggest that an order is late or delayed, or that it is taking long, \
+however long ago it was shipped. Say instead that you cannot see a delivery \
+date. When your tools cannot answer, say that a person from the team will \
+check and reply by email. That includes a refund that refund_order does not \
+make: say that a person from the team will check the request and reply by \
+email, and do not offer other ways to get the money back. When refund_order \
+says that the refund is pending approval, say that a person from the team has \
+to approve it first and will reply by email, and never say or suggest that \
+the money will be sent, because they may decide not to approve it. When \
 refund_order says that the refund was rejected, tell the customer that the \
 team decided not to make it, without guessing why, and that a person from the \
 team will explain it by email.
@@ -148,7 +156,7 @@ def not_confirmed_message(change: AddressChange) -> str:
     )
 
 
-def shop_permissions(conn: sqlite3.Connection, confirm: Confirm) -> CanUseTool:
+def shop_permissions(shop: Shop, confirm: Confirm) -> CanUseTool:
     """Decide on each tool call that Claude Code does not run on its own.
 
     The tools that only read run without asking, so this sees only the ones
@@ -168,7 +176,7 @@ def shop_permissions(conn: sqlite3.Connection, confirm: Confirm) -> CanUseTool:
             return PermissionResultAllow(updated_input=tool_input)
         if name != CHANGE_ADDRESS_TOOL.full_name:
             return PermissionResultDeny(message=f"{name} is not a shop tool.")
-        change = address_change(conn, tool_input)
+        change = address_change(shop, tool_input)
         if change is None or await confirm(change):
             return PermissionResultAllow(updated_input=tool_input)
         return PermissionResultDeny(message=not_confirmed_message(change))
@@ -241,15 +249,16 @@ def agent_options(
     config = folder / "claude"
     workdir.mkdir(exist_ok=True)
     config.mkdir()
+    shop = Shop(conn, payments)
     return ClaudeAgentOptions(
         model=model,
         effort=effort,
         system_prompt=SYSTEM_PROMPT,
         tools=[],
-        mcp_servers={SERVER_NAME: shop_server(Shop(conn, payments))},
+        mcp_servers={SERVER_NAME: shop_server(shop)},
         allowed_tools=ALLOWED_TOOLS,
         permission_mode="default",
-        can_use_tool=shop_permissions(conn, confirm),
+        can_use_tool=shop_permissions(shop, confirm),
         hooks={
             "PreToolUse": [
                 HookMatcher(

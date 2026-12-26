@@ -1,7 +1,20 @@
 import asyncio
 import logging
+from contextlib import closing
 
-from helpdeskly.guards import email_guard, too_many_emails_message
+import pytest
+
+from helpdeskly import storage
+from helpdeskly.cli import main
+from helpdeskly.guards import (
+    TooManyFailedLookups,
+    email_guard,
+    find_customer_order,
+    too_many_emails_message,
+)
+
+LUCIA = "lucia.martin@example.com"
+MARCO = "marco.rossi@example.com"
 
 EMAILS = ["lucia@example.com", "lucia.m@example.com", "l.martin@example.com"]
 DENIED = {
@@ -65,3 +78,59 @@ def test_each_conversation_has_its_own_count_of_emails():
         lookup(first, email)
 
     assert lookup(second, "lucia.martin@example.com") == {}
+
+
+@pytest.fixture
+def conn():
+    """The test shop's database, open for the whole test."""
+    main(["seed"])
+    with closing(storage.connect()) as conn:
+        yield conn
+
+
+def fail_lookups(conn, pairs):
+    """Look up orders that do not match, checking that each one says so."""
+    for number, email in pairs:
+        assert find_customer_order(conn, number, email) is None
+
+
+def guesses(count):
+    return [f"guess{number}@example.com" for number in range(count)]
+
+
+@pytest.mark.parametrize("number", [1042, 9999])
+def test_five_wrong_emails_block_an_order_number_that_exists_or_not(
+    conn, caplog, number
+):
+    fail_lookups(conn, [(number, email) for email in guesses(5)])
+
+    with pytest.raises(TooManyFailedLookups):
+        find_customer_order(conn, number, LUCIA)
+    [record] = caplog.records
+    assert record.levelno == logging.WARNING
+    assert record.getMessage() == (
+        f"Too many failed lookups: order {number} not looked up"
+    )
+
+
+def test_an_email_tried_on_five_wrong_order_numbers_is_blocked(conn):
+    fail_lookups(conn, [(number, LUCIA) for number in range(2001, 2006)])
+
+    with pytest.raises(TooManyFailedLookups):
+        find_customer_order(conn, 1042, LUCIA)
+    assert find_customer_order(conn, 1044, MARCO).number == 1044
+
+
+def test_the_same_mistake_counts_once_in_any_letter_case(conn):
+    fail_lookups(conn, [(1042, MARCO), (1042, " Marco.Rossi@Example.COM ")] * 5)
+
+    assert find_customer_order(conn, 1042, LUCIA).number == 1042
+
+
+def test_a_blocked_order_can_be_looked_up_again_after_a_day(conn):
+    fail_lookups(conn, [(1042, email) for email in guesses(5)])
+    with conn:
+        conn.execute("UPDATE failed_lookups SET failed_at = datetime('now', '-1 day')")
+
+    assert find_customer_order(conn, 1042, LUCIA).number == 1042
+    assert storage.count_failed_lookups(conn, 1042, LUCIA) == (0, 0)

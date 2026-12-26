@@ -11,6 +11,7 @@ from mcp import Client, MCPError, StdioServerParameters
 
 from helpdeskly import storage
 from helpdeskly.cli import main
+from helpdeskly.guards import MAX_FAILED_LOOKUPS
 from helpdeskly.mcp_server import mcp_server
 from helpdeskly.policy import returns_policy
 
@@ -52,6 +53,8 @@ def test_another_assistant_gets_the_same_order_as_helpdeskly():
 
 
 def test_another_assistant_can_read_the_returns_policy():
+    main(["seed"])
+
     result = call("read_returns_policy", {})
 
     assert not result.is_error
@@ -93,18 +96,38 @@ def test_an_open_server_does_not_stop_the_shop_from_changing_an_order():
     assert order["delivery_address"] == NEW_ADDRESS
 
 
+def test_the_team_can_look_up_an_order_blocked_for_customers():
+    main(["seed"])
+    with closing(storage.connect()) as conn, conn:
+        for number in range(MAX_FAILED_LOOKUPS):
+            storage.add_failed_lookup(conn, 1042, f"guess{number}@example.com")
+
+    result = call("find_order", LUCIA_1042)
+
+    assert json.loads(result.content[0].text)["found"]
+
+
+def test_the_mcp_command_creates_the_database_when_there_is_none(database):
+    result = asyncio.run(call_command(database))
+
+    assert json.loads(result.content[0].text) == {"found": False}
+
+
 def test_the_mcp_command_serves_an_assistant_without_any_key(database):
     main(["seed"])
+
+    result = asyncio.run(call_command(database))
+
+    assert json.loads(result.content[0].text) == json.loads(order_1042())
+
+
+async def call_command(database):
+    """Look order 1042 up through helpdeskly mcp, with no key in its environment."""
     command = StdioServerParameters(
         command=str(Path(sys.executable).with_name("helpdeskly")),
         args=["mcp"],
         env={"HELPDESKLY_DB": str(database), "PATH": os.environ["PATH"]},
     )
 
-    async def connect_and_call():
-        async with Client(command) as client:
-            return await client.call_tool("find_order", LUCIA_1042)
-
-    result = asyncio.run(connect_and_call())
-
-    assert json.loads(result.content[0].text) == json.loads(order_1042())
+    async with Client(command) as client:
+        return await client.call_tool("find_order", LUCIA_1042)

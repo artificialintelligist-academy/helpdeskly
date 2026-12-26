@@ -196,13 +196,13 @@ def test_only_a_change_the_order_can_make_is_shown_to_the_customer():
 
     with closing(storage.connect()) as conn:
         changes = [
-            address_change(conn, {**tool_input, "address": NEW_ADDRESS})
+            address_change(fake_shop(conn), {**tool_input, "address": NEW_ADDRESS})
             for tool_input in [
                 marco,
                 {**marco, "email": "lucia.martin@example.com"},
                 {"order_number": 1042, "email": "lucia.martin@example.com"},
             ]
-        ] + [address_change(conn, {**marco, "street": NEW_ADDRESS})]
+        ] + [address_change(fake_shop(conn), {**marco, "street": NEW_ADDRESS})]
 
     assert changes == [
         AddressChange(1044, MARCO_ADDRESS, NEW_ADDRESS),

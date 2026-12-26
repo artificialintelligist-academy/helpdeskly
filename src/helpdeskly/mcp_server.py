@@ -59,8 +59,8 @@ RETURNS_POLICY_TOOL = ShopTool(
     {"type": "object", "properties": {}, "additionalProperties": False},
     READ_ONLY,
 )
-# Only what reads. The customer's confirmation and the limit of email
-# addresses live in Helpdeskly's agent, so no other assistant applies them.
+# Only what reads. The customer's confirmation lives in Helpdeskly's agent, so
+# no other assistant asks for it.
 SERVED_TOOLS = {
     shop_tool.name: shop_tool
     for shop_tool in (*SHOP_TOOLS, RETURNS_POLICY_TOOL)
@@ -100,7 +100,10 @@ async def call_tool(
     The MCP server checks nothing on its own, so the name and the input are
     checked here. Each call opens the database and closes it again: a server
     runs for as long as the assistant is open, and a connection that stays
-    open after reading would keep the rest of Helpdeskly from writing.
+    open after reading would keep the rest of Helpdeskly from writing. The
+    connection can only read. The limit of failed lookups is for customers:
+    the team must be able to look up the orders it blocks, so here every
+    lookup goes ahead.
     """
     shop_tool = SERVED_TOOLS.get(params.name)
     if shop_tool is None:
@@ -109,8 +112,9 @@ async def call_tool(
     errors = Draft202012Validator(shop_tool.input_schema).iter_errors(args)
     if messages := [error.message for error in errors]:
         return error_result(f"Input validation error: {'; '.join(messages)}")
-    with closing(storage.connect()) as conn:
-        result = answer_tool_call(Shop(conn, NoPayments()), shop_tool, args)
+    with closing(storage.connect_read_only()) as conn:
+        shop = Shop(conn, NoPayments(), look_up=storage.find_order)
+        result = answer_tool_call(shop, shop_tool, args)
     return CallToolResult.model_validate(result, by_name=True)
 
 
@@ -134,7 +138,12 @@ def mcp_server() -> Server:
 
 
 async def serve() -> None:
-    """Serve one assistant over the standard input and output until it leaves."""
+    """Serve one assistant over the standard input and output until it leaves.
+
+    The calls can only read the database, so it is created here if it does
+    not exist yet.
+    """
+    storage.connect().close()
     server = mcp_server()
     async with stdio_server() as (read_stream, write_stream):
         await server.run(

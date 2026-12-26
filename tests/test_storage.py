@@ -1,6 +1,9 @@
+import sqlite3
 from contextlib import closing
 from datetime import date
 from pathlib import Path
+
+import pytest
 
 from helpdeskly import storage
 from helpdeskly.cli import main
@@ -100,3 +103,12 @@ def test_the_database_lives_in_the_home_folder_by_default(monkeypatch):
     monkeypatch.delenv("HELPDESKLY_DB")
 
     assert storage.db_path() == Path.home() / ".helpdeskly" / "helpdeskly.db"
+
+
+def test_a_read_only_connection_reads_and_cannot_change_anything():
+    main(["seed"])
+
+    with closing(storage.connect_read_only()) as conn:
+        assert storage.get_order(conn, 1044).number == 1044
+        with pytest.raises(sqlite3.OperationalError, match="readonly database"):
+            storage.change_delivery_address(conn, 1044, "Calle Mayor 5, 28013 Madrid")

@@ -59,6 +59,13 @@ CREATE TABLE IF NOT EXISTS ticket_orders (
     PRIMARY KEY (ticket_id, order_number)
 );
 
+CREATE TABLE IF NOT EXISTS failed_lookups (
+    order_number INTEGER NOT NULL,
+    email TEXT NOT NULL,
+    failed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (order_number, email)
+);
+
 CREATE TABLE IF NOT EXISTS conversation_entries (
     id INTEGER PRIMARY KEY,
     project_key TEXT NOT NULL,
@@ -97,6 +104,18 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA)
     conn.commit()
+    return conn
+
+
+def connect_read_only() -> sqlite3.Connection:
+    """Open the database, which must exist, for a program that only reads.
+
+    SQLite itself rejects any change made through this connection, so what
+    the program can do does not depend on its code being right.
+    """
+    uri = f"{db_path().resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, autocommit=False)
+    conn.row_factory = sqlite3.Row
     return conn
 
 
@@ -207,6 +226,35 @@ def find_order(conn: sqlite3.Connection, number: int, email: str) -> Order | Non
     if order is None or order.email != normalize_email(email):
         return None
     return order
+
+
+def forget_failed_lookups(conn: sqlite3.Connection, hours: int) -> None:
+    """Delete the failed lookups older than this many hours."""
+    conn.execute(
+        "DELETE FROM failed_lookups WHERE failed_at <= datetime('now', ?)",
+        (f"-{hours} hours",),
+    )
+
+
+def add_failed_lookup(conn: sqlite3.Connection, number: int, email: str) -> None:
+    """Remember that no order matched this number and email, once for each pair."""
+    conn.execute(
+        "INSERT OR IGNORE INTO failed_lookups (order_number, email) VALUES (?, ?)",
+        (number, normalize_email(email)),
+    )
+
+
+def count_failed_lookups(
+    conn: sqlite3.Connection, number: int, email: str
+) -> tuple[int, int]:
+    """Count the failed lookups of this order number, and those of this email."""
+    row = conn.execute(
+        "SELECT "
+        "(SELECT COUNT(*) FROM failed_lookups WHERE order_number = ?) AS of_number, "
+        "(SELECT COUNT(*) FROM failed_lookups WHERE email = ?) AS of_email",
+        (number, normalize_email(email)),
+    ).fetchone()
+    return row["of_number"], row["of_email"]
 
 
 def change_delivery_address(

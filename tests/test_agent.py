@@ -34,7 +34,10 @@ from helpdeskly import storage
 from helpdeskly.agent import SYSTEM_PROMPT, Conversation, not_confirmed_message
 from helpdeskly.cli import main
 from helpdeskly.conversations import ConversationStore
-from helpdeskly.guards import too_many_emails_message
+from helpdeskly.guards import (
+    too_many_emails_message,
+    too_many_failed_lookups_message,
+)
 from helpdeskly.seed import MARCO_ADDRESS
 from helpdeskly.tickets import Category
 from helpdeskly.tools import SHOP_TOOLS, AddressChange, track_shipment
@@ -436,6 +439,42 @@ def test_ask_does_not_ask_to_confirm_a_change_with_a_fourth_email(
 
     ask()
 
+    assert capsys.readouterr().out == ANSWER + "\n"
+    with closing(storage.connect()) as conn:
+        assert storage.get_order(conn, 1044).delivery_address == MARCO_ADDRESS
+
+
+def test_ask_blocks_an_order_guessed_across_conversations(
+    fake_api, monkeypatch, capsys
+):
+    main(["seed"])
+    for email in [f"guess{number}@example.com" for number in range(5)]:
+        call = shop_call(find_order_call("toolu_01", 1044, email))
+        fake_api.reply(
+            claude_response([call], stop_reason="tool_use"),
+            claude_response([{"type": "text", "text": ANSWER}]),
+        )
+        ask()
+    capsys.readouterr()
+    monkeypatch.setattr("sys.stdin", io.StringIO("y\n"))
+    fake_api.reply(
+        claude_response(
+            [shop_call(change_address_call("toolu_02"))], stop_reason="tool_use"
+        ),
+        claude_response([{"type": "text", "text": ANSWER}]),
+    )
+
+    ask()
+
+    last_message = fake_api.requests[-1]["messages"][-1]
+    assert without_cache_control(last_message["content"]) == [
+        {
+            "type": "tool_result",
+            "tool_use_id": "toolu_02",
+            "content": too_many_failed_lookups_message(),
+            "is_error": True,
+        }
+    ]
     assert capsys.readouterr().out == ANSWER + "\n"
     with closing(storage.connect()) as conn:
         assert storage.get_order(conn, 1044).delivery_address == MARCO_ADDRESS
