@@ -19,7 +19,12 @@ from claude_agent_sdk import (
 from jsonschema import Draft202012Validator
 
 from helpdeskly import storage
-from helpdeskly.orders import RETURN_WINDOW_DAYS, format_price, shop_today
+from helpdeskly.guards import (
+    TooManyFailedLookups,
+    find_customer_order,
+    too_many_failed_lookups_message,
+)
+from helpdeskly.orders import RETURN_WINDOW_DAYS, Order, format_price, shop_today
 from helpdeskly.payments import Payments
 
 ORDER_INPUT_SCHEMA = {
@@ -138,17 +143,26 @@ REFUND_ORDER_DESCRIPTION = (
 NOT_FOUND = json.dumps({"found": False})
 
 
+# Finds an order by its number and the email used to place it.
+type FindOrder = Callable[[sqlite3.Connection, int, str], Order | None]
+
+
 @dataclass(frozen=True)
 class Shop:
-    """What the shop's tools work with: the database and the payments."""
+    """What the shop's tools work with: the database, the payments and the lookup.
+
+    Every tool finds its order with look_up. Unless told otherwise, whoever
+    asks is a customer, so the limit of failed lookups applies.
+    """
 
     conn: sqlite3.Connection
     payments: Payments
+    look_up: FindOrder = find_customer_order
 
 
 def find_order(shop: Shop, order_number: int, email: str) -> str:
     """Describe the order for Claude as JSON, or say that none matches."""
-    order = storage.find_order(shop.conn, order_number, email)
+    order = shop.look_up(shop.conn, order_number, email)
     if order is None:
         return NOT_FOUND
     return json.dumps(
@@ -175,7 +189,7 @@ def find_order(shop: Shop, order_number: int, email: str) -> str:
 
 def track_shipment(shop: Shop, order_number: int, email: str) -> str:
     """Describe where the order's parcel is as JSON, or say that none matches."""
-    order = storage.find_order(shop.conn, order_number, email)
+    order = shop.look_up(shop.conn, order_number, email)
     if order is None:
         return NOT_FOUND
     shipment = order.shipment
@@ -208,7 +222,7 @@ def check_return(
     `today` is only for tests: Claude cannot send it, because the input schema
     does not allow extra properties.
     """
-    order = storage.find_order(shop.conn, order_number, email)
+    order = shop.look_up(shop.conn, order_number, email)
     if order is None:
         return NOT_FOUND
     return_by = order.return_by
@@ -232,20 +246,23 @@ class AddressChange:
     new_address: str
 
 
-def address_change(
-    conn: sqlite3.Connection, tool_input: dict[str, Any]
-) -> AddressChange | None:
+def address_change(shop: Shop, tool_input: dict[str, Any]) -> AddressChange | None:
     """The change Claude asks for, or None when there is nothing to confirm.
 
     There is nothing to confirm when the input does not match the tool's
-    schema, because the SDK rejects it before the tool runs, and when no order
-    matches or the order can no longer change its address: the tool itself
-    tells Claude why, and the customer sees nothing about an order that is
-    not theirs.
+    schema, because the SDK rejects it before the tool runs, when no order
+    matches, when too many lookups have failed and when the order can no
+    longer change its address: the tool itself tells Claude why, and the
+    customer sees nothing about an order that is not theirs.
     """
     if not Draft202012Validator(CHANGE_ADDRESS_INPUT_SCHEMA).is_valid(tool_input):
         return None
-    order = storage.find_order(conn, tool_input["order_number"], tool_input["email"])
+    try:
+        order = shop.look_up(
+            shop.conn, tool_input["order_number"], tool_input["email"]
+        )
+    except TooManyFailedLookups:
+        return None
     if order is None or not order.can_change_delivery_address:
         return None
     return AddressChange(order.number, order.delivery_address, tool_input["address"])
@@ -255,7 +272,7 @@ def change_delivery_address(
     shop: Shop, order_number: int, email: str, address: str
 ) -> str:
     """Send the order to the new address and say as JSON whether it was changed."""
-    order = storage.find_order(shop.conn, order_number, email)
+    order = shop.look_up(shop.conn, order_number, email)
     if order is None:
         return NOT_FOUND
     if not order.can_change_delivery_address:
@@ -268,7 +285,7 @@ def change_delivery_address(
 
 def refund_order(shop: Shop, order_number: int, email: str) -> str:
     """Refund a cancelled order and say as JSON what became of the refund."""
-    order = storage.find_order(shop.conn, order_number, email)
+    order = shop.look_up(shop.conn, order_number, email)
     if order is None:
         return NOT_FOUND
     if not order.can_be_refunded:
@@ -421,17 +438,22 @@ def answer_tool_call(
     A failing tool must not end the conversation. Claude gets an error result
     that says what it can and cannot do next, and the details of the failure go
     to the log for the shop's team, never to Claude or the customer. Without
-    this, the SDK would send Claude the exception's own message.
+    this, the SDK would send Claude the exception's own message. A lookup the
+    shop refuses is answered as an error too, with its own message.
     """
     try:
         content = shop_tool.function(shop, **args)
+    except TooManyFailedLookups:
+        return tool_error(too_many_failed_lookups_message())
     except Exception:
         logger.exception("Tool %s failed", shop_tool.name)
-        return {
-            "content": [{"type": "text", "text": tool_failed_message(shop_tool.name)}],
-            "is_error": True,
-        }
+        return tool_error(tool_failed_message(shop_tool.name))
     return {"content": [{"type": "text", "text": content}]}
+
+
+def tool_error(message: str) -> dict[str, Any]:
+    """An error result, which tells Claude what it can and cannot do next."""
+    return {"content": [{"type": "text", "text": message}], "is_error": True}
 
 
 def tool_failed_message(name: str) -> str:

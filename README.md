@@ -108,7 +108,19 @@ The permission mode is `default`, not `dontAsk`: in `dontAsk` mode Claude Code d
 
 Every tool needs the order number and the email address used to place the order, and the email is what proves that the order belongs to the customer. Someone who knows an order number could ask Claude to try a list of email addresses until one matches. The prompt tells Claude never to guess them, but a prompt is not a guarantee, so a [hook](https://code.claude.com/docs/en/agent-sdk/hooks) makes sure: before Claude Code runs any of the shop's tools, its `PreToolUse` hook counts the different email addresses the conversation has used, in any letter case, and denies a call with a new one once there have been 3. Claude is told to say that a person from the team will check and reply by email, and the log says which tool was denied, without the address.
 
-The hook runs before every call, also before the tools that run alone, which never reach `can_use_tool`. It counts before the call and not after the result, because Claude can ask for several calls at once and Claude Code checks all of them before it runs any. If the hook itself fails, the call is stopped (`on_failure="block"`), instead of running unchecked. The count belongs to one chat, also when it goes on with an earlier conversation, so someone can start another chat and try again: limiting a customer or an address across conversations needs the shop's web server, which Helpdeskly does not have yet.
+The hook runs before every call, also before the tools that run alone, which never reach `can_use_tool`. It counts before the call and not after the result, because Claude can ask for several calls at once and Claude Code checks all of them before it runs any. If the hook itself fails, the call is stopped (`on_failure="block"`), instead of running unchecked. The count belongs to one chat, also when it goes on with an earlier conversation, so someone can start another chat and try again. The next limit is for that.
+
+### How many lookups may fail across conversations
+
+Someone patient could guess the email of an order one conversation at a time, and each message would look like a customer who made a mistake. Someone who knows a customer's email could also try it on every order number. So the shop's tools keep each lookup that matches no order in the database, in the `failed_lookups` table, and after 5 different ones in 24 hours with the same order number or the same email address, they look up nothing else with it.
+
+- The limit also stops the right number and email: otherwise the guesses could go on until one worked. Claude tells the customer that a person from the team will check and reply by email.
+- Order numbers that do not exist count too and get the same message, so the limit does not tell which orders are real.
+- Repeating the same mistake counts once.
+- The failures are deleted after 24 hours, with the next lookup.
+- The tools check the limit themselves, in `find_customer_order`, and not in a hook: when Claude asks for several calls at once, Claude Code runs the `PreToolUse` hooks of all of them before any tool answers, so a hook could not know yet which ones fail.
+
+The limit has a price: someone can block another customer's order for a day on purpose. That customer is not left alone, because a person of the team answers them, and the team's own lookups have no limit (see [Using the shop's lookups from another assistant](#using-the-shops-lookups-from-another-assistant)). The hook is still needed: it stops a conversation that tries many addresses on many orders, which never adds up to 5 failures with any of them. Neither of them limits how many messages someone can send.
 
 ## Long conversations
 
@@ -142,7 +154,7 @@ Claude Code keeps transcripts as files in its own folder, which Helpdeskly delet
 - Conversations hold the customers' personal data, and the SDK never deletes anything from a store, so Helpdeskly does: before each chat starts, it deletes the conversations untouched for 30 days.
 - If a piece of the conversation cannot be saved, the chat goes on and the log says so: that conversation cannot go on another day.
 - Only `chat` keeps conversations. `ask` and the golden set keep nothing.
-- Each chat files its own ticket, with the messages of that chat only. The count of three email addresses also starts again with each chat.
+- Each chat files its own ticket, with the messages of that chat only. The count of three email addresses also starts again with each chat, but the failed lookups do not.
 
 `ConversationStore` passes the conformance suite that the Agent SDK ships for session stores (`claude_agent_sdk.testing`).
 
@@ -325,7 +337,7 @@ It serves four tools, and all of them only read:
 | `check_return` | says whether it can still be returned today |
 | `read_returns_policy` | gives the shop's returns policy, which Helpdeskly's own agent gets with every conversation |
 
-Changing an address and refunding an order are not served. The customer's confirmation and the limit of email addresses are part of Helpdeskly's own agent, so another assistant would skip them.
+Changing an address and refunding an order are not served. The customer's confirmation is part of Helpdeskly's own agent, so another assistant would skip it. That these tools only read does not depend on their code being right: the server opens the database read-only, so SQLite itself rejects any change. The limits on email addresses and failed lookups are for customers, so they do not apply here: the team must be able to look up an order they block.
 
 The assistant starts the command itself and talks to it over its standard input and output, so nothing listens on the network and only that assistant can use it. The command must run on the computer that holds the shop's database. It opens the database for each call and closes it again: a connection left open after reading would stop the rest of Helpdeskly from saving anything.
 

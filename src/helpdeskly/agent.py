@@ -148,7 +148,7 @@ def not_confirmed_message(change: AddressChange) -> str:
     )
 
 
-def shop_permissions(conn: sqlite3.Connection, confirm: Confirm) -> CanUseTool:
+def shop_permissions(shop: Shop, confirm: Confirm) -> CanUseTool:
     """Decide on each tool call that Claude Code does not run on its own.
 
     The tools that only read run without asking, so this sees only the ones
@@ -168,7 +168,7 @@ def shop_permissions(conn: sqlite3.Connection, confirm: Confirm) -> CanUseTool:
             return PermissionResultAllow(updated_input=tool_input)
         if name != CHANGE_ADDRESS_TOOL.full_name:
             return PermissionResultDeny(message=f"{name} is not a shop tool.")
-        change = address_change(conn, tool_input)
+        change = address_change(shop, tool_input)
         if change is None or await confirm(change):
             return PermissionResultAllow(updated_input=tool_input)
         return PermissionResultDeny(message=not_confirmed_message(change))
@@ -241,15 +241,16 @@ def agent_options(
     config = folder / "claude"
     workdir.mkdir(exist_ok=True)
     config.mkdir()
+    shop = Shop(conn, payments)
     return ClaudeAgentOptions(
         model=model,
         effort=effort,
         system_prompt=SYSTEM_PROMPT,
         tools=[],
-        mcp_servers={SERVER_NAME: shop_server(Shop(conn, payments))},
+        mcp_servers={SERVER_NAME: shop_server(shop)},
         allowed_tools=ALLOWED_TOOLS,
         permission_mode="default",
-        can_use_tool=shop_permissions(conn, confirm),
+        can_use_tool=shop_permissions(shop, confirm),
         hooks={
             "PreToolUse": [
                 HookMatcher(
