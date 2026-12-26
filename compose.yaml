@@ -1,0 +1,48 @@
+# Helpdeskly in a sandbox: it cannot see this computer's disk, and it can only
+# talk to Anthropic and Stripe, through the proxy.
+name: helpdeskly
+
+services:
+  helpdeskly:
+    build: .
+    image: helpdeskly
+    environment:
+      # Compose takes the keys from .env. The checkout's key is not among them.
+      ANTHROPIC_API_KEY:
+      STRIPE_API_KEY:
+      HTTPS_PROXY: http://proxy:3128
+    volumes:
+      - data:/data
+    networks: [inside]
+    depends_on:
+      proxy:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,size=256m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 200
+    mem_limit: 2g
+
+  proxy:
+    image: ubuntu/squid:7.2-26.04_stable@sha256:70dc38bde1704c88ec1d8c1e05a915f88ea0530236468b53b19942aafa264698
+    command: ["--verbose"]
+    volumes:
+      - ./sandbox/squid.conf:/etc/squid/squid.conf:ro
+    networks: [inside, outside]
+    healthcheck:
+      test: ["CMD", "squid-gnutls", "-k", "check"]
+      interval: 2s
+      retries: 15
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+networks:
+  # Internal: nothing in it has a way out, except the proxy.
+  inside:
+    internal: true
+  outside:
+
+volumes:
+  data:

@@ -75,7 +75,10 @@ Claude Code comes with tools of its own, which read and write files, run command
 - Claude gets only the shop's five tools and no built-in tool;
 - Claude Code loads no settings, no `CLAUDE.md` and no plugins, and it works in an empty folder, `claude-work`, next to the database;
 - it keeps its own files in a new folder for each conversation, never in `~/.claude`, so it never sees the sign-in or the claude.ai connectors of a Claude Code installed on the same computer. That folder holds the transcript of the conversation while it lasts, and it is deleted when the conversation ends;
-- it sends the customer's messages to no request but the replies. Without that, Claude Code would also ask another model for a title for each conversation.
+- it sends the customer's messages to no request but the replies. Without that, Claude Code would also ask another model for a title for each conversation;
+- it does not get the Stripe keys. The process of Claude Code inherits every variable of Helpdeskly, so Helpdeskly empties those two for it. This keeps the keys away from a program that has no use for them, but it is not a wall: a program of the same user can still read them from Helpdeskly's own process.
+
+All of this decides which tools Claude has. It does not limit what the Claude Code program itself could reach if something went wrong in it, because it runs as you, on your computer. For that, see [Running it in a sandbox](#running-it-in-a-sandbox).
 
 The Agent SDK also adds a line of its own to the start of the system prompt, and a short description of the environment, such as the folder and the operating system, to the conversation.
 
@@ -362,6 +365,36 @@ To add it to Claude Desktop, open **Settings > Developer > Edit Config**, add th
 
 Then ask it, for example, "Where is order 1042? The customer's email is lucia.martin@example.com". What the tools return, customers' data included, goes to the model of that assistant.
 
+## Running it in a sandbox
+
+Run straight on your computer, Helpdeskly and the Claude Code it starts are programs like any other: they can read your files and connect to any site. In the sandbox they cannot. It needs [Docker](https://docs.docker.com/get-started/get-docker/) and the same `.env`:
+
+```bash
+docker compose build
+docker compose run --rm helpdeskly seed
+docker compose run --rm -e STRIPE_CHECKOUT_KEY helpdeskly pay-test-orders
+docker compose run --rm helpdeskly ask "Where is my order 1042? My email is lucia.martin@example.com"
+```
+
+Every command of Helpdeskly works the same way after `docker compose run --rm helpdeskly`. A file to attach has to be let in, and only to be read:
+
+```bash
+docker compose run --rm -v "$PWD/invoice-1042.pdf:/files/invoice-1042.pdf:ro" helpdeskly ask "Where is my order? My invoice is attached." --attach /files/invoice-1042.pdf
+```
+
+[`compose.yaml`](compose.yaml) starts two containers:
+
+- **`helpdeskly`** sees none of your files. It does not run as root and has none of root's powers, its disk is read-only, and its memory and its processes have a limit. It writes only in `/data`, a volume with a database of its own, apart from the one in `~/.helpdeskly`, and in `/tmp`, which is gone when it ends and from where no program can run. Of the keys in `.env` it gets the two it needs, and the checkout's key only when a command is given it with `-e`, as `pay-test-orders` is.
+- **`proxy`** is its only way out. The network of `helpdeskly` has no exit to the internet, so every connection goes through [Squid](https://www.squid-cache.org/), which lets through only `api.anthropic.com` and `api.stripe.com`, the two names in [`sandbox/squid.conf`](sandbox/squid.conf). `docker compose logs proxy` lists every connection, also the refused ones.
+
+To stop the proxy, run `docker compose down`. Adding `--volumes` also deletes the sandbox's database.
+
+What the sandbox does not do:
+
+- it does not protect what is inside it: Helpdeskly needs the orders and its two keys to work, so they are in there with Claude Code;
+- the proxy sees the name of the site and not what is sent, because the connection is encrypted, so data could still go to the two services it allows;
+- containers share the kernel of the computer that runs them, or of Docker Desktop's virtual machine on a Mac. Code nobody trusts deserves a stronger wall, such as [gVisor](https://gvisor.dev/docs/) or a virtual machine of its own. Claude runs no code here.
+
 ## When the API fails
 
 Claude Code streams each reply, so it notices quickly when the API goes silent.
@@ -501,6 +534,12 @@ uv run pytest
 ```
 
 The Agent SDK's package for each operating system includes its own Claude Code, about 300 MB once installed, so the first `uv sync` takes a while. The tests run that Claude Code against a fake API that Helpdeskly's tests start on `127.0.0.1`, and they give the real `stripe` package a fake Stripe that answers in memory, so they need no key and no internet.
+
+The tests of the sandbox are apart, because they need Docker and the internet. They build the image and check from inside what a program can reach there. They call no paid service, and the `Sandbox` job of [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs them on every pull request:
+
+```bash
+uv run pytest sandbox
+```
 
 ## License
 
