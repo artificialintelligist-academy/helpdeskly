@@ -623,6 +623,18 @@ The rule about `.env` is not a wall. It stops Claude Code's own tools and comman
 
 Your own preferences go in `CLAUDE.local.md` and `.claude/settings.local.json`, which git ignores. None of this reaches the customers: the Claude that answers them loads no settings and no `CLAUDE.md`, as [What Claude may do](#what-claude-may-do) explains.
 
+### The review of every pull request
+
+A pull request can pass every test and still hold a bug, because its author wrote the tests too. So each one also gets a review from Claude Code, in the `Review` job of [`.github/workflows/review.yml`](.github/workflows/review.yml), whatever the day and the hour. [`.github/review/review.sh`](.github/review/review.sh) runs Claude Code without its screen and asks it to use its own `/code-review` skill on the changes. The answer is JSON that follows [`findings.schema.json`](.github/review/findings.schema.json), and [`show_findings.py`](.github/review/show_findings.py) shows each finding next to its line, in the pull request's `Files changed` tab, and the whole list in the summary of the job.
+
+- **It can only read.** It gets no tool that edits a file, and Claude Code denies any command that would need a permission, such as `git push` or `curl`, because nobody is there to give it. The job's GitHub token can only read the repository too.
+- **It does not decide.** The review can be wrong and can miss a bug, so it does not block the merge and `main` does not require it. The job fails only when the review could not finish, and its log says why.
+- **It has a limit.** Claude Code stops a review that spends more than 2 USD.
+
+The job signs in to Anthropic like the evals do, as [In CI](#in-ci) explains. It skips drafts, which are not finished yet, and pull requests from forks, which never get an identity token.
+
+To review your own branch before you push it, type `/code-review` in Claude Code.
+
 ## License
 
 [MIT](LICENSE)
