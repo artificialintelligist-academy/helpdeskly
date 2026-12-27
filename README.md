@@ -569,6 +569,29 @@ The tests of the sandbox are apart, because they need Docker and the internet. T
 uv run pytest sandbox
 ```
 
+### Working on it with Claude Code
+
+The team writes Helpdeskly with the help of [Claude Code](https://code.claude.com/docs/en/overview), and the repository holds what it needs to know, so it works the same way for everyone who clones it:
+
+| File | What it does |
+| --- | --- |
+| [`CLAUDE.md`](CLAUDE.md) | what the code does not say by itself: how to check a change, what costs money and the team's conventions. Claude reads it at the start of every session |
+| [`.claude/rules/`](.claude/rules) | the conventions of the tests and of the evals. Claude reads each one only when it opens one of those files |
+| [`.claude/settings.json`](.claude/settings.json) | the rules that Claude Code applies itself, whatever Claude decides |
+
+What `CLAUDE.md` and the rules say is advice, which Claude nearly always follows. What must never fail is in the settings:
+
+- it cannot open `.env`, where the keys are, but it can open `.env.example`;
+- it asks before it runs the evals, which cost money, and before it pushes;
+- it runs the tests without asking, once you have told Claude Code that you trust this folder;
+- it adds no signature of its own to commits and pull requests.
+
+Claude Code skips a rule it cannot read and goes on without it, so [`tests/test_team_config.py`](tests/test_team_config.py) gives the settings to the real Claude Code and checks what it lets Claude do.
+
+The rule about `.env` is not a wall. It stops Claude Code's own tools and commands such as `cat .env`, but not a program that opens the file itself, such as a Python script. To stop those too, turn on Claude Code's [sandbox](https://code.claude.com/docs/en/sandboxing) with `/sandbox`: it applies the same rule to every program that Claude's commands start.
+
+Your own preferences go in `CLAUDE.local.md` and `.claude/settings.local.json`, which git ignores. None of this reaches the customers: the Claude that answers them loads no settings and no `CLAUDE.md`, as [What Claude may do](#what-claude-may-do) explains.
+
 ## License
 
 [MIT](LICENSE)
