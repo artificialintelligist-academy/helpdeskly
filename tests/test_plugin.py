@@ -46,9 +46,9 @@ def test_the_skill_uses_every_lookup_without_asking(fake_api, tmp_path):
             "type": "tool_use",
             "id": f"toolu_{name}",
             "name": f"{TOOL_PREFIX}{name}",
-            "input": {} if name == "read_returns_policy" else LUCIA_1042,
+            "input": LUCIA_1042 if shop_tool.input_schema["properties"] else {},
         }
-        for name in SERVED_TOOLS
+        for name, shop_tool in SERVED_TOOLS.items()
     ]
     fake_api.reply(
         claude_response(calls, stop_reason="tool_use"),

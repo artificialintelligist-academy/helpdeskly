@@ -6,10 +6,11 @@ import sqlite3
 import uuid
 from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, closing
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Annotated, Any
 
+import anthropic
 from claude_agent_sdk import ClaudeSDKError
 from fastapi import (
     APIRouter,
@@ -34,13 +35,21 @@ from helpdeskly.agent import (
     explain_unfinished_reply,
     reply_with_sources,
 )
+from helpdeskly.client import explain_api_error
 from helpdeskly.conversations import (
     KEEP_CONVERSATIONS_DAYS,
     ConversationStore,
     conversation_exists,
     forget_old_conversations,
+    web_conversation,
 )
 from helpdeskly.payments import Payments
+from helpdeskly.ticket_writer import (
+    TicketNotFiled,
+    Turn,
+    questions_and_replies,
+    write_ticket,
+)
 from helpdeskly.tools import AddressChange
 
 PAGE = Path(__file__).parent / "page"
@@ -48,8 +57,12 @@ COOKIE = "helpdeskly_conversation"
 MAX_MESSAGE_CHARACTERS = 4000
 # A customer who does not answer keeps the order as it was.
 CONFIRM_SECONDS = 300
-# The page can run for months, so it looks for old conversations all along.
-FORGET_EVERY_SECONDS = 60 * 60
+# Nobody says goodbye on a web page, so a conversation ends when the customer
+# has written nothing for this long.
+CONVERSATION_ENDS_AFTER_MINUTES = 60
+# The page can run for months, so it files tickets and looks for old
+# conversations all along.
+TIDY_EVERY_SECONDS = 60 * 60
 SECURITY_HEADERS = {
     # The browser runs and loads only the files of this page, so a text that
     # got into it by mistake could not run or send anything.
@@ -174,13 +187,7 @@ class Chats:
 
     def messages(self, conversation_id: str) -> list[dict[str, Any]]:
         """Each message of the customer with its reply, None when there is none."""
-        with self._conn:
-            rows = self._conn.execute(
-                "SELECT question, reply FROM web_messages WHERE session_id = ? "
-                "ORDER BY id",
-                (conversation_id,),
-            ).fetchall()
-        return [dict(row) for row in rows]
+        return web_conversation(self._conn, conversation_id)
 
     def running(self, conversation_id: str) -> RunningReply | None:
         """The reply Claude is writing in this conversation, if there is one."""
@@ -338,28 +345,116 @@ async def decide(decision: Decision, running: RunningReplyOfCustomer) -> None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No change waits for this.")
 
 
-async def keep_forgetting(conn: sqlite3.Connection) -> None:
-    """Delete the old conversations now, and again every FORGET_EVERY_SECONDS."""
+@dataclass(frozen=True)
+class EndedConversation:
+    """What a customer said on the page and got answered since their last ticket."""
+
+    id: str
+    last_message_id: int
+    turns: list[Turn]
+
+
+def ended_conversations(conn: sqlite3.Connection) -> list[EndedConversation]:
+    """The conversations that ended and still have messages without a ticket.
+
+    A customer who comes back after a ticket was filed gets another one, with
+    the new messages only, as in a chat that goes on another day.
+    """
+    with conn:
+        ended = conn.execute(
+            "SELECT session_id, MAX(id) AS last_message_id, "
+            "COALESCE(last_message_id, 0) AS in_a_ticket "
+            "FROM web_messages LEFT JOIN web_tickets USING (session_id) "
+            "WHERE id > COALESCE(last_message_id, 0) "
+            "GROUP BY session_id HAVING MAX(stored_at) < datetime('now', ?)",
+            (f"-{CONVERSATION_ENDS_AFTER_MINUTES} minutes",),
+        ).fetchall()
+        return [
+            EndedConversation(
+                row["session_id"],
+                row["last_message_id"],
+                [
+                    Turn(message["question"], message["reply"])
+                    for message in conn.execute(
+                        "SELECT question, reply FROM web_messages "
+                        "WHERE session_id = ? AND id > ? AND id <= ? "
+                        "AND reply IS NOT NULL ORDER BY id",
+                        (
+                            row["session_id"],
+                            row["in_a_ticket"],
+                            row["last_message_id"],
+                        ),
+                    )
+                ],
+            )
+            for row in ended
+        ]
+
+
+async def file_tickets(conn: sqlite3.Connection, client: anthropic.Anthropic) -> None:
+    """File the ticket of each conversation that ended.
+
+    The ticket only counts what customers ask about: what a person must
+    answer was handed off during the conversation. When the API fails, the
+    conversation keeps its place and is tried again next time. When Claude's
+    answer is not a ticket, there is none, or the same conversation could be
+    paid for again every hour. The request runs in a thread of its own, so
+    the customers do not wait for it.
+    """
+    for ended in ended_conversations(conn):
+        ticket = None
+        if ended.turns:
+            try:
+                ticket = await asyncio.to_thread(write_ticket, client, ended.turns)
+            except (anthropic.APIStatusError, anthropic.APIConnectionError) as error:
+                logger.error(
+                    "No ticket filed, it will be tried again. %s",
+                    explain_api_error(error),
+                )
+                return
+            except TicketNotFiled as error:
+                logger.error("No ticket filed. %s", error)
+        with conn:
+            if ticket is not None:
+                storage.insert_ticket(
+                    conn, *questions_and_replies(ended.turns), ticket
+                )
+            conn.execute(
+                "INSERT OR REPLACE INTO web_tickets (session_id, last_message_id) "
+                "VALUES (?, ?)",
+                (ended.id, ended.last_message_id),
+            )
+
+
+async def keep_tidy(conn: sqlite3.Connection, client: anthropic.Anthropic) -> None:
+    """File tickets and delete old conversations, now and every TIDY_EVERY_SECONDS."""
     while True:
+        try:
+            await file_tickets(conn, client)
+        except Exception:
+            logger.exception("The tickets were not filed")
         try:
             forget_old_conversations(conn)
         except sqlite3.Error:
             logger.exception("The old conversations were not deleted")
-        await asyncio.sleep(FORGET_EVERY_SECONDS)
+        await asyncio.sleep(TIDY_EVERY_SECONDS)
 
 
-def create_app(payments: Payments) -> FastAPI:
-    """The chat page and the API behind it, with the refunds going to payments."""
+def create_app(client: anthropic.Anthropic, payments: Payments) -> FastAPI:
+    """The chat page and the API behind it.
+
+    The tickets are written with client, and the refunds go to payments.
+    """
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         with closing(storage.connect()) as conn:
             app.state.chats = chats = Chats(conn, payments)
-            forgetting = asyncio.create_task(keep_forgetting(conn))
+            tidying = asyncio.create_task(keep_tidy(conn, client))
             try:
                 yield
             finally:
-                forgetting.cancel()
+                tidying.cancel()
                 await chats.close()
 
     # The page is for customers, so it does not publish a description of its API.

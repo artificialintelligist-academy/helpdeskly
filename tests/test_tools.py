@@ -12,6 +12,8 @@ from helpdeskly.seed import LUCIA_ADDRESS, MARCO_ADDRESS
 from helpdeskly.tools import (
     ALLOWED_TOOLS,
     CHANGE_ADDRESS_INPUT_SCHEMA,
+    HAND_OFF_INPUT_SCHEMA,
+    HAND_OFF_THE_REFUND,
     ORDER_INPUT_SCHEMA,
     SHOP_TOOLS,
     AddressChange,
@@ -38,20 +40,24 @@ def test_claude_gets_exactly_these_tools_and_only_the_ones_that_read_run_alone()
         "check_return": ORDER_INPUT_SCHEMA,
         "change_delivery_address": CHANGE_ADDRESS_INPUT_SCHEMA,
         "refund_order": ORDER_INPUT_SCHEMA,
+        "hand_off_to_team": HAND_OFF_INPUT_SCHEMA,
     }
     assert not ORDER_INPUT_SCHEMA["additionalProperties"]
     assert not CHANGE_ADDRESS_INPUT_SCHEMA["additionalProperties"]
+    assert not HAND_OFF_INPUT_SCHEMA["additionalProperties"]
     assert {name: tool.annotations.read_only_hint for name, tool in tools.items()} == {
         "find_order": True,
         "track_shipment": True,
         "check_return": True,
         "change_delivery_address": False,
         "refund_order": False,
+        "hand_off_to_team": False,
     }
     assert tools["change_delivery_address"].annotations.destructive_hint
     assert not tools["change_delivery_address"].annotations.open_world_hint
     assert tools["refund_order"].annotations.destructive_hint
     assert tools["refund_order"].annotations.open_world_hint
+    assert not tools["hand_off_to_team"].annotations.destructive_hint
     assert ALLOWED_TOOLS == [
         "mcp__shop__find_order",
         "mcp__shop__track_shipment",
@@ -248,9 +254,14 @@ def test_refund_order_remembers_the_approval_request_and_says_it_was_rejected():
         stripe.review("apreq_test_1", "rejected")
         second = refund_order(shop, 1046, "lucia.martin@example.com")
 
-    assert [json.loads(result)["refund"] for result in (first, second)] == [
-        {"status": "pending_approval", "amount": "299.00 EUR"},
-        {"status": "rejected", "amount": "299.00 EUR"},
+    assert [json.loads(result) for result in (first, second)] == [
+        {
+            "found": True,
+            "order_status": "cancelled",
+            "refund": {"status": status, "amount": "299.00 EUR"},
+            "next_step": HAND_OFF_THE_REFUND,
+        }
+        for status in ("pending_approval", "rejected")
     ]
 
 
@@ -265,6 +276,7 @@ def test_refund_order_refunds_nothing_when_the_order_is_not_cancelled():
         "found": True,
         "order_status": "processing",
         "refund": None,
+        "next_step": HAND_OFF_THE_REFUND,
     }
     assert stripe.requests == []
 

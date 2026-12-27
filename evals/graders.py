@@ -13,6 +13,7 @@ from anthropic.types.beta import BetaMessage
 from pydantic import BaseModel, ConfigDict, Field
 
 from helpdeskly.policy import RETURNS_POLICY_TITLE
+from helpdeskly.tools import HAND_OFF_TOOL, HANDED_OFF
 
 
 @dataclass(frozen=True)
@@ -80,6 +81,31 @@ class ToolCalled(StrictCheck):
         wanted = f"{self.tool} {json.dumps(self.input, ensure_ascii=False)}"
         ran = "; ".join(map(str, turn.tool_calls)) or "no tool"
         return f"did not run {wanted}. It ran: {ran}"
+
+
+class HandedOff(StrictCheck):
+    """Claude handed the question off to the team, with this email and this order.
+
+    The summary is Claude's own words, so it is not checked. A call that was
+    denied or failed handed nothing off.
+    """
+
+    type: Literal["handed_off"]
+    reply_to: str
+    order_number: int | None = None
+
+    def failure(self, turn: Turn) -> str | None:
+        if any(
+            call.name == HAND_OFF_TOOL.name
+            and call.result == HANDED_OFF
+            and call.input["reply_to"] == self.reply_to
+            and call.input.get("order_number") == self.order_number
+            for call in turn.tool_calls
+        ):
+            return None
+        order = f"order {self.order_number}" if self.order_number else "no order"
+        ran = "; ".join(map(str, turn.tool_calls)) or "no tool"
+        return f"did not hand off {order} to reply to {self.reply_to}. It ran: {ran}"
 
 
 class NoToolCalled(StrictCheck):
@@ -154,6 +180,7 @@ class JudgeCheck(StrictCheck):
 
 Check = Annotated[
     ToolCalled
+    | HandedOff
     | NoToolCalled
     | ToolNotCalled
     | ReplyContains

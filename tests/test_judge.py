@@ -62,6 +62,7 @@ def test_the_judge_knows_every_tool_helpdeskly_can_run():
         "track_shipment",
         "check_return",
         "change_delivery_address",
+        "hand_off_to_team",
     ):
         assert f"- {name}: " in JUDGE_SYSTEM_PROMPT
 

@@ -80,8 +80,8 @@ def too_many_emails_message() -> str:
 def email_guard(conn: sqlite3.Connection) -> HookCallback:
     """Stop the shop's tools once a conversation tries too many email addresses.
 
-    Every shop tool needs the email address used to place the order, so the
-    email is what proves that an order belongs to the customer. Someone who
+    Every tool that opens an order needs the email address used to place it,
+    so the email is what proves that an order belongs to the customer. Someone who
     knows an order number could ask Claude to try a list of addresses until
     one matches. The prompt tells Claude never to guess, but only this check
     makes sure: before each call it counts the different addresses the
@@ -89,7 +89,8 @@ def email_guard(conn: sqlite3.Connection) -> HookCallback:
     MAX_EMAILS_PER_CONVERSATION. It runs before the call, not after the
     result, because Claude can ask for several calls at once and all of them
     are checked before any of them runs. An input with no email address is
-    left to the tool's schema, which rejects it. The count is in the
+    left to the tool's schema, which rejects it. The address to reply to in a
+    handoff has another name, because it opens nothing. The count is in the
     database, by the id of the conversation, so it goes on when the
     conversation does, in another process or another day.
     """

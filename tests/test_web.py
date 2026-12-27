@@ -16,9 +16,11 @@ from fakes import (
     NEW_ADDRESS,
     ORDER_ANSWER,
     QUESTION,
+    TICKET,
     change_address_call,
     cited_reply,
     claude_response,
+    conversation_for_ticket,
     find_order_call,
     payments,
     shop_call,
@@ -28,6 +30,7 @@ from fakes import (
 from helpdeskly import storage
 from helpdeskly.agent import COMPACTION_INSTRUCTIONS
 from helpdeskly.cli import main
+from helpdeskly.client import make_client
 from helpdeskly.guards import too_many_emails_message
 from helpdeskly.policy import returns_policy_document
 from helpdeskly.seed import MARCO_ADDRESS
@@ -41,7 +44,7 @@ CHANGE_REQUEST = "Please send order 1044 to Calle Mayor 5, 28013 Madrid."
 def shop_url(fake_api):
     """Serve the page of the test shop on a free port of this computer."""
     main(["seed"])
-    config = uvicorn.Config(create_app(payments()), log_level="warning")
+    config = uvicorn.Config(create_app(make_client(), payments()), log_level="warning")
     server = uvicorn.Server(config)
     with socket.create_server(("127.0.0.1", 0)) as listener:
         thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]})
@@ -315,13 +318,13 @@ def test_a_customer_can_start_another_conversation(fake_api, browser):
 
 
 @pytest.fixture
-def forgetful_shop(monkeypatch):
-    """Make the page look for old conversations all the time. It goes before browser."""
-    monkeypatch.setattr("helpdeskly.web.FORGET_EVERY_SECONDS", 0.05)
+def busy_shop(monkeypatch):
+    """Make the page file tickets and forget all the time. It goes before browser."""
+    monkeypatch.setattr("helpdeskly.web.TIDY_EVERY_SECONDS", 0.05)
 
 
 def test_old_conversations_are_forgotten_while_the_page_runs(
-    forgetful_shop, fake_api, browser
+    busy_shop, fake_api, browser
 ):
     fake_api.reply(reply(ANSWER))
     chat(browser, QUESTION)
@@ -334,6 +337,105 @@ def test_old_conversations_are_forgotten_while_the_page_runs(
     while conversation(browser)["messages"]:
         assert time.monotonic() < deadline, "The conversation is still there"
         time.sleep(0.02)
+
+
+def written_ticket(ticket=TICKET):
+    return reply(json.dumps(ticket))
+
+
+def stop_writing():
+    """Make it an hour and a minute since the customers wrote their last message."""
+    with closing(storage.connect()) as conn, conn:
+        conn.execute(
+            "UPDATE web_messages SET stored_at = datetime('now', '-61 minutes')"
+        )
+
+
+def tickets(count):
+    """Wait until there are this many tickets, and return what each one covers."""
+    deadline = time.monotonic() + 10
+    with closing(storage.connect()) as conn:
+        while True:
+            with conn:
+                rows = conn.execute("SELECT question, reply FROM tickets").fetchall()
+            if len(rows) >= count:
+                return [tuple(row) for row in rows]
+            assert time.monotonic() < deadline, "The ticket was not filed"
+            time.sleep(0.02)
+
+
+def test_a_conversation_gets_its_ticket_once_the_customer_stops_writing(
+    busy_shop, fake_api, browser, ticket_key
+):
+    fake_api.reply(reply(ANSWER), reply(ORDER_ANSWER), written_ticket())
+    chat(browser, QUESTION, FOLLOW_UP)
+    time.sleep(0.2)
+    assert len(fake_api.requests) == 2
+
+    stop_writing()
+
+    assert tickets(1) == [(f"{QUESTION}\n\n{FOLLOW_UP}", f"{ANSWER}\n\n{ORDER_ANSWER}")]
+    [message] = fake_api.requests[2]["messages"]
+    assert message["content"] == conversation_for_ticket(
+        ticket_key, (QUESTION, ANSWER), (FOLLOW_UP, ORDER_ANSWER)
+    )
+
+
+def test_a_customer_who_comes_back_gets_a_ticket_for_the_new_messages(
+    busy_shop, fake_api, browser
+):
+    fake_api.reply(reply(ANSWER), written_ticket())
+    chat(browser, QUESTION)
+    stop_writing()
+    tickets(1)
+
+    fake_api.reply(reply(ORDER_ANSWER), written_ticket())
+    chat(browser, FOLLOW_UP)
+    stop_writing()
+
+    assert tickets(2) == [(QUESTION, ANSWER), (FOLLOW_UP, ORDER_ANSWER)]
+
+
+def test_a_ticket_the_api_did_not_write_is_tried_again(
+    busy_shop, fake_api, browser, caplog
+):
+    refused = FakeError(400, "invalid_request_error", "Bad request")
+    fake_api.reply(reply(ANSWER), refused, written_ticket())
+    chat(browser, QUESTION)
+
+    stop_writing()
+
+    assert tickets(1) == [(QUESTION, ANSWER)]
+    assert any("it will be tried again" in message for message in caplog.messages)
+
+
+def test_a_conversation_claude_writes_no_ticket_for_is_paid_for_once(
+    busy_shop, fake_api, browser, caplog
+):
+    fake_api.reply(reply(ANSWER), written_ticket({**TICKET, "language": "English"}))
+    chat(browser, QUESTION)
+
+    stop_writing()
+    deadline = time.monotonic() + 10
+    while not any("No ticket filed." in message for message in caplog.messages):
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+    time.sleep(0.2)
+
+    assert len(fake_api.requests) == 2
+    assert tickets(0) == []
+
+
+def test_messages_without_a_reply_get_no_ticket(busy_shop, fake_api, browser):
+    fake_api.reply(*[FakeError(401, "authentication_error", "invalid x-api-key")] * 3)
+    chat(browser, QUESTION)
+    asked = len(fake_api.requests)
+
+    stop_writing()
+    time.sleep(0.2)
+
+    assert len(fake_api.requests) == asked
+    assert tickets(0) == []
 
 
 def test_the_emails_of_a_conversation_count_across_its_messages(fake_api, browser):

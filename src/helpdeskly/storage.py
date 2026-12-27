@@ -1,4 +1,4 @@
-"""The SQLite file where Helpdeskly keeps the orders, tickets and conversations."""
+"""The SQLite file with the orders, tickets, conversations and handoffs."""
 
 import os
 import sqlite3
@@ -96,6 +96,21 @@ CREATE TABLE IF NOT EXISTS web_messages (
     question TEXT NOT NULL,
     reply TEXT,
     stored_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS web_tickets (
+    session_id TEXT PRIMARY KEY,
+    last_message_id INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS handoffs (
+    id INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    reply_to TEXT NOT NULL,
+    order_number INTEGER,
+    summary TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    answered_at TEXT
 );
 """
 
@@ -324,30 +339,36 @@ def count_orders(conn: sqlite3.Connection) -> int:
 def add_ticket(
     conn: sqlite3.Connection, question: str, reply: str, ticket: Ticket
 ) -> int:
-    """Save the ticket of a conversation with its order numbers, and return its id.
+    """Save the ticket of a conversation with its order numbers, and return its id."""
+    with conn:
+        return insert_ticket(conn, question, reply, ticket)
+
+
+def insert_ticket(
+    conn: sqlite3.Connection, question: str, reply: str, ticket: Ticket
+) -> int:
+    """Add a ticket inside a transaction of the caller, and return its id.
 
     The order numbers are not checked against the orders table: a customer can
     ask about a number that does not exist, and the ticket should still say so.
     """
-    with conn:
-        cursor = conn.execute(
-            "INSERT INTO tickets "
-            "(question, reply, category, language, needs_person, summary) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                question,
-                reply,
-                ticket.category,
-                ticket.language,
-                ticket.needs_person,
-                ticket.summary,
-            ),
-        )
-        ticket_id = cursor.lastrowid
-        conn.executemany(
-            "INSERT INTO ticket_orders (ticket_id, order_number) VALUES (?, ?)",
-            [(ticket_id, number) for number in dict.fromkeys(ticket.order_numbers)],
-        )
+    ticket_id = conn.execute(
+        "INSERT INTO tickets "
+        "(question, reply, category, language, needs_person, summary) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (
+            question,
+            reply,
+            ticket.category,
+            ticket.language,
+            ticket.needs_person,
+            ticket.summary,
+        ),
+    ).lastrowid
+    conn.executemany(
+        "INSERT INTO ticket_orders (ticket_id, order_number) VALUES (?, ?)",
+        [(ticket_id, number) for number in dict.fromkeys(ticket.order_numbers)],
+    )
     return ticket_id
 
 
