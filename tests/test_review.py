@@ -69,19 +69,21 @@ def run_review(folder):
     return json.loads(finished.stdout)
 
 
-def test_the_review_returns_what_the_skill_found(fake_api, branch):
-    skill = {"skill": "code-review", "args": "medium main...HEAD"}
+def test_every_finding_of_the_review_is_shown(fake_api, branch, tmp_path):
+    nit = {**FINDING, "severity": "nit", "summary": "The README is out of date."}
+    old = {**FINDING, "severity": "pre_existing", "summary": "It was there before."}
+    answer = text(f"Three findings.\n\n```json\n{json.dumps([FINDING, nit, old])}\n```")
     fake_api.reply(
-        tool_call("Skill", skill),
-        tool_call("Bash", {"command": "git diff main...HEAD"}),
-        text("One finding."),
-        tool_call("StructuredOutput", {"findings": [FINDING]}),
+        tool_call("Bash", {"command": "git diff main...HEAD"}), answer, answer
     )
 
     report = run_review(branch)
+    shown, _ = show(tmp_path, report)
 
-    assert report["structured_output"] == {"findings": [FINDING]}
-    assert "CHRISTMAS_DAY = 15" in json.dumps(fake_api.requests[2])
+    assert "CHRISTMAS_DAY = 15" in json.dumps(fake_api.requests[1])
+    for finding in (FINDING, nit, old):
+        assert finding["summary"] in shown.stdout
+    assert "Findings: 3." in shown.stdout
 
 
 @pytest.mark.parametrize(
@@ -89,15 +91,12 @@ def test_the_review_returns_what_the_skill_found(fake_api, branch):
     ["git push origin HEAD", "curl https://example.com", "printenv", "touch new.txt"],
 )
 def test_the_review_can_only_read(fake_api, branch, command):
-    fake_api.reply(
-        tool_call("Bash", {"command": command}),
-        tool_call("StructuredOutput", {"findings": []}),
-    )
+    fake_api.reply(tool_call("Bash", {"command": command}), text("[]"), text("[]"))
 
     report = run_review(branch)
 
     offered = {tool["name"] for tool in fake_api.requests[0]["tools"]}
-    assert not offered & {"Edit", "Write", "NotebookEdit", "WebFetch"}
+    assert offered == {"Read", "Grep", "Glob", "Bash"}
     [denied] = report["permission_denials"]
     assert denied["tool_input"]["command"] == command
 
@@ -109,7 +108,7 @@ def test_the_review_runs_nothing_that_the_branch_brings(fake_api, branch):
     (branch / ".claude").mkdir()
     (branch / ".claude" / "settings.json").write_text(json.dumps(settings))
     (branch / ".mcp.json").write_text(json.dumps({"mcpServers": {"shop": server}}))
-    fake_api.reply(tool_call("StructuredOutput", {"findings": []}))
+    fake_api.reply(text("[]"), text("[]"))
 
     run_review(branch)
 
@@ -134,7 +133,7 @@ def finished_report(*findings):
     return {
         "is_error": False,
         "total_cost_usd": 0.25,
-        "structured_output": {"findings": list(findings)},
+        "result": json.dumps(findings),
     }
 
 
