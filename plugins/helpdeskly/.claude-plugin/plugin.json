@@ -1,0 +1,15 @@
+{
+  "name": "helpdeskly",
+  "description": "Look up the shop's orders and draft the replies to its customers",
+  "author": {
+    "name": "Javier Blanco"
+  },
+  "userConfig": {
+    "folder": {
+      "type": "directory",
+      "title": "Helpdeskly's folder",
+      "description": "The folder of the helpdeskly repository on the computer that holds the shop's database",
+      "required": true
+    }
+  }
+}
