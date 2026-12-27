@@ -4,7 +4,7 @@ Coffee can only be returned in its unopened bag, with the seal intact. For reaso
 
 Coffee grinders, coffee machines and other equipment can be returned if they are complete and in their original packaging.
 
-If a product arrives damaged, or it is not what you ordered, write to us within 7 days of delivery with a photo of it. We will send you a new one or give you your money back, and we pay the cost of sending it back.
+If a product arrives damaged, or it is not what you ordered, write to us within 7 days of delivery with a photo of it. We will send you a new one or give you your money back, and we pay the cost of sending it back. This also applies to coffee that arrived damaged, even if you have opened the bag.
 
 For any other return, you pay the cost of sending the products back to us.
 
