@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import anthropic
+from anthropic.lib.credentials import WorkloadIdentityError
 from claude_agent_sdk import ClaudeSDKError
 from fastapi import (
     APIRouter,
@@ -50,6 +51,7 @@ from helpdeskly.ticket_writer import (
     questions_and_replies,
     write_ticket,
 )
+from helpdeskly.tickets import Ticket
 from helpdeskly.tools import AddressChange
 
 PAGE = Path(__file__).parent / "page"
@@ -391,40 +393,51 @@ def ended_conversations(conn: sqlite3.Connection) -> list[EndedConversation]:
         ]
 
 
+def close_conversation(
+    conn: sqlite3.Connection, ended: EndedConversation, ticket: Ticket | None
+) -> None:
+    """Save the ticket, if there is one, and ask Claude for no other."""
+    with conn:
+        if ticket is not None:
+            storage.insert_ticket(conn, *questions_and_replies(ended.turns), ticket)
+        conn.execute(
+            "INSERT OR REPLACE INTO web_tickets (session_id, last_message_id) "
+            "VALUES (?, ?)",
+            (ended.id, ended.last_message_id),
+        )
+
+
 async def file_tickets(conn: sqlite3.Connection, client: anthropic.Anthropic) -> None:
     """File the ticket of each conversation that ended.
 
     The ticket only counts what customers ask about: what a person must
     answer was handed off during the conversation. When the API fails, the
-    conversation is tried again next time, and the others get their ticket
-    all the same: the API may refuse one of them every time. When Claude's
-    answer is not a ticket, there is none, or the same conversation could be
-    paid for again every hour. The request runs in a thread of its own, so
-    the customers do not wait for it.
+    conversation is tried again next time. When Claude's answer is not a
+    ticket, or it cannot be saved, there is none, or the same conversation
+    could be paid for again every hour. Whatever happens to one, the others
+    get their ticket all the same. The request runs in a thread of its own,
+    so the customers do not wait for it.
     """
     for ended in ended_conversations(conn):
-        ticket = None
-        if ended.turns:
-            try:
+        try:
+            ticket = None
+            if ended.turns:
                 ticket = await asyncio.to_thread(write_ticket, client, ended.turns)
-            except (anthropic.APIStatusError, anthropic.APIConnectionError) as error:
-                logger.error(
-                    "No ticket filed, it will be tried again. %s",
-                    explain_api_error(error),
-                )
-                continue
-            except TicketNotFiled as error:
-                logger.error("No ticket filed. %s", error)
-        with conn:
-            if ticket is not None:
-                storage.insert_ticket(
-                    conn, *questions_and_replies(ended.turns), ticket
-                )
-            conn.execute(
-                "INSERT OR REPLACE INTO web_tickets (session_id, last_message_id) "
-                "VALUES (?, ?)",
-                (ended.id, ended.last_message_id),
+            close_conversation(conn, ended, ticket)
+        except (
+            anthropic.APIStatusError,
+            anthropic.APIConnectionError,
+            WorkloadIdentityError,
+        ) as error:
+            logger.error(
+                "No ticket filed, it will be tried again. %s", explain_api_error(error)
             )
+        except TicketNotFiled as error:
+            logger.error("No ticket filed. %s", error)
+            close_conversation(conn, ended, None)
+        except Exception:
+            logger.exception("No ticket filed")
+            close_conversation(conn, ended, None)
 
 
 async def keep_tidy(conn: sqlite3.Connection, client: anthropic.Anthropic) -> None:

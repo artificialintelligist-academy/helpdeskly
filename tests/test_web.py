@@ -410,10 +410,20 @@ def test_a_ticket_the_api_did_not_write_is_tried_again(
     assert any("it will be tried again" in message for message in caplog.messages)
 
 
-def test_a_conversation_the_api_refuses_does_not_stop_the_tickets_of_the_others(
-    fake_api,
+TOO_BIG_TO_SAVE = {**TICKET, "order_numbers": [123456789012345678901]}
+
+
+@pytest.mark.parametrize(
+    ("answer", "requests"),
+    [
+        (FakeError(400, "invalid_request_error", "Bad request"), 3),
+        (written_ticket(TOO_BIG_TO_SAVE), 2),
+    ],
+    ids=["refused, so tried again", "cannot be saved, so paid for once"],
+)
+def test_a_conversation_without_a_ticket_does_not_stop_the_others(
+    fake_api, answer, requests
 ):
-    refused = FakeError(400, "invalid_request_error", "Bad request")
     with closing(storage.connect()) as conn:
         with conn:
             conn.executemany(
@@ -421,11 +431,13 @@ def test_a_conversation_the_api_refuses_does_not_stop_the_tickets_of_the_others(
                 "VALUES (?, ?, ?, datetime('now', '-61 minutes'))",
                 [("one", QUESTION, ANSWER), ("two", FOLLOW_UP, ORDER_ANSWER)],
             )
-        fake_api.reply(refused, written_ticket())
+        fake_api.reply(answer, written_ticket(), answer)
 
-        asyncio.run(file_tickets(conn, make_client()))
+        for _ in range(2):
+            asyncio.run(file_tickets(conn, make_client()))
 
     assert tickets(1) == [(FOLLOW_UP, ORDER_ANSWER)]
+    assert len(fake_api.requests) == requests
 
 
 def test_a_conversation_claude_writes_no_ticket_for_is_paid_for_once(
