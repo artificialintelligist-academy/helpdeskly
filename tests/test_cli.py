@@ -68,8 +68,21 @@ def test_ask_does_not_call_claude_without_a_key(api_key, monkeypatch, capsys, va
     assert capsys.readouterr().err.startswith(f"{variable}: missing\n")
 
 
-def test_the_commands_are_doctor_ask_chat_seed_pay_test_orders_tickets_and_mcp(capsys):
+def test_web_serves_the_page_only_to_this_computer(api_key, monkeypatch):
+    served = []
+    monkeypatch.setattr(
+        "helpdeskly.cli.uvicorn.run",
+        lambda app, *, host, port, **options: served.append((host, port)),
+    )
+
+    assert main(["web"]) == 0
+
+    assert served == [("127.0.0.1", 8000)]
+
+
+def test_the_commands_are_these(capsys):
     with pytest.raises(SystemExit):
         main(["--help"])
 
-    assert "{doctor,ask,chat,seed,pay-test-orders,tickets,mcp}" in capsys.readouterr().out
+    commands = "{doctor,ask,chat,web,seed,pay-test-orders,tickets,mcp}"
+    assert commands in capsys.readouterr().out

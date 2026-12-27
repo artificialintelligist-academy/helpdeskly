@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Tostadero Norte · Help</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="chat.js" type="module"></script>
+  </head>
+  <body>
+    <header>
+      <h1>Tostadero Norte</h1>
+      <button id="restart" type="button">New conversation</button>
+    </header>
+    <main>
+      <p class="message reply">Hello! I am the shop's assistant, an AI. Ask me about an order, a return or a refund.</p>
+      <div id="messages" role="log" aria-label="Conversation"></div>
+      <p id="status" role="status"></p>
+    </main>
+    <form id="form">
+      <label for="text">Your message</label>
+      <textarea id="text" rows="2" maxlength="4000" required placeholder="Where is my order?"></textarea>
+      <button type="submit">Send</button>
+    </form>
+  </body>
+</html>

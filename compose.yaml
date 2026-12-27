@@ -1,5 +1,6 @@
 # Helpdeskly in a sandbox: it cannot see this computer's disk, it can only talk
-# to Anthropic and Stripe, through the gateway, and it never gets their keys.
+# to Anthropic and Stripe, through the gateway, and it never gets their keys. Its
+# chat page can only be opened through the entrance.
 name: helpdeskly
 
 services:
@@ -26,7 +27,7 @@ services:
     pids_limit: 200
     mem_limit: 2g
 
-  gateway:
+  gateway: &nginx
     image: nginx:1.30.9-alpine-slim@sha256:2192246648c6f5e77d39051cc572201eca0eb006a4bad0347eeab4768415b682
     user: nginx
     environment:
@@ -48,6 +49,37 @@ services:
       - /tmp:mode=1777
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
+
+  # The chat page. No port of it can be opened to this computer, because its
+  # network has no way out, so the customers come in through the entrance.
+  web:
+    <<: *helpdeskly
+    profiles: [web]
+    command: [web, --host, 0.0.0.0]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000')"]
+      # Each check leaves a line in the log, so once the page works they are few.
+      interval: 1m
+      start_period: 30s
+      start_interval: 2s
+
+  entrance:
+    <<: *nginx
+    profiles: [web]
+    # It gets no key.
+    environment: {}
+    volumes:
+      - ./sandbox/entrance.conf:/etc/nginx/templates/default.conf.template:ro
+    networks: [inside, outside]
+    ports:
+      - "127.0.0.1:${HELPDESKLY_WEB_PORT:-8000}:8000"
+    depends_on:
+      web:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "8000"]
+      interval: 2s
+      retries: 15
 
   # The shop's checkout, a program of its own with its own key. Claude does
   # not run in it, so it calls Stripe directly.

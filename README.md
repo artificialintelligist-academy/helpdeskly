@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and gives back the money of a cancelled order through Stripe.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude five tools: look up an order, track its parcel, check whether it can still be returned, send it to another address and refund a cancelled order. The first three only read and run on their own; changing the address changes the order, so the customer confirms it first; the refund happens in Stripe, only for a cancelled order, and a person of the team approves it first when it is more than 50 EUR. No conversation can try more than three email addresses. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, summarizes it when it grows long, and keeps it for 30 days, so the customer can come back to it another day. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. The shop's team can look up orders from the assistant they already use, through an MCP server that only reads. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude five tools: look up an order, track its parcel, check whether it can still be returned, send it to another address and refund a cancelled order. The first three only read and run on their own; changing the address changes the order, so the customer confirms it first; the refund happens in Stripe, only for a cancelled order, and a person of the team approves it first when it is more than 50 EUR. No conversation can try more than three email addresses. Customers talk to it on a chat page, in their browser. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, summarizes it when it grows long, and keeps it for 30 days, so the customer can come back to it another day. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. The shop's team can look up orders from the assistant they already use, through an MCP server that only reads. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
 
 ## Run it
 
@@ -50,7 +50,15 @@ You need [uv](https://docs.astral.sh/uv/). It installs the right Python version 
    uv run --env-file .env helpdeskly chat --resume 8ca6ada8-b5a8-4b25-af74-2f5a67468712
    ```
 
-6. Count the tickets filed so far:
+6. Open the chat page, where the shop's customers talk to Helpdeskly in their browser:
+
+   ```bash
+   uv run --env-file .env helpdeskly web
+   ```
+
+   It is at <http://localhost:8000>, only for this computer. Ctrl+C stops it. If another program already uses that port, choose one with `--port 8001`.
+
+7. Count the tickets filed so far:
 
    ```bash
    uv run helpdeskly tickets
@@ -111,7 +119,7 @@ The permission mode is `default`, not `dontAsk`: in `dontAsk` mode Claude Code d
 
 Every tool needs the order number and the email address used to place the order, and the email is what proves that the order belongs to the customer. Someone who knows an order number could ask Claude to try a list of email addresses until one matches. The prompt tells Claude never to guess them, but a prompt is not a guarantee, so a [hook](https://code.claude.com/docs/en/agent-sdk/hooks) makes sure: before Claude Code runs any of the shop's tools, its `PreToolUse` hook counts the different email addresses the conversation has used, in any letter case, and denies a call with a new one once there have been 3. Claude is told to say that a person from the team will check and reply by email, and the log says which tool was denied, without the address.
 
-The hook runs before every call, also before the tools that run alone, which never reach `can_use_tool`. It counts before the call and not after the result, because Claude can ask for several calls at once and Claude Code checks all of them before it runs any. If the hook itself fails, the call is stopped (`on_failure="block"`), instead of running unchecked. The count belongs to one chat, also when it goes on with an earlier conversation, so someone can start another chat and try again. The next limit is for that.
+The hook runs before every call, also before the tools that run alone, which never reach `can_use_tool`. It counts before the call and not after the result, because Claude can ask for several calls at once and Claude Code checks all of them before it runs any. If the hook itself fails, the call is stopped (`on_failure="block"`), instead of running unchecked. The count is in the database, by the id of the conversation, so it goes on when the customer comes back to it. Someone can still start another conversation and try again. The next limit is for that.
 
 ### How many lookups may fail across conversations
 
@@ -156,10 +164,45 @@ Claude Code keeps transcripts as files in its own folder, which Helpdeskly delet
 - The returns policy is already in a conversation that goes on, so it is not sent again.
 - Conversations hold the customers' personal data, and the SDK never deletes anything from a store, so Helpdeskly does: before each chat starts, it deletes the conversations untouched for 30 days.
 - If a piece of the conversation cannot be saved, the chat goes on and the log says so: that conversation cannot go on another day.
-- Only `chat` keeps conversations. `ask` and the golden set keep nothing.
-- Each chat files its own ticket, with the messages of that chat only. The count of three email addresses also starts again with each chat, but the failed lookups do not.
+- `chat` and [the chat page](#the-chat-page) keep conversations. `ask` and the golden set do not: of theirs, only the email addresses stay in the database, up to 30 days, to count them.
+- The database also keeps how many tokens the conversation takes and whether the policy is still in it, so a long conversation is summarized when it should be, also after a break.
+- Each chat files its own ticket, with the messages of that chat only. The three email addresses are counted over the whole conversation.
 
 `ConversationStore` passes the conformance suite that the Agent SDK ships for session stores (`claude_agent_sdk.testing`).
+
+## The chat page
+
+`helpdeskly web` serves a page where customers write to the same agent, with the same tools and the same limits. The server is [FastAPI](https://fastapi.tiangolo.com/), in [`web.py`](src/helpdeskly/web.py), and the page is plain HTML, CSS and JavaScript, in [`page/`](src/helpdeskly/page).
+
+| Request | What it does |
+| --- | --- |
+| `GET /api/conversation` | gives what was said, and whether Claude is answering now |
+| `POST /api/messages` | takes a message, of up to 4,000 characters, and starts to answer it |
+| `GET /api/reply` | streams the reply while Claude writes it |
+| `POST /api/decisions` | says whether the customer confirms a change |
+| `DELETE /api/conversation` | lets the customer start another conversation |
+
+**Claude Code runs only while it answers.** Each message starts it, goes on with the conversation from the database and stops it. Starting it takes about 0.1 seconds, and keeping one open for every customer who is thinking, or who left without saying so, would take about 130 MB each. Anthropic calls this a [hybrid session](https://code.claude.com/docs/en/agent-sdk/hosting#hybrid-sessions) and recommends it for customer support. That is why everything a conversation must remember is in the database.
+
+**The reply comes as Claude writes it**, with [server-sent events](https://fastapi.tiangolo.com/tutorial/server-sent-events/). What Claude writes before it uses a tool is not the reply, so the page removes it when the next response starts. At the end, the page reads the conversation again from the server, and there the reply has its sources. If the connection drops, the browser connects again and goes on from the last event it got.
+
+**A reply does not depend on the page that asked for it.** If the customer closes or reloads it, Claude finishes, and the reply is there when they come back. A conversation gets one reply at a time, so a message sent from another tab meanwhile is refused.
+
+**The customer confirms a change with two buttons.** They show the old and the new address, from the shop's database. Reloading the page shows them again. If nobody answers in 5 minutes, the order stays as it was.
+
+**A cookie opens the conversation.** Its id is random, the code of the page cannot read it (`HttpOnly`) and other sites cannot use it (`SameSite=Strict`). It lasts 30 days, like the conversation, and an id that the shop did not give is never taken. "New conversation" deletes the cookie, not the conversation.
+
+**What anyone writes is shown as text**, never as HTML, so a message cannot put code or images in the page. The page also carries a [content security policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CSP) that lets the browser load only the shop's own files.
+
+**The customer never sees why a reply failed**, only that there is none and that they can send the message again. The reason goes to the log, for the shop's team.
+
+What the page does not do yet:
+
+- it files no tickets, because nobody has said when a conversation of the page ends;
+- it does not limit how many messages someone can send, and each one costs money, so do not open it to the internet;
+- a reply that is being written when the server stops is lost, and the customer has to send the message again;
+- while a refund waits for Stripe's answer, the other customers wait too;
+- it is one server with one SQLite file, without HTTPS.
 
 ## Prompt caching
 
@@ -413,15 +456,25 @@ Every command of Helpdeskly works the same way after `docker compose run --rm he
 docker compose run --rm -v "$PWD/invoice-1042.pdf:/files/invoice-1042.pdf:ro" helpdeskly ask "Where is my order? My invoice is attached." --attach /files/invoice-1042.pdf
 ```
 
-[`compose.yaml`](compose.yaml) has three containers:
+To open the [chat page](#the-chat-page) from the sandbox, at <http://localhost:8000>:
+
+```bash
+docker compose up --detach --wait entrance
+```
+
+If another program uses that port, put `HELPDESKLY_WEB_PORT=8001` before the command. `docker compose logs web` shows the server's log.
+
+[`compose.yaml`](compose.yaml) has five containers:
 
 - **`helpdeskly`** sees none of your files. It does not run as root and has none of root's powers, its disk is read-only, and its memory and its processes have a limit. It writes only in `/data`, a volume with a database of its own, apart from the one in `~/.helpdeskly`, and in `/tmp`, which is gone when it ends and from where no program can run. It gets no key: where the keys go, it has the text `kept-in-the-gateway`, which is also what `doctor` finds there.
 - **`gateway`** is its only way out, and it keeps the keys of Anthropic and Stripe. The network of `helpdeskly` has no exit to the internet, so it calls Claude and Stripe through [nginx](https://nginx.org/), which puts the real key in each request and sends it on, encrypted. This is the pattern Anthropic [recommends](https://code.claude.com/docs/en/agent-sdk/secure-deployment#the-proxy-pattern): a program that goes wrong in the sandbox has no key to steal. [`sandbox/gateway.conf`](sandbox/gateway.conf) lists the few requests that Helpdeskly makes, and any other one gets a 403, also when the key would allow it, such as listing the payments of every customer. `docker compose logs gateway` lists every request, also the refused ones.
+- **`web`** is `helpdeskly` serving the chat page, with the same walls and the same database.
+- **`entrance`** is the only way into that page. Docker opens no port of a container whose network has no exit, so another nginx takes the requests from this computer and passes them to `web`. It is not the gateway, so the container that receives the customers has no key.
 - **`checkout`** pays for the test orders and ends. It stands for the shop's checkout, another program with a key of its own, so it calls Stripe directly, and only it gets that key. Claude does not run in it.
 
 To change a key, for example because it may have leaked, [rotate it](https://docs.stripe.com/keys#rolling-keys) in Stripe's Dashboard or create another one in the Claude Console, paste the new one in `.env` and run `docker compose up --detach gateway`. Nothing else has the keys. In Stripe the old one can go on working for up to 7 days, which gives time to change it without a cut.
 
-To stop the gateway, run `docker compose down`. Adding `--volumes` also deletes the sandbox's database.
+To stop them all, run `docker compose --profile web down`. Adding `--volumes` also deletes the sandbox's database.
 
 What the sandbox does not do:
 

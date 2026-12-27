@@ -12,6 +12,7 @@ from pathlib import Path
 
 import anthropic
 import stripe
+import uvicorn
 from claude_agent_sdk import ClaudeSDKError
 
 from helpdeskly import storage
@@ -20,6 +21,7 @@ from helpdeskly.agent import (
     AgentError,
     Answer,
     Conversation,
+    explain_agent_error,
     explain_unfinished_reply,
     reply_with_sources,
 )
@@ -54,6 +56,7 @@ from helpdeskly.payments import (
 from helpdeskly.seed import add_test_orders
 from helpdeskly.ticket_writer import TicketNotFiled, Turn, write_ticket
 from helpdeskly.tools import AddressChange
+from helpdeskly.web import create_app
 
 logger = logging.getLogger("helpdeskly")
 
@@ -61,6 +64,10 @@ EXIT_WORD = "exit"
 PROMPT = "> "
 CONFIRM_PROMPT = "Confirm? [y/N] "
 YES = ("y", "yes")
+WEB_HOST = "127.0.0.1"
+WEB_PORT = 8000
+# How long a reply that is being written may take to end when the page stops.
+WEB_SHUTDOWN_SECONDS = 10
 
 
 # The keys Helpdeskly needs to answer customers: Claude's and Stripe's.
@@ -320,13 +327,6 @@ async def confirm_in_terminal(change: AddressChange) -> bool:
     return answer.strip().casefold() in YES
 
 
-def explain_agent_error(error: AgentError | ClaudeSDKError) -> str:
-    """Say in one line why Claude could not answer."""
-    if isinstance(error, AgentError):
-        return str(error)
-    return f"Could not run Claude through the Agent SDK. {error}"
-
-
 def show_reply(answer: Answer) -> bool:
     """Print Claude's reply and tell whether it is complete, warning when it is not."""
     if not answer.finished:
@@ -360,6 +360,20 @@ def file_ticket(
     questions = "\n\n".join(turn.question for turn in turns)
     replies = "\n\n".join(turn.reply for turn in turns)
     storage.add_ticket(conn, questions, replies, ticket)
+    return 0
+
+
+def web(stripe_client: stripe.StripeClient | None, host: str, port: int) -> int:
+    """Serve the chat page until someone stops it with Ctrl+C."""
+    if not keys_are_set(*AGENT_KEYS):
+        return 1
+    uvicorn.run(
+        create_app(payments_of(stripe_client)),
+        host=host,
+        port=port,
+        server_header=False,
+        timeout_graceful_shutdown=WEB_SHUTDOWN_SECONDS,
+    )
     return 0
 
 
@@ -433,6 +447,20 @@ def main(
         metavar="ID",
         help="go on with the conversation that has this id, where it was left",
     )
+    web_command = commands.add_parser(
+        "web", help="serve the chat page, where customers talk to Helpdeskly"
+    )
+    web_command.add_argument(
+        "--host",
+        default=WEB_HOST,
+        help="the address to listen on (default: %(default)s, only this computer)",
+    )
+    web_command.add_argument(
+        "--port",
+        default=WEB_PORT,
+        type=int,
+        help="the port to listen on (default: %(default)s)",
+    )
     commands.add_parser("seed", help="load the test shop's orders")
     commands.add_parser(
         "pay-test-orders",
@@ -448,6 +476,8 @@ def main(
         return ask(args.question, args.attach, client, stripe_client)
     if args.command == "chat":
         return chat(client, stripe_client, args.resume)
+    if args.command == "web":
+        return web(stripe_client, args.host, args.port)
     if args.command == "seed":
         return seed()
     if args.command == "pay-test-orders":

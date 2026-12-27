@@ -76,6 +76,27 @@ CREATE TABLE IF NOT EXISTS conversation_entries (
     stored_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE (project_key, session_id, subpath, uuid)
 );
+
+CREATE TABLE IF NOT EXISTS conversation_states (
+    session_id TEXT PRIMARY KEY,
+    context_tokens INTEGER NOT NULL,
+    policy_sent INTEGER NOT NULL CHECK (policy_sent IN (0, 1))
+);
+
+CREATE TABLE IF NOT EXISTS conversation_emails (
+    session_id TEXT NOT NULL,
+    email TEXT NOT NULL,
+    stored_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (session_id, email)
+);
+
+CREATE TABLE IF NOT EXISTS web_messages (
+    id INTEGER PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    question TEXT NOT NULL,
+    reply TEXT,
+    stored_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 """
 
 
