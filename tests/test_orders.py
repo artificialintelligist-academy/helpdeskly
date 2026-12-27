@@ -36,6 +36,12 @@ def test_an_order_cannot_be_returned_the_day_after_the_last_day():
     assert order.return_status(date(2026, 12, 25)) == ReturnStatus.CLOSED
 
 
+def test_a_christmas_present_can_be_returned_until_15_january():
+    order = delivered_order(date(2026, 12, 10))
+
+    assert order.return_by == date(2027, 1, 15)
+
+
 def test_an_order_on_its_way_has_no_last_day_to_return_it():
     order = Order(
         number=1042,

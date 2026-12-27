@@ -7,6 +7,9 @@ from zoneinfo import ZoneInfo
 
 SHOP_TIME_ZONE = ZoneInfo("Europe/Madrid")
 RETURN_WINDOW_DAYS = 30
+# Christmas presents: orders delivered in December can be returned until this day.
+CHRISTMAS_RETURN_MONTH = 1
+CHRISTMAS_RETURN_DAY = 15
 
 
 class OrderStatus(StrEnum):
@@ -61,7 +64,12 @@ class Order:
         """The last day to return the order: RETURN_WINDOW_DAYS after delivery."""
         if self.shipment is None or self.shipment.delivered_on is None:
             return None
-        return self.shipment.delivered_on + timedelta(days=RETURN_WINDOW_DAYS)
+        delivered_on = self.shipment.delivered_on
+        if delivered_on.month == 12:
+            return date(
+                delivered_on.year + 1, CHRISTMAS_RETURN_MONTH, CHRISTMAS_RETURN_DAY
+            )
+        return delivered_on + timedelta(days=RETURN_WINDOW_DAYS)
 
     @property
     def can_change_delivery_address(self) -> bool:
