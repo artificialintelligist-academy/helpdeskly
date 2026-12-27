@@ -31,7 +31,7 @@ from helpdeskly.cli import main
 from helpdeskly.guards import too_many_emails_message
 from helpdeskly.policy import returns_policy_document
 from helpdeskly.seed import MARCO_ADDRESS
-from helpdeskly.web import create_app
+from helpdeskly.web import MAX_MESSAGE_CHARACTERS, create_app
 
 FOLLOW_UP = "And when will it arrive?"
 CHANGE_REQUEST = "Please send order 1044 to Calle Mayor 5, 28013 Madrid."
@@ -122,6 +122,7 @@ def test_the_page_can_only_use_what_the_shop_serves(browser):
 
     assert page.status_code == 200
     assert "Tostadero Norte" in page.text
+    assert f'maxlength="{MAX_MESSAGE_CHARACTERS}"' in page.text
     assert page.headers["content-security-policy"] == (
         "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
         "connect-src 'self'; base-uri 'none'; form-action 'none'; "
@@ -311,6 +312,28 @@ def test_a_customer_can_start_another_conversation(fake_api, browser):
     assert browser.delete("/api/conversation").status_code == 204
 
     assert conversation(browser) == {"messages": [], "answering": False}
+
+
+@pytest.fixture
+def forgetful_shop(monkeypatch):
+    """Make the page look for old conversations all the time. It goes before browser."""
+    monkeypatch.setattr("helpdeskly.web.FORGET_EVERY_SECONDS", 0.05)
+
+
+def test_old_conversations_are_forgotten_while_the_page_runs(
+    forgetful_shop, fake_api, browser
+):
+    fake_api.reply(reply(ANSWER))
+    chat(browser, QUESTION)
+
+    with closing(storage.connect()) as conn, conn:
+        for table in ("conversation_entries", "web_messages"):
+            conn.execute(f"UPDATE {table} SET stored_at = datetime('now', '-31 days')")
+
+    deadline = time.monotonic() + 10
+    while conversation(browser)["messages"]:
+        assert time.monotonic() < deadline, "The conversation is still there"
+        time.sleep(0.02)
 
 
 def test_the_emails_of_a_conversation_count_across_its_messages(fake_api, browser):

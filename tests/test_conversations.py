@@ -73,3 +73,24 @@ def test_conversations_untouched_for_30_days_are_forgotten():
         for table in kept_in:
             rows = conn.execute(f"SELECT session_id FROM {table}").fetchall()
             assert [row["session_id"] for row in rows] == ["recent"], table
+
+
+def test_a_conversation_a_customer_comes_back_to_is_kept_whole():
+    with closing(storage.connect()) as conn:
+        store = ConversationStore(conn)
+        add_email(conn, "conversation-1", "lucia.martin@example.com", limit=3)
+        with conn:
+            conn.execute(
+                "INSERT INTO web_messages (session_id, question) "
+                "VALUES ('conversation-1', 'Hi')"
+            )
+            for table in ("conversation_emails", "web_messages"):
+                conn.execute(
+                    f"UPDATE {table} SET stored_at = datetime('now', '-31 days')"
+                )
+        asyncio.run(store.append(KEY, [{"type": "user", "uuid": "today"}]))
+
+        assert forget_old_conversations(conn) == 0
+
+        for table in ("conversation_emails", "web_messages"):
+            assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 1

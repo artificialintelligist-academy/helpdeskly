@@ -48,6 +48,8 @@ COOKIE = "helpdeskly_conversation"
 MAX_MESSAGE_CHARACTERS = 4000
 # A customer who does not answer keeps the order as it was.
 CONFIRM_SECONDS = 300
+# The page can run for months, so it looks for old conversations all along.
+FORGET_EVERY_SECONDS = 60 * 60
 SECURITY_HEADERS = {
     # The browser runs and loads only the files of this page, so a text that
     # got into it by mistake could not run or send anything.
@@ -336,17 +338,28 @@ async def decide(decision: Decision, running: RunningReplyOfCustomer) -> None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No change waits for this.")
 
 
+async def keep_forgetting(conn: sqlite3.Connection) -> None:
+    """Delete the old conversations now, and again every FORGET_EVERY_SECONDS."""
+    while True:
+        try:
+            forget_old_conversations(conn)
+        except sqlite3.Error:
+            logger.exception("The old conversations were not deleted")
+        await asyncio.sleep(FORGET_EVERY_SECONDS)
+
+
 def create_app(payments: Payments) -> FastAPI:
     """The chat page and the API behind it, with the refunds going to payments."""
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         with closing(storage.connect()) as conn:
-            forget_old_conversations(conn)
             app.state.chats = chats = Chats(conn, payments)
+            forgetting = asyncio.create_task(keep_forgetting(conn))
             try:
                 yield
             finally:
+                forgetting.cancel()
                 await chats.close()
 
     # The page is for customers, so it does not publish a description of its API.

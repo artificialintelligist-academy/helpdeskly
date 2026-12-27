@@ -129,28 +129,28 @@ def conversation_exists(conn: sqlite3.Connection, conversation_id: str) -> bool:
 def forget_old_conversations(conn: sqlite3.Connection) -> int:
     """Delete the conversations untouched for KEEP_CONVERSATIONS_DAYS, and count them.
 
-    A conversation is as old as the last message added to it, so one that a
-    customer keeps coming back to is kept. The email addresses it used and
-    what the page shows of it go on their own date, because they are also
-    there when the conversation itself was not kept.
+    A conversation is as old as the last thing kept of it, so one that a
+    customer keeps coming back to is kept whole, with its first messages and
+    every email address it used. That also covers the ones of which only the
+    email addresses or what the page shows were kept.
     """
     with conn:
-        old = [
-            row["session_id"]
-            for row in conn.execute(
-                "SELECT session_id FROM conversation_entries GROUP BY session_id "
-                "HAVING MAX(stored_at) < datetime('now', ?)",
-                (f"-{KEEP_CONVERSATIONS_DAYS} days",),
-            )
-        ]
-        for table in ("conversation_entries", "conversation_states"):
+        old = conn.execute(
+            "SELECT session_id FROM ("
+            "SELECT session_id, stored_at FROM conversation_entries "
+            "UNION ALL SELECT session_id, stored_at FROM conversation_emails "
+            "UNION ALL SELECT session_id, stored_at FROM web_messages"
+            ") GROUP BY session_id HAVING MAX(stored_at) < datetime('now', ?)",
+            (f"-{KEEP_CONVERSATIONS_DAYS} days",),
+        ).fetchall()
+        for table in (
+            "conversation_entries",
+            "conversation_states",
+            "conversation_emails",
+            "web_messages",
+        ):
             conn.executemany(
                 f"DELETE FROM {table} WHERE session_id = ?",
-                [(session_id,) for session_id in old],
-            )
-        for table in ("conversation_emails", "web_messages"):
-            conn.execute(
-                f"DELETE FROM {table} WHERE stored_at < datetime('now', ?)",
-                (f"-{KEEP_CONVERSATIONS_DAYS} days",),
+                [(row["session_id"],) for row in old],
             )
     return len(old)
