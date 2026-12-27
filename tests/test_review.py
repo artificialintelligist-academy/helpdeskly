@@ -57,7 +57,7 @@ def branch(tmp_path):
 def run_review(folder):
     """Run the pipeline's script and return its report."""
     finished = subprocess.run(
-        ["bash", REVIEW / "review.sh", "main...HEAD"],
+        ["bash", REVIEW / "review.sh", "main...christmas"],
         cwd=folder,
         env={**os.environ, "PATH": f"{CLAUDE_CODE}{os.pathsep}{os.environ['PATH']}"},
         stdin=subprocess.DEVNULL,
@@ -69,19 +69,22 @@ def run_review(folder):
     return json.loads(finished.stdout)
 
 
-def test_the_review_returns_what_the_skill_found(fake_api, branch):
-    skill = {"skill": "code-review", "args": "medium main...HEAD"}
+def test_every_finding_of_the_review_is_shown(fake_api, branch, tmp_path):
+    nit = {**FINDING, "severity": "nit", "summary": "The README is out of date."}
+    old = {**FINDING, "severity": "pre_existing", "summary": "It was there before."}
+    answer = text(f"Three findings.\n\n```json\n{json.dumps([FINDING, nit, old])}\n```")
     fake_api.reply(
-        tool_call("Skill", skill),
-        tool_call("Bash", {"command": "git diff main...HEAD"}),
-        text("One finding."),
-        tool_call("StructuredOutput", {"findings": [FINDING]}),
+        tool_call("Bash", {"command": "git diff main...christmas"}), answer, answer
     )
 
     report = run_review(branch)
+    shown, _ = show(tmp_path, report)
 
-    assert report["structured_output"] == {"findings": [FINDING]}
-    assert "CHRISTMAS_DAY = 15" in json.dumps(fake_api.requests[2])
+    assert "main...christmas" in json.dumps(fake_api.requests[0]["messages"])
+    assert "CHRISTMAS_DAY = 15" in json.dumps(fake_api.requests[1])
+    for finding in (FINDING, nit, old):
+        assert finding["summary"] in shown.stdout
+    assert "Findings: 3." in shown.stdout
 
 
 @pytest.mark.parametrize(
@@ -89,15 +92,12 @@ def test_the_review_returns_what_the_skill_found(fake_api, branch):
     ["git push origin HEAD", "curl https://example.com", "printenv", "touch new.txt"],
 )
 def test_the_review_can_only_read(fake_api, branch, command):
-    fake_api.reply(
-        tool_call("Bash", {"command": command}),
-        tool_call("StructuredOutput", {"findings": []}),
-    )
+    fake_api.reply(tool_call("Bash", {"command": command}), text("[]"), text("[]"))
 
     report = run_review(branch)
 
     offered = {tool["name"] for tool in fake_api.requests[0]["tools"]}
-    assert not offered & {"Edit", "Write", "NotebookEdit", "WebFetch"}
+    assert offered == {"Read", "Grep", "Glob", "Bash"}
     [denied] = report["permission_denials"]
     assert denied["tool_input"]["command"] == command
 
@@ -109,7 +109,7 @@ def test_the_review_runs_nothing_that_the_branch_brings(fake_api, branch):
     (branch / ".claude").mkdir()
     (branch / ".claude" / "settings.json").write_text(json.dumps(settings))
     (branch / ".mcp.json").write_text(json.dumps({"mcpServers": {"shop": server}}))
-    fake_api.reply(tool_call("StructuredOutput", {"findings": []}))
+    fake_api.reply(text("[]"), text("[]"))
 
     run_review(branch)
 
@@ -134,7 +134,7 @@ def finished_report(*findings):
     return {
         "is_error": False,
         "total_cost_usd": 0.25,
-        "structured_output": {"findings": list(findings)},
+        "result": json.dumps(findings),
     }
 
 
@@ -168,6 +168,36 @@ def test_a_finding_cannot_give_github_another_command(tmp_path):
     assert last.startswith("Findings: 1.")
 
 
+def test_the_findings_are_in_the_last_list_of_the_answer(tmp_path):
+    listed = json.dumps([FINDING], indent=2).replace("\n", "\n  ")
+    answer = f"An empty list is:\n[]\n\n- Findings:\n\n  ```json\n  {listed}\n  ```"
+
+    shown, _ = show(tmp_path, {**finished_report(), "result": answer})
+
+    assert "Findings: 1." in shown.stdout
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "I could not read it.",
+        '[{"file": "a.py"',
+        json.dumps([{**FINDING, "severity": "minor"}]),
+        json.dumps([{**FINDING, "line": None}]),
+        json.dumps([{**FINDING, "line": 0}]),
+        json.dumps([{"file": "a.py", "line": 3, "severity": "nit"}]),
+        f"{json.dumps([FINDING])}\n\nAn empty list would be:\n[]",
+    ],
+)
+def test_an_answer_without_a_list_of_findings_fails(tmp_path, answer):
+    shown, job_summary = show(tmp_path, {**finished_report(), "result": answer})
+
+    assert shown.returncode == 1
+    assert shown.stdout == f"The review answered: {json.dumps(answer)}\n"
+    assert shown.stderr.startswith("::error::The review gave no list of findings.")
+    assert job_summary == ""
+
+
 def test_a_review_without_findings_says_so(tmp_path):
     shown, job_summary = show(tmp_path, finished_report())
 
@@ -180,7 +210,6 @@ def test_a_review_without_findings_says_so(tmp_path):
     [
         ("", "ended without a report"),
         ({"is_error": True, "result": "Credit balance is too low"}, "Credit balance"),
-        ({"is_error": False, "result": "I could not read it."}, "I could not read it."),
         ({"is_error": True, "subtype": "error_max_budget_usd"}, "error_max_budget_usd"),
     ],
 )
