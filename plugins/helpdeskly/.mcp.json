@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "shop": {
+      "command": "uv",
+      "args": ["run", "--directory", "${user_config.folder}", "helpdeskly", "mcp"]
+    }
+  }
+}

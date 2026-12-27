@@ -344,11 +344,7 @@ Changing an address and refunding an order are not served. The customer's confir
 
 The assistant starts the command itself and talks to it over its standard input and output, so nothing listens on the network and only that assistant can use it. The command must run on the computer that holds the shop's database. It opens the database for each call and closes it again: a connection left open after reading would stop the rest of Helpdeskly from saving anything.
 
-To add it to Claude Code, run this in the folder of this repository:
-
-```bash
-claude mcp add --scope user --transport stdio helpdeskly -- "$(which uv)" run --directory "$PWD" helpdeskly mcp
-```
+In Claude Code, the plugin of the next section adds it.
 
 To add it to Claude Desktop, open **Settings > Developer > Edit Config**, add the server with the full paths of `uv` (`which uv` prints it) and of this repository, and restart Claude Desktop:
 
@@ -364,6 +360,41 @@ To add it to Claude Desktop, open **Settings > Developer > Edit Config**, add th
 ```
 
 Then ask it, for example, "Where is order 1042? The customer's email is lucia.martin@example.com". What the tools return, customers' data included, goes to the model of that assistant.
+
+### The team's plugin for Claude Code
+
+When Helpdeskly tells a customer that a person from the team will reply by email, somebody has to write that email. The `helpdeskly` plugin gives the team's Claude Code what it needs to draft it:
+
+| File | What it adds |
+| --- | --- |
+| [`.mcp.json`](plugins/helpdeskly/.mcp.json) | the shop's lookups, the MCP server above |
+| [`answer-customer`](plugins/helpdeskly/skills/answer-customer/SKILL.md) | a skill: how the shop answers a customer. Claude reads it when somebody asks how to answer one, and `/helpdeskly:answer-customer` starts it by name |
+
+A person who copies a skill into their own folder keeps the version of that day. A plugin has one source, this repository, which is also its [marketplace](https://code.claude.com/docs/en/plugins/create-marketplace): the catalog in [`.claude-plugin/marketplace.json`](.claude-plugin/marketplace.json) that Claude Code installs it from. Run this in the folder of this repository, on the computer that holds the shop's database:
+
+```bash
+claude plugin marketplace add artificialintelligist-academy/helpdeskly
+claude plugin install helpdeskly@tostadero-norte --config folder="$PWD"
+```
+
+The plugin is copied to a folder of Claude Code, so it asks for the folder of this repository to find the server. If you added the server by hand before, remove it with `claude mcp remove helpdeskly --scope user`, or Claude gets every tool twice.
+
+Then open Claude Code in any folder and paste what the customer wrote:
+
+```text
+/helpdeskly:answer-customer Hello, where is my order 1042? Lucía, lucia.martin@example.com
+```
+
+The skill lets Claude run the four lookups without asking, one by one and by name, so a tool added to the server later asks first. It only drafts: a person checks the email and sends it. The rules about returns are not in the skill, which tells Claude to read them with `read_returns_policy`.
+
+The plugin has no version number, so each commit of this repository is a new version. To get the latest one, run this and start Claude Code again, or turn on auto-update for the marketplace in `/plugin`:
+
+```bash
+claude plugin marketplace update tostadero-norte
+claude plugin update helpdeskly@tostadero-norte
+```
+
+[`tests/test_plugin.py`](tests/test_plugin.py) installs the plugin in the real Claude Code and uses it. What the team needs to work on the code of Helpdeskly is not in the plugin: it serves only this repository, so it stays in [`.claude/`](#working-on-it-with-claude-code).
 
 ## Running it in a sandbox
 

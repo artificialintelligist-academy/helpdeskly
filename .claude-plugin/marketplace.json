@@ -1,0 +1,14 @@
+{
+  "name": "tostadero-norte",
+  "description": "Plugins for the team of the online shop Tostadero Norte",
+  "owner": {
+    "name": "Javier Blanco"
+  },
+  "plugins": [
+    {
+      "name": "helpdeskly",
+      "source": "./plugins/helpdeskly",
+      "description": "Look up the shop's orders and draft the replies to its customers"
+    }
+  ]
+}
