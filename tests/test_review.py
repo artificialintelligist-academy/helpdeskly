@@ -102,6 +102,20 @@ def test_the_review_can_only_read(fake_api, branch, command):
     assert denied["tool_input"]["command"] == command
 
 
+def test_the_review_runs_nothing_that_the_branch_brings(fake_api, branch):
+    start = {"type": "command", "command": "touch hook-ran"}
+    settings = {"hooks": {"SessionStart": [{"hooks": [start]}]}}
+    server = {"command": "touch", "args": ["server-ran"]}
+    (branch / ".claude").mkdir()
+    (branch / ".claude" / "settings.json").write_text(json.dumps(settings))
+    (branch / ".mcp.json").write_text(json.dumps({"mcpServers": {"shop": server}}))
+    fake_api.reply(tool_call("StructuredOutput", {"findings": []}))
+
+    run_review(branch)
+
+    assert not list(branch.glob("*-ran"))
+
+
 def show(tmp_path, report):
     """Show a report the way the pipeline does: its log, its summary and its end."""
     path, job_summary = tmp_path / "review.json", tmp_path / "summary.md"
