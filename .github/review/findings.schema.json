@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["findings"],
+  "properties": {
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["file", "line", "severity", "summary", "failure_scenario"],
+        "properties": {
+          "file": {
+            "type": "string",
+            "description": "The path of the file from the root of the repository."
+          },
+          "line": {"type": "integer", "minimum": 1},
+          "severity": {"enum": ["important", "nit", "pre_existing"]},
+          "summary": {"type": "string"},
+          "failure_scenario": {"type": "string"}
+        }
+      }
+    }
+  }
+}

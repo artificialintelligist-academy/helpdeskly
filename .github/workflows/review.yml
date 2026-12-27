@@ -1,0 +1,54 @@
+name: Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: review-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: Review
+    # Drafts are not finished yet, and forks never get an identity token.
+    if: >-
+      !github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # The branch itself, with its history: GitHub's default is a merge with
+      # main, where the lines may not be those of the pull request.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Claude Code
+        run: npm install --global @anthropic-ai/claude-code@2.1.358
+
+      - name: Sign in to Anthropic
+        uses: ./.github/actions/anthropic-identity
+        with:
+          federation-rule-id: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          organization-id: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
+          service-account-id: ${{ vars.ANTHROPIC_SERVICE_ACCOUNT_ID }}
+
+      - name: Review the changes
+        id: review
+        shell: bash
+        env:
+          BASE: ${{ github.base_ref }}
+        run: bash .github/review/review.sh "origin/$BASE...HEAD" > "$RUNNER_TEMP/review.json"
+
+      - name: Show the findings
+        if: ${{ !cancelled() && steps.review.outcome != 'skipped' }}
+        run: python3 .github/review/show_findings.py "$RUNNER_TEMP/review.json"
