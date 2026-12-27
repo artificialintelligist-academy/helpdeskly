@@ -57,7 +57,7 @@ def branch(tmp_path):
 def run_review(folder):
     """Run the pipeline's script and return its report."""
     finished = subprocess.run(
-        ["bash", REVIEW / "review.sh", "main...HEAD"],
+        ["bash", REVIEW / "review.sh", "main...christmas"],
         cwd=folder,
         env={**os.environ, "PATH": f"{CLAUDE_CODE}{os.pathsep}{os.environ['PATH']}"},
         stdin=subprocess.DEVNULL,
@@ -74,12 +74,13 @@ def test_every_finding_of_the_review_is_shown(fake_api, branch, tmp_path):
     old = {**FINDING, "severity": "pre_existing", "summary": "It was there before."}
     answer = text(f"Three findings.\n\n```json\n{json.dumps([FINDING, nit, old])}\n```")
     fake_api.reply(
-        tool_call("Bash", {"command": "git diff main...HEAD"}), answer, answer
+        tool_call("Bash", {"command": "git diff main...christmas"}), answer, answer
     )
 
     report = run_review(branch)
     shown, _ = show(tmp_path, report)
 
+    assert "main...christmas" in json.dumps(fake_api.requests[0]["messages"])
     assert "CHRISTMAS_DAY = 15" in json.dumps(fake_api.requests[1])
     for finding in (FINDING, nit, old):
         assert finding["summary"] in shown.stdout
@@ -183,7 +184,9 @@ def test_the_findings_are_in_the_last_list_of_the_answer(tmp_path):
         '[{"file": "a.py"',
         json.dumps([{**FINDING, "severity": "minor"}]),
         json.dumps([{**FINDING, "line": None}]),
+        json.dumps([{**FINDING, "line": 0}]),
         json.dumps([{"file": "a.py", "line": 3, "severity": "nit"}]),
+        f"{json.dumps([FINDING])}\n\nAn empty list would be:\n[]",
     ],
 )
 def test_an_answer_without_a_list_of_findings_fails(tmp_path, answer):

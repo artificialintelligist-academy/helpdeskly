@@ -18,7 +18,8 @@ def findings_in(answer: str) -> list[dict]:
     """Read the JSON list of findings that the answer of the review ends with.
 
     The list is empty when the review found nothing. Other text, even another
-    list, can come before it. ValueError means that there is no such list.
+    list, can come before it. ValueError means that there is no such list, or
+    that it is empty and another list makes it doubtful.
     """
     starts = list(re.finditer(r"^[ \t]*(\[)\s*[\]{]", answer, re.MULTILINE))
     if not starts:
@@ -26,6 +27,8 @@ def findings_in(answer: str) -> list[dict]:
     findings, _ = json.JSONDecoder().raw_decode(answer, starts[-1].start(1))
     if not all(is_finding(item) for item in findings):
         raise ValueError("not a list of findings")
+    if not findings and len(starts) > 1:
+        raise ValueError("an empty list after another list")
     return findings
 
 
@@ -36,6 +39,7 @@ def is_finding(item: object) -> bool:
         and all(isinstance(item.get(field), str) for field in TEXTS)
         and item["severity"] in LEVELS
         and isinstance(item.get("line"), int)
+        and item["line"] >= 1
     )
 
 
