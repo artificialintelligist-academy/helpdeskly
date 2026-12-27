@@ -34,6 +34,14 @@ class Turn:
     reply: str
 
 
+def questions_and_replies(turns: Sequence[Turn]) -> tuple[str, str]:
+    """What a ticket keeps: the messages and the replies, apart, by blank lines."""
+    return (
+        "\n\n".join(turn.question for turn in turns),
+        "\n\n".join(turn.reply for turn in turns),
+    )
+
+
 def ticket_key() -> str:
     """A key for the tags of one ticket, which the customer cannot know."""
     return secrets.token_hex(4)

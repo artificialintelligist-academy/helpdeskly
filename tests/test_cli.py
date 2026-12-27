@@ -84,5 +84,5 @@ def test_the_commands_are_these(capsys):
     with pytest.raises(SystemExit):
         main(["--help"])
 
-    commands = "{doctor,ask,chat,web,seed,pay-test-orders,tickets,mcp}"
+    commands = "{doctor,ask,chat,web,seed,pay-test-orders,tickets,handoffs,mcp}"
     assert commands in capsys.readouterr().out

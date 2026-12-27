@@ -3,6 +3,7 @@
 import json
 import sqlite3
 from dataclasses import dataclass
+from typing import Any
 
 from claude_agent_sdk import SessionKey, SessionStore, SessionStoreEntry
 
@@ -126,21 +127,38 @@ def conversation_exists(conn: sqlite3.Connection, conversation_id: str) -> bool:
     return row is not None
 
 
+def web_conversation(
+    conn: sqlite3.Connection, conversation_id: str
+) -> list[dict[str, Any]]:
+    """What was said on the chat page: each message with its reply, None without one."""
+    with conn:
+        rows = conn.execute(
+            "SELECT question, reply FROM web_messages WHERE session_id = ? ORDER BY id",
+            (conversation_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def forget_old_conversations(conn: sqlite3.Connection) -> int:
     """Delete the conversations untouched for KEEP_CONVERSATIONS_DAYS, and count them.
 
     A conversation is as old as the last thing kept of it, so one that a
     customer keeps coming back to is kept whole, with its first messages and
     every email address it used. That also covers the ones of which only the
-    email addresses or what the page shows were kept.
+    email addresses, what the page shows or a handoff were kept. A
+    conversation with a question that waits for the team is kept until a
+    person answers it, however old it is.
     """
     with conn:
         old = conn.execute(
             "SELECT session_id FROM ("
             "SELECT session_id, stored_at FROM conversation_entries "
             "UNION ALL SELECT session_id, stored_at FROM conversation_emails "
-            "UNION ALL SELECT session_id, stored_at FROM web_messages"
-            ") GROUP BY session_id HAVING MAX(stored_at) < datetime('now', ?)",
+            "UNION ALL SELECT session_id, stored_at FROM web_messages "
+            "UNION ALL SELECT session_id, answered_at FROM handoffs"
+            ") WHERE session_id NOT IN "
+            "(SELECT session_id FROM handoffs WHERE answered_at IS NULL) "
+            "GROUP BY session_id HAVING MAX(stored_at) < datetime('now', ?)",
             (f"-{KEEP_CONVERSATIONS_DAYS} days",),
         ).fetchall()
         for table in (
@@ -148,6 +166,8 @@ def forget_old_conversations(conn: sqlite3.Connection) -> int:
             "conversation_states",
             "conversation_emails",
             "web_messages",
+            "web_tickets",
+            "handoffs",
         ):
             conn.executemany(
                 f"DELETE FROM {table} WHERE session_id = ?",

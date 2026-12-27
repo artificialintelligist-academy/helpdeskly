@@ -11,6 +11,7 @@ from helpdeskly.conversations import (
     forget_old_conversations,
     save_state,
 )
+from helpdeskly.handoffs import hand_off, mark_answered, open_handoffs
 
 KEY = {"project_key": "-shop-claude-work", "session_id": "conversation-1"}
 
@@ -47,7 +48,10 @@ def test_conversations_untouched_for_30_days_are_forgotten():
         "conversation_states",
         "conversation_emails",
         "web_messages",
+        "web_tickets",
+        "handoffs",
     )
+    dated = ("conversation_entries", "conversation_emails", "web_messages")
     with closing(storage.connect()) as conn:
         store = ConversationStore(conn)
         for session_id, days in [("old", 31), ("recent", 29)]:
@@ -60,13 +64,22 @@ def test_conversations_untouched_for_30_days_are_forgotten():
                     "INSERT INTO web_messages (session_id, question) VALUES (?, 'Hi')",
                     (session_id,),
                 )
-                for table in kept_in:
-                    if table != "conversation_states":
-                        conn.execute(
-                            f"UPDATE {table} SET stored_at = datetime('now', ?) "
-                            "WHERE session_id = ?",
-                            (f"-{days} days", session_id),
-                        )
+                conn.execute(
+                    "INSERT INTO web_tickets (session_id, last_message_id) "
+                    "VALUES (?, 1)",
+                    (session_id,),
+                )
+                conn.execute(
+                    "INSERT INTO handoffs (session_id, reply_to, summary, answered_at) "
+                    "VALUES (?, 'lucia.martin@example.com', 'Hi', datetime('now', ?))",
+                    (session_id, f"-{days} days"),
+                )
+                for table in dated:
+                    conn.execute(
+                        f"UPDATE {table} SET stored_at = datetime('now', ?) "
+                        "WHERE session_id = ?",
+                        (f"-{days} days", session_id),
+                    )
 
         assert forget_old_conversations(conn) == 1
 
@@ -94,3 +107,27 @@ def test_a_conversation_a_customer_comes_back_to_is_kept_whole():
 
         for table in ("conversation_emails", "web_messages"):
             assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 1
+
+
+def test_a_conversation_that_waits_for_the_team_is_kept_until_it_is_answered():
+    with closing(storage.connect()) as conn:
+        asyncio.run(
+            ConversationStore(conn).append(KEY, [{"type": "user", "uuid": "entry-1"}])
+        )
+        hand_off(conn, KEY["session_id"], "marco.rossi@example.com", None, "Decaf?")
+        with conn:
+            conn.execute(
+                "UPDATE conversation_entries "
+                "SET stored_at = datetime('now', '-31 days')"
+            )
+
+        assert forget_old_conversations(conn) == 0
+
+        [handoff] = open_handoffs(conn)
+        mark_answered(conn, handoff.id)
+        with conn:
+            conn.execute(
+                "UPDATE handoffs SET answered_at = datetime('now', '-31 days')"
+            )
+
+        assert forget_old_conversations(conn) == 1

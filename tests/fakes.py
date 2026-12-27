@@ -19,6 +19,7 @@ QUESTION = "Where is my order 1042?"
 ANSWER = "A person from the team will check order 1042 and reply by email."
 ORDER_ANSWER = "Your order 1042 was shipped. It has 2 bags of coffee and a grinder."
 NEW_ADDRESS = "Calle Mayor 5, 28013 Madrid"
+HANDOFF_SUMMARY = "Wants the money of order 1044 back; told that a person will reply."
 REQUEST_ID = "req_011HelpdesklyTest"
 UNOPENED = "Coffee can only be returned in its unopened bag, with the seal intact. "
 HYGIENE = (
@@ -251,6 +252,18 @@ def change_address_call(
     }
 
 
+def hand_off_call(tool_use_id, order_number=None, reply_to="marco.rossi@example.com"):
+    tool_input = {"reply_to": reply_to, "summary": HANDOFF_SUMMARY}
+    if order_number is not None:
+        tool_input["order_number"] = order_number
+    return {
+        "type": "tool_use",
+        "id": tool_use_id,
+        "name": "hand_off_to_team",
+        "input": tool_input,
+    }
+
+
 def shop_call(call):
     """The tool call as Claude makes it through the Agent SDK, by its full name."""
     return {**call, "name": TOOL_PREFIX + call["name"]}
@@ -272,7 +285,7 @@ def payments(stripe=None):
 
 def fake_shop(conn, stripe=None):
     """The shop the tools work with, with its payments in a fake Stripe."""
-    return Shop(conn, payments(stripe))
+    return Shop(conn, payments(stripe), "conversation-1")
 
 
 def order_1042():

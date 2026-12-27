@@ -5,6 +5,7 @@ import logging
 import sqlite3
 import tempfile
 import time
+import uuid
 import warnings
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -55,6 +56,7 @@ from helpdeskly.pricing import charge, cost_of_models
 from helpdeskly.tools import (
     ALLOWED_TOOLS,
     CHANGE_ADDRESS_TOOL,
+    HAND_OFF_TOOL,
     REFUND_TOOL,
     SERVER_NAME,
     TOOL_PREFIX,
@@ -95,8 +97,15 @@ dates or amounts. Your tools do not say when a parcel should arrive, so never \
 say or suggest that an order is late or delayed, or that it is taking long, \
 however long ago it was shipped. Say instead that you cannot see a delivery \
 date. When your tools cannot answer, say that a person from the team will \
-check and reply by email. The team always gets the request, so say it as a \
-fact, never as an offer such as "if you want". That includes a refund that \
+check and reply by email. The team only knows what hand_off_to_team tells \
+them, so call it before every reply which says that a person will check, \
+approve, explain or reply, whatever the reason, and whenever the customer asks \
+for a person. It needs an email address to reply to: if the customer has not \
+given any, ask for it, and do not say yet that a person will reply. Once the \
+question is handed off, say that a person will check it and reply by email. \
+Never say or suggest that somebody has already looked at it, and never make it \
+an offer such as "if you want". If hand_off_to_team fails, say that the question did not reach the team \
+and ask the customer to write again later. All of this includes a refund that \
 refund_order does not make: say that a person from the team will check the \
 request and reply by email, and do not offer other ways to get the money \
 back. When refund_order says that the refund is pending approval, say that a \
@@ -193,14 +202,15 @@ def shop_permissions(shop: Shop, confirm: Confirm) -> CanUseTool:
     database and not from what Claude wrote, and the change is made only if
     they confirm. A call that has nothing to confirm runs, and the tool says
     why it changed nothing. A refund runs: the tool refunds only a cancelled
-    order, and Stripe can hold it until a person of the team approves it.
-    Any other tool is denied.
+    order, and Stripe can hold it until a person of the team approves it. A
+    handoff runs too: it only leaves a note for the team. Any other tool is
+    denied.
     """
 
     async def can_use_tool(
         name: str, tool_input: dict[str, Any], context: ToolPermissionContext
     ) -> PermissionResult:
-        if name == REFUND_TOOL.full_name:
+        if name in (REFUND_TOOL.full_name, HAND_OFF_TOOL.full_name):
             return PermissionResultAllow(updated_input=tool_input)
         if name != CHANGE_ADDRESS_TOOL.full_name:
             return PermissionResultDeny(message=f"{name} is not a shop tool.")
@@ -254,9 +264,9 @@ def agent_options(
     model: str,
     effort: Effort,
     confirm: Confirm,
+    conversation_id: str,
     store: SessionStore | None = None,
-    resume: str | None = None,
-    new_id: str | None = None,
+    resume: bool = False,
 ) -> ClaudeAgentOptions:
     """How the Agent SDK must run Claude to answer the shop's customers.
 
@@ -272,14 +282,14 @@ def agent_options(
     files, the transcript of the conversation among them, in the given
     folder instead of the home folder, where the computer's own Claude Code
     keeps its sign-in and its connectors. With a store, the SDK copies the
-    transcript there too, and with resume it goes on with that conversation.
-    With new_id, a new conversation gets that id, a UUID, and not a random one.
+    transcript there too, and with resume it goes on with the conversation
+    that has this id. Without it, a new conversation gets the id, a UUID.
     """
     workdir = storage.folder_of(conn) / WORK_FOLDER
     config = folder / "claude"
     workdir.mkdir(exist_ok=True)
     config.mkdir()
-    shop = Shop(conn, payments)
+    shop = Shop(conn, payments, conversation_id)
     return ClaudeAgentOptions(
         model=model,
         effort=effort,
@@ -301,8 +311,8 @@ def agent_options(
         setting_sources=[],
         cwd=workdir,
         session_store=store,
-        resume=resume,
-        session_id=new_id,
+        resume=conversation_id if resume else None,
+        session_id=None if resume else conversation_id,
         max_turns=MAX_TURNS,
         include_partial_messages=True,
         env={**AGENT_ENVIRONMENT, "CLAUDE_CONFIG_DIR": str(config)},
@@ -323,8 +333,9 @@ class Conversation:
     With a store, the conversation is kept there, and it can go on another
     day: a new Conversation with the same store and resume set to its id
     starts where it was left. Without one, it is gone once it closes. A new
-    conversation gets a random id, or new_id when the caller needs to know
-    it before Claude answers.
+    conversation gets a random id, or new_id when the caller already chose
+    one, and has it from the start: a question handed off to the team carries
+    the id of its conversation.
     """
 
     def __init__(
@@ -342,7 +353,7 @@ class Conversation:
         self.model = model
         self._conn = conn
         self._kept = store is not None
-        self._first_id = resume or new_id
+        self.id = resume or new_id or str(uuid.uuid4())
         # A conversation that goes on may already have the policy in it.
         self._state = load_state(conn, resume) if resume else ConversationState()
         self._last_result: ResultMessage | None = None
@@ -355,26 +366,16 @@ class Conversation:
                 model,
                 effort,
                 confirm,
+                self.id,
                 store,
-                resume,
-                new_id,
+                resume=resume is not None,
             )
         )
-
-    @property
-    def id(self) -> str | None:
-        """The id to go on with the conversation.
-
-        A conversation that started without one has it once Claude has answered.
-        """
-        if self._last_result is not None:
-            return self._last_result.session_id
-        return self._first_id
 
     def _set_state(self, state: ConversationState) -> None:
         """Remember the state, also for another day when the conversation is kept."""
         self._state = state
-        if self._kept and self.id is not None:
+        if self._kept:
             save_state(self._conn, self.id, state)
 
     async def __aenter__(self) -> Self:

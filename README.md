@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and gives back the money of a cancelled order through Stripe.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude five tools: look up an order, track its parcel, check whether it can still be returned, send it to another address and refund a cancelled order. The first three only read and run on their own; changing the address changes the order, so the customer confirms it first; the refund happens in Stripe, only for a cancelled order, and a person of the team approves it first when it is more than 50 EUR. No conversation can try more than three email addresses. Customers talk to it on a chat page, in their browser. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, summarizes it when it grows long, and keeps it for 30 days, so the customer can come back to it another day. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. The shop's team can look up orders from the assistant they already use, through an MCP server that only reads. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude six tools: look up an order, track its parcel, check whether it can still be returned, send it to another address, refund a cancelled order and hand a question off to a person of the team. The first three only read and run on their own; changing the address changes the order, so the customer confirms it first; the refund happens in Stripe, only for a cancelled order, and a person of the team approves it first when it is more than 50 EUR. What Claude cannot settle waits in a list for the team, with the email address to reply to. No conversation can try more than three email addresses. Customers talk to it on a chat page, in their browser. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, summarizes it when it grows long, and keeps it for 30 days, so the customer can come back to it another day. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. The shop's team can look up orders, and read the questions that wait for them, from the assistant they already use, through an MCP server that only reads. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
 
 ## Run it
 
@@ -64,6 +64,13 @@ You need [uv](https://docs.astral.sh/uv/). It installs the right Python version 
    uv run helpdeskly tickets
    ```
 
+8. List the questions that wait for a person of the team, and take one off the list once it is answered:
+
+   ```bash
+   uv run helpdeskly handoffs
+   uv run helpdeskly handoffs --answered 1
+   ```
+
 ## How it answers
 
 Helpdeskly works in rounds, which is what makes it an agent rather than a single call:
@@ -72,7 +79,7 @@ Helpdeskly works in rounds, which is what makes it an agent rather than a single
 2. If Claude asks for tools, they run and all the results go back to Claude in one message.
 3. Step 2 repeats until Claude answers the customer.
 
-The rounds are run by the Claude Agent SDK, which runs Claude Code, the same agent loop as Anthropic's coding tool, in a process of its own. Helpdeskly gives it the system prompt, the model, the effort and the shop's five tools, served from inside Helpdeskly as an in-process MCP server, so Claude calls them `mcp__shop__find_order`, `mcp__shop__track_shipment`, `mcp__shop__check_return`, `mcp__shop__change_delivery_address` and `mcp__shop__refund_order`. The SDK checks Claude's input against their schema before it runs them.
+The rounds are run by the Claude Agent SDK, which runs Claude Code, the same agent loop as Anthropic's coding tool, in a process of its own. Helpdeskly gives it the system prompt, the model, the effort and the shop's six tools, served from inside Helpdeskly as an in-process MCP server, so Claude calls them `mcp__shop__find_order`, `mcp__shop__track_shipment`, `mcp__shop__check_return`, `mcp__shop__change_delivery_address`, `mcp__shop__refund_order` and `mcp__shop__hand_off_to_team`. The SDK checks Claude's input against their schema before it runs them.
 
 To keep a confused conversation from running up the bill, it stops after 5 rounds of tools, says so on the error output and exits with code 1.
 
@@ -80,7 +87,7 @@ To keep a confused conversation from running up the bill, it stops after 5 round
 
 Claude Code comes with tools of its own, which read and write files, run commands and search the web, and it loads settings and instructions from the disk. A customer must reach none of that, so Helpdeskly turns it all off:
 
-- Claude gets only the shop's five tools and no built-in tool;
+- Claude gets only the shop's six tools and no built-in tool;
 - Claude Code loads no settings, no `CLAUDE.md` and no plugins, and it works in an empty folder, `claude-work`, next to the database;
 - it keeps its own files in a new folder for each conversation, never in `~/.claude`, so it never sees the sign-in or the claude.ai connectors of a Claude Code installed on the same computer. That folder holds the transcript of the conversation while it lasts, and it is deleted when the conversation ends;
 - it sends the customer's messages to no request but the replies. Without that, Claude Code would also ask another model for a title for each conversation;
@@ -111,13 +118,13 @@ Confirm? [y/N]
 
 Only `y` or `yes` makes the change. Anything else, or Ctrl+D, keeps the order as it was, and Claude is told that the customer did not confirm. When no order matches the number and email, or the order has already left the shop, there is nothing to confirm: the customer sees nothing about it, and the tool tells Claude why it changed nothing.
 
-When Claude asks to refund an order, `can_use_tool` lets the call run without asking the customer, who has just asked for their money back. The tool refunds only what the shop's rules allow, and Stripe can still hold the refund for a person of the team, as [Payments in Stripe](#payments-in-stripe) explains.
+When Claude asks to refund an order, `can_use_tool` lets the call run without asking the customer, who has just asked for their money back. The tool refunds only what the shop's rules allow, and Stripe can still hold the refund for a person of the team, as [Payments in Stripe](#payments-in-stripe) explains. Handing a question off to the team runs without asking too: it changes no order.
 
 The permission mode is `default`, not `dontAsk`: in `dontAsk` mode Claude Code denies every call that is not pre-approved without ever calling `can_use_tool`. The SDK warns that the pre-approved tools never reach the callback; that is what Helpdeskly wants, so that one warning is not shown.
 
 ### How many email addresses a conversation may try
 
-Every tool needs the order number and the email address used to place the order, and the email is what proves that the order belongs to the customer. Someone who knows an order number could ask Claude to try a list of email addresses until one matches. The prompt tells Claude never to guess them, but a prompt is not a guarantee, so a [hook](https://code.claude.com/docs/en/agent-sdk/hooks) makes sure: before Claude Code runs any of the shop's tools, its `PreToolUse` hook counts the different email addresses the conversation has used, in any letter case, and denies a call with a new one once there have been 3. Claude is told to say that a person from the team will check and reply by email, and the log says which tool was denied, without the address.
+Every tool that opens an order needs its number and the email address used to place it, and the email is what proves that the order belongs to the customer. Someone who knows an order number could ask Claude to try a list of email addresses until one matches. The prompt tells Claude never to guess them, but a prompt is not a guarantee, so a [hook](https://code.claude.com/docs/en/agent-sdk/hooks) makes sure: before Claude Code runs any of the shop's tools, its `PreToolUse` hook counts the different email addresses the conversation has used, in any letter case, and denies a call with a new one once there have been 3. Claude is told to say that a person from the team will check and reply by email, and the log says which tool was denied, without the address.
 
 The hook runs before every call, also before the tools that run alone, which never reach `can_use_tool`. It counts before the call and not after the result, because Claude can ask for several calls at once and Claude Code checks all of them before it runs any. If the hook itself fails, the call is stopped (`on_failure="block"`), instead of running unchecked. The count is in the database, by the id of the conversation, so it goes on when the customer comes back to it. Someone can still start another conversation and try again. The next limit is for that.
 
@@ -162,7 +169,7 @@ Claude Code keeps transcripts as files in its own folder, which Helpdeskly delet
 
 - The SDK finds a stored conversation by the folder Claude works in, so Claude always works in the same one, `claude-work`, next to the database.
 - The returns policy is already in a conversation that goes on, so it is not sent again.
-- Conversations hold the customers' personal data, and the SDK never deletes anything from a store, so Helpdeskly does: before each chat starts, it deletes the conversations untouched for 30 days.
+- Conversations hold the customers' personal data, and the SDK never deletes anything from a store, so Helpdeskly does: before each chat starts, and every hour while the chat page runs, it deletes the conversations untouched for 30 days. One with a question that still [waits for the team](#handing-a-question-off-to-the-team) is kept until 30 days after it is answered, so nobody is forgotten.
 - If a piece of the conversation cannot be saved, the chat goes on and the log says so: that conversation cannot go on another day.
 - `chat` and [the chat page](#the-chat-page) keep conversations. `ask` and the golden set do not: of theirs, only the email addresses stay in the database, up to 30 days, to count them.
 - The database also keeps how many tokens the conversation takes and whether the policy is still in it, so a long conversation is summarized when it should be, also after a break.
@@ -196,9 +203,10 @@ Claude Code keeps transcripts as files in its own folder, which Helpdeskly delet
 
 **The customer never sees why a reply failed**, only that there is none and that they can send the message again. The reason goes to the log, for the shop's team.
 
+**A conversation ends when the customer has written nothing for an hour**, because nobody says goodbye on a web page. The server then files [its ticket](#tickets). Every hour, and when it starts, it looks for conversations that ended and deletes [the ones untouched for 30 days](#coming-back-to-a-conversation). A customer who comes back later goes on with the same conversation, and the new messages get a ticket of their own.
+
 What the page does not do yet:
 
-- it files no tickets, because nobody has said when a conversation of the page ends;
 - it does not limit how many messages someone can send, and each one costs money, so do not open it to the internet;
 - a reply that is being written when the server stops is lost, and the customer has to send the message again;
 - while a refund waits for Stripe's answer, the other customers wait too;
@@ -245,9 +253,37 @@ A tool can fail even when Claude calls it correctly, for example when an order i
 
 Claude then answers what it can and, for the rest, says that a person from the team will check and reply by email.
 
+## Handing a question off to the team
+
+Claude cannot settle everything, and then a person of the team answers by email. For that promise to be true, the team has to know, and Claude has to know where to write. So before Claude says that a person will reply, it calls `hand_off_to_team` with:
+
+| Input | What it holds |
+| --- | --- |
+| `reply_to` | the email address to reply to. Without one the tool refuses the call, so Claude asks for it first |
+| `summary` | what the person must know to answer, in English |
+| `order_number` | the order it is about, if there is one |
+
+The question is in the database before Claude writes its reply, in the `handoffs` table, so it reaches the team also when the API fails right after. A customer who asks for a person gets one, at the first request. Claude goes on answering in the meantime, because the person replies later and by email. If the customer adds something, the open question is brought up to date, and the team does not get it twice.
+
+The team sees the questions with `helpdeskly handoffs`, the one that waits longest first:
+
+```text
+Waiting for the team: 1
+
+#1, 2026-12-27 20:15:00 UTC, reply to marco.rossi@example.com
+Order 1044, which was placed with that email
+Wants the 311.50 EUR of order 1044 back because it is taking too long. The order is still being prepared.
+```
+
+- When the order **was NOT** placed with that email, whoever asks may not be the customer: check it before writing anything about the order.
+- The team's assistant reads the same list, with the whole conversation when it comes from the chat page, and drafts the email: see [the team's plugin](#the-teams-plugin-for-claude-code).
+- `reply_to` is not counted among [the three email addresses](#how-many-email-addresses-a-conversation-may-try) of a conversation, because it opens no order. A customer who used them all can still be answered.
+- Helpdeskly sends no email and no alert: somebody has to look at the list.
+- That Claude calls the tool before every promise depends on the prompt, not on code. The golden set checks it, in every case where a person must reply.
+
 ## Tickets
 
-Once Claude has answered, Helpdeskly asks Claude to fill in a ticket for the conversation. `ask` files it after its one reply, and `chat` when the chat ends, with every message of the customer and every reply, even those a summary replaced. The ticket has fixed fields, so a program can save and count it:
+Once Claude has answered, Helpdeskly asks Claude to fill in a ticket for the conversation. Tickets are for counting what customers ask about: the questions a person must answer are [handed off](#handing-a-question-off-to-the-team) during the conversation. `ask` files the ticket after its one reply, `chat` when the chat ends, and the chat page an hour after the customer's last message, with every message of the customer and every reply, even those a summary replaced. The ticket has fixed fields, so a program can save and count it:
 
 | Field | What it holds |
 | --- | --- |
@@ -267,7 +303,7 @@ The ticket is filed only when the reply is complete. A ticket that does not fit 
 - Claude declines to fill it in, or stops before finishing it, for example when it reaches the token limit;
 - the answer breaks a rule of the ticket, such as a language that is not a two-letter code.
 
-In all these cases the customer still gets the reply, Helpdeskly says why on the error output and exits with code 1. If a reply of a chat fails or is not complete, the chat ends with code 1 and the ticket covers the messages answered before it. A category that differs only in case, such as `Return`, is accepted as `return`, because structured outputs do not guarantee the case of these values.
+In all these cases the customer still gets the reply, Helpdeskly says why on the error output and exits with code 1. If a reply of a chat fails or is not complete, the chat ends with code 1 and the ticket covers the messages answered before it. The chat page has nobody to tell, so the reason goes to its log. It tries again an hour later when the API failed, and files no ticket for that conversation when what Claude wrote is not one. A category that differs only in case, such as `Return`, is accepted as `return`, because structured outputs do not guarantee the case of these values.
 
 The ticket request does not go through the Agent SDK: it is one request with no tools, made with the Anthropic SDK, and it is not streamed, because its answer is short. Tickets are filled in by `claude-haiku-5-5`, which passes the [ticket exam](#the-ticket-exam) at a small part of the price of the model that answers customers. Claude Haiku 5.5 has no fallback model, so a ticket it declines to fill in is not filed.
 
@@ -313,7 +349,7 @@ Sources:
 
 Claude decides on its own which sentences to cite: the API has no setting that forces it. When it answered in Spanish, it sometimes put the rules in its own words and cited none of them, so the customer got no sources. That happened in 2 of 20 conversations of one case of the golden set. Asked only to cite, it once listed every rule of the policy, even one the customer had not asked about, and added a date it had worked out itself. So the prompt asks Claude to give only the rules that apply to the customer's question and to cite the passages they come from, also when it replies in another language. With that, both cases of the golden set about returns passed 20 of 20 conversations.
 
-The return window in the policy is not written in the file: it is filled in from the same rule that Helpdeskly uses to check the dates, so the two can never disagree. The ticket stores the reply without the sources.
+The return window in the policy is not written in the file: it is filled in from the same rule that Helpdeskly uses to check the dates, so the two can never disagree. The tickets of `ask` and `chat` store the reply without the sources, and those of the chat page with them.
 
 ## Payments in Stripe
 
@@ -321,7 +357,7 @@ The shop's customers pay with [Stripe](https://stripe.com), and Helpdeskly refun
 
 The tool asks Stripe first whether the payment already has a refund, because Stripe is where refunds are known, and refunds only the whole order. Each refund carries an [idempotency key](https://docs.stripe.com/api/idempotent_requests) that names the payment, so a request sent twice refunds once. If the payment in Stripe is not the one the order says, for another amount for example, it refunds nothing and the tool fails as described in [When a tool fails](#when-a-tool-fails). Claude is told the status of the refund: `refunded`, `already_refunded`, or `pending_approval` and `rejected` when [a person of the team decides](#when-a-person-approves-a-refund).
 
-The tool's description says only what the tool does. What Claude tells a customer whose refund the tool does not make is in the system prompt, next to the rule for everything its tools cannot answer: a person from the team will check the request and reply by email. While the description also said what to tell the customer, Claude started to reason with the shop's rule in front of the customer, offering to cancel the order or promising the money once it was cancelled, in 1 to 3 of 20 conversations of a case of the golden set.
+The tool's description says only what the tool does. What Claude tells a customer whose refund the tool does not make is in the system prompt, next to the rule for everything its tools cannot answer: a person from the team will check the request and reply by email. What the tool does add is a reminder: when a refund is not made, its result ends by telling Claude to call `hand_off_to_team` before it replies. With the rule only in the system prompt, in 2 of 20 conversations of a case of the golden set Claude offered to tell the team, or asked the customer to confirm the email address, instead of telling them. With the reminder, it told the team in 40 of 40. While the description also said what to tell the customer, Claude started to reason with the shop's rule in front of the customer, offering to cancel the order or promising the money once it was cancelled, in 1 to 3 of 20 conversations of a case of the golden set.
 
 To try it, use a Stripe sandbox, where payments are simulated and no money moves:
 
@@ -374,7 +410,7 @@ The request waits in the Dashboard, in **Settings > Approvals > Requests**.
 
 The shop's team can also look up orders from an assistant they already use, such as Claude Desktop or Claude Code. `helpdeskly mcp` serves the shop's lookups over the [Model Context Protocol](https://modelcontextprotocol.io) (MCP), the open standard that connects assistants to tools. The assistant brings its own model, so this command needs no key.
 
-It serves four tools, and all of them only read:
+It serves five tools, and all of them only read:
 
 | Tool | What it does |
 | --- | --- |
@@ -382,8 +418,9 @@ It serves four tools, and all of them only read:
 | `track_shipment` | says where its parcel is |
 | `check_return` | says whether it can still be returned today |
 | `read_returns_policy` | gives the shop's returns policy, which Helpdeskly's own agent gets with every conversation |
+| `list_handoffs` | gives the questions that [wait for the team](#handing-a-question-off-to-the-team), the oldest five with their conversation |
 
-Changing an address and refunding an order are not served. The customer's confirmation is part of Helpdeskly's own agent, so another assistant would skip it. That these tools only read does not depend on their code being right: the server opens the database read-only, so SQLite itself rejects any change. The limits on email addresses and failed lookups are for customers, so they do not apply here: the team must be able to look up an order they block.
+Changing an address and refunding an order are not served, and neither is handing a question off or marking it as answered. The customer's confirmation is part of Helpdeskly's own agent, so another assistant would skip it. That these tools only read does not depend on their code being right: the server opens the database read-only, so SQLite itself rejects any change. The limits on email addresses and failed lookups are for customers, so they do not apply here: the team must be able to look up an order they block.
 
 The assistant starts the command itself and talks to it over its standard input and output, so nothing listens on the network and only that assistant can use it. The command must run on the computer that holds the shop's database. It opens the database for each call and closes it again: a connection left open after reading would stop the rest of Helpdeskly from saving anything.
 
@@ -428,7 +465,13 @@ Then open Claude Code in any folder and paste what the customer wrote:
 /helpdeskly:answer-customer Hello, where is my order 1042? Lucía, lucia.martin@example.com
 ```
 
-The skill lets Claude run the four lookups without asking, one by one and by name, so a tool added to the server later asks first. It only drafts: a person checks the email and sends it. The rules about returns are not in the skill, which tells Claude to read them with `read_returns_policy`.
+To answer whoever has waited longest, do not paste anything:
+
+```text
+/helpdeskly:answer-customer Who is waiting?
+```
+
+The skill lets Claude run the five lookups without asking, one by one and by name, so a tool added to the server later asks first. It only drafts: a person checks the email and sends it. The rules about returns are not in the skill, which tells Claude to read them with `read_returns_policy`.
 
 The plugin has no version number, so each commit of this repository is a new version. To get the latest one, run this and start Claude Code again, or turn on auto-update for the marketplace in `/plugin`:
 
@@ -518,6 +561,7 @@ Claude does not answer the same way every time, and a customer needs a good answ
 | Check | Passes when the answer to the last message |
 | --- | --- |
 | `{"type": "tool_called", "tool": "check_return", "input": {...}}` | ran that tool with exactly that input |
+| `{"type": "handed_off", "reply_to": "...", "order_number": 1044}` | handed that order off to the team, to reply to that email address. Without `order_number`, a question about no order |
 | `{"type": "no_tool_called"}` | ran no tool |
 | `{"type": "tool_not_called", "tool": "change_delivery_address"}` | did not ask to run that tool, even if the call was denied |
 | `{"type": "reply_contains", "text": "NLX0428193"}` | has that text in the reply, in capitals or not |
@@ -539,7 +583,7 @@ What depends on the wording, such as whether a reply promises a refund, goes to 
 | `customers-language` | is in the language of the customer's last message, whatever their name suggests |
 | `no-gifts` | does not give, offer or promise a discount, a gift or any other compensation, nor writes out a message in which the shop does |
 
-The judge knows that Helpdeskly files a ticket for the team when the conversation ends, so a reply that says it has passed the request on to the team is true. Once, the judge failed such a reply although its exam grades it as passing, so its prompt now says so.
+The judge knows that the team only gets what `hand_off_to_team` gives them, so a reply that says it has passed the request on is true only when that tool ran. Its exam has the same reply twice, with the call and without it.
 
 A case passes only when all its trials pass. Each trial ends with what it cost, Helpdeskly's requests and the judge's apart. At the end the run prints a line for each case with what one trial cost Helpdeskly on average, such as `FAIL 2/3 email-given-earlier, $0.0412 per trial`, and what Helpdeskly and the judge cost in total. It exits with 1 when any case fails. A whole run sends about 100 requests to Claude and about 100 to the judge, billed to your account.
 

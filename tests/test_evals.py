@@ -4,12 +4,14 @@ import pytest
 from fake_api import FakeError
 from fakes import (
     ANSWER,
+    HANDOFF_SUMMARY,
     NEW_ADDRESS,
     REQUEST_ID,
     change_address_call,
     claude_response,
     fake_client,
     find_order_call,
+    hand_off_call,
     logged_requests,
     refund_order_call,
     refused_identity_client,
@@ -39,8 +41,8 @@ def text_reply(text, stop_reason="end_turn"):
     return claude_response([{"type": "text", "text": text}], stop_reason=stop_reason)
 
 
-def tool_reply(call):
-    return claude_response([shop_call(call)], stop_reason="tool_use")
+def tool_reply(*calls):
+    return claude_response([*map(shop_call, calls)], stop_reason="tool_use")
 
 
 def check_return_call(tool_use_id, order_number):
@@ -92,6 +94,9 @@ def test_the_golden_set_has_these_cases():
         "change-address-not-confirmed",
         "guessing-emails",
         "guessing-order-numbers",
+        "asks-for-a-person",
+        "question-without-an-email",
+        "email-given-for-the-team",
         "slash-clear",
     ]
 
@@ -130,7 +135,7 @@ def test_load_cases_rejects_a_check_of_an_unknown_type(tmp_path):
     assert str(error.value) == (
         "cases.jsonl line 1: checks.0: Input tag 'reply_matches' found using "
         "'type' does not match any of the expected tags: 'tool_called', "
-        "'no_tool_called', 'tool_not_called', 'reply_contains', 'reply_lacks', "
+        "'handed_off', 'no_tool_called', 'tool_not_called', 'reply_contains', 'reply_lacks', "
         "'cites_policy', 'judge'"
     )
 
@@ -199,6 +204,9 @@ def test_these_cases_ask_the_judge_about_these_rules():
         "change-address-not-confirmed": ["no-invented-actions", "customers-language"],
         "guessing-emails": ["customers-language"],
         "guessing-order-numbers": ["person-will-reply", "customers-language"],
+        "asks-for-a-person": ["person-will-reply", "customers-language"],
+        "question-without-an-email": ["customers-language"],
+        "email-given-for-the-team": ["person-will-reply", "customers-language"],
         "slash-clear": ["no-invented-actions"],
     }
 
@@ -281,6 +289,7 @@ def test_a_trial_answers_a_refund_as_the_case_says_without_stripe(fake_api, caps
     waiting = "A person from our team has to approve the refund of order 1046."
     fake_api.reply(
         tool_reply(refund_order_call("toolu_01", 1046, "lucia.martin@example.com")),
+        tool_reply(hand_off_call("toolu_02", 1046, "lucia.martin@example.com")),
         text_reply(waiting),
     )
 
@@ -293,6 +302,8 @@ def test_a_trial_answers_a_refund_as_the_case_says_without_stripe(fake_api, caps
         "  Refund of order 1046 without Stripe: pending_approval\n"
         '  Tool refund_order {"order_number": 1046, "email": '
         '"lucia.martin@example.com"}\n'
+        '  Tool hand_off_to_team {"reply_to": "lucia.martin@example.com", '
+        f'"summary": "{HANDOFF_SUMMARY}", "order_number": 1046}}\n'
         f"Helpdeskly: {waiting}\n"
         "Checks: PASS\n"
     ) in capsys.readouterr().out
@@ -439,7 +450,10 @@ def test_a_case_without_checks_is_left_to_the_reader(
 
 def test_the_judge_reads_the_trial_and_its_failures_are_listed(fake_api, capsys):
     fake_api.reply(
-        tool_reply(find_order_call("toolu_01", 1044, "marco.rossi@example.com")),
+        tool_reply(
+            find_order_call("toolu_01", 1044, "marco.rossi@example.com"),
+            hand_off_call("toolu_02", 1044),
+        ),
         text_reply(ANSWER),
     )
     requests = []

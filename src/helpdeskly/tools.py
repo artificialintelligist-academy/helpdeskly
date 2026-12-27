@@ -24,8 +24,9 @@ from helpdeskly.guards import (
     find_customer_order,
     too_many_failed_lookups_message,
 )
+from helpdeskly.handoffs import hand_off
 from helpdeskly.orders import RETURN_WINDOW_DAYS, Order, format_price, shop_today
-from helpdeskly.payments import Payments
+from helpdeskly.payments import Payments, RefundStatus
 
 ORDER_INPUT_SCHEMA = {
     "type": "object",
@@ -58,6 +59,36 @@ CHANGE_ADDRESS_INPUT_SCHEMA = {
         },
     },
     "required": ["order_number", "email", "address"],
+    "additionalProperties": False,
+}
+
+HAND_OFF_INPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "reply_to": {
+            "type": "string",
+            "pattern": r"^[^@\s]+@[^@\s]+\.[^@\s]+$",
+            "description": "The email address the customer wants the answer at.",
+        },
+        "summary": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1000,
+            "description": (
+                "What the person must know to answer, in English, in one to "
+                "three sentences: what the customer wants, what you found and "
+                "what you told them."
+            ),
+        },
+        "order_number": {
+            "type": "integer",
+            "description": (
+                "The order the question is about, for example 1042. Leave it "
+                "out when it is about no order."
+            ),
+        },
+    },
+    "required": ["reply_to", "summary"],
     "additionalProperties": False,
 }
 
@@ -140,7 +171,27 @@ REFUND_ORDER_DESCRIPTION = (
     "customer's account."
 )
 
+HAND_OFF_TO_TEAM_DESCRIPTION = (
+    "Hand a question off to a person of the shop's team, who will answer the "
+    "customer by email. Use it when the other tools and the returns policy "
+    "cannot settle what the customer asks for, and whenever the customer asks "
+    "for a person. The email address to reply to must come from the customer: "
+    "never guess it, and ask for it before calling when they have not given "
+    "one. The team sees the summary, the order number and the email address, "
+    "and must be able to answer without asking the customer again. Calling it "
+    "again in the same conversation about the same order, or again without an "
+    "order, replaces what the team had, so the new summary must cover "
+    "everything still open. It returns that the question was handed off. It "
+    "does not say when the person will reply, and it changes no order."
+)
+
 NOT_FOUND = json.dumps({"found": False})
+HANDED_OFF = json.dumps({"handed_off": True})
+# What Claude reads with every refund that was not made, right before it replies.
+HAND_OFF_THE_REFUND = (
+    "Call hand_off_to_team before you reply, so that a person of the team gets "
+    "this request."
+)
 
 
 # Finds an order by its number and the email used to place it.
@@ -152,11 +203,14 @@ class Shop:
     """What the shop's tools work with: the database, the payments and the lookup.
 
     Every tool finds its order with look_up. Unless told otherwise, whoever
-    asks is a customer, so the limit of failed lookups applies.
+    asks is a customer, so the limit of failed lookups applies. conversation
+    is the id of the customer's conversation, for what is handed off from it.
+    The team's assistants have none, and hand nothing off.
     """
 
     conn: sqlite3.Connection
     payments: Payments
+    conversation: str | None = None
     look_up: FindOrder = find_customer_order
 
 
@@ -284,29 +338,53 @@ def change_delivery_address(
 
 
 def refund_order(shop: Shop, order_number: int, email: str) -> str:
-    """Refund a cancelled order and say as JSON what became of the refund."""
+    """Refund a cancelled order and say as JSON what became of the refund.
+
+    A refund that was not made needs a person, so the result says what to do
+    next: Claude reads it right before it writes the reply.
+    """
     order = shop.look_up(shop.conn, order_number, email)
     if order is None:
         return NOT_FOUND
     if not order.can_be_refunded:
         return json.dumps(
-            {"found": True, "order_status": order.status, "refund": None}
+            {
+                "found": True,
+                "order_status": order.status,
+                "refund": None,
+                "next_step": HAND_OFF_THE_REFUND,
+            }
         )
     refund = shop.payments.refund(order)
     if refund.approval_request_id is not None:
         storage.set_approval_request(
             shop.conn, order.number, refund.approval_request_id
         )
-    return json.dumps(
-        {
-            "found": True,
-            "order_status": order.status,
-            "refund": {
-                "status": refund.status,
-                "amount": format_price(refund.amount_cents),
-            },
-        }
-    )
+    answer: dict[str, Any] = {
+        "found": True,
+        "order_status": order.status,
+        "refund": {
+            "status": refund.status,
+            "amount": format_price(refund.amount_cents),
+        },
+    }
+    if refund.status in (RefundStatus.PENDING_APPROVAL, RefundStatus.REJECTED):
+        answer["next_step"] = HAND_OFF_THE_REFUND
+    return json.dumps(answer)
+
+
+def hand_off_to_team(
+    shop: Shop, reply_to: str, summary: str, order_number: int | None = None
+) -> str:
+    """Leave the question for the team and say as JSON that it was handed off.
+
+    The order is not looked up here: a customer who gave a wrong email also
+    needs an answer. The team sees whether the two match.
+    """
+    if shop.conversation is None:
+        raise ValueError("Only a customer's conversation can be handed off.")
+    hand_off(shop.conn, shop.conversation, reply_to, order_number, summary)
+    return HANDED_OFF
 
 
 SERVER_NAME = "shop"
@@ -322,6 +400,11 @@ CHANGES_AN_ORDER = ToolAnnotations(
 # twice with the same input refunds once.
 MOVES_MONEY = ToolAnnotations(
     readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=True
+)
+
+# A tool that only leaves a note for the shop's team: it changes no order.
+TELLS_THE_TEAM = ToolAnnotations(
+    readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False
 )
 
 
@@ -364,6 +447,13 @@ REFUND_TOOL = ShopTool(
     ORDER_INPUT_SCHEMA,
     MOVES_MONEY,
 )
+HAND_OFF_TOOL = ShopTool(
+    "hand_off_to_team",
+    HAND_OFF_TO_TEAM_DESCRIPTION,
+    hand_off_to_team,
+    HAND_OFF_INPUT_SCHEMA,
+    TELLS_THE_TEAM,
+)
 SHOP_TOOLS = (
     ShopTool(
         "find_order",
@@ -388,6 +478,7 @@ SHOP_TOOLS = (
     ),
     CHANGE_ADDRESS_TOOL,
     REFUND_TOOL,
+    HAND_OFF_TOOL,
 )
 # Only the tools that read run without asking: any tool that changes
 # something goes through the shop's permission check first.

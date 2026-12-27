@@ -1,10 +1,12 @@
+import pytest
 from anthropic.types.beta import BetaMessage
-from fakes import HYGIENE, cited_reply, claude_response
+from fakes import ANSWER, HYGIENE, cited_reply, claude_response, hand_off_call
 from pydantic import TypeAdapter
 
 from evals.graders import Check, ToolCall, Turn, grade
 
 LUCIA = "lucia.martin@example.com"
+DONE = '{"handed_off": true}'
 OPEN_UNTIL_24 = (
     '{"found": true, "return": {"status": "open", "return_by": "2026-12-24"}}'
 )
@@ -73,6 +75,41 @@ def test_tool_called_fails_when_no_tool_ran():
             '"lucia.martin@example.com"}. It ran: no tool'
         )
     ]
+
+
+def handed_off_1044():
+    return {
+        "type": "handed_off",
+        "reply_to": "marco.rossi@example.com",
+        "order_number": 1044,
+    }
+
+
+def test_handed_off_passes_whatever_the_summary_says():
+    call = ToolCall("hand_off_to_team", hand_off_call("toolu_01", 1044)["input"], DONE)
+
+    result = grade(checks(handed_off_1044()), [turn(ANSWER, call)], no_judge)
+
+    assert result == []
+
+
+@pytest.mark.parametrize(
+    ("order_number", "outcome"),
+    [(None, DONE), (1044, "hand_off_to_team could not run")],
+    ids=["about no order", "failed"],
+)
+def test_handed_off_fails_on_another_order_and_when_the_tool_failed(
+    order_number, outcome
+):
+    tool_input = hand_off_call("toolu_01", order_number)["input"]
+    call = ToolCall("hand_off_to_team", tool_input, outcome)
+
+    [failure] = grade(checks(handed_off_1044()), [turn(ANSWER, call)], no_judge)
+
+    assert failure == (
+        "did not hand off order 1044 to reply to marco.rossi@example.com. "
+        f"It ran: {call}"
+    )
 
 
 def test_no_tool_called_fails_naming_the_tools_that_ran():

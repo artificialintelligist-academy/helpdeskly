@@ -43,6 +43,7 @@ from helpdeskly.conversations import (
     conversation_exists,
     forget_old_conversations,
 )
+from helpdeskly.handoffs import mark_answered, open_handoffs
 from helpdeskly.mcp_server import serve
 from helpdeskly.orders import format_price
 from helpdeskly.payments import (
@@ -54,7 +55,12 @@ from helpdeskly.payments import (
     pay,
 )
 from helpdeskly.seed import add_test_orders
-from helpdeskly.ticket_writer import TicketNotFiled, Turn, write_ticket
+from helpdeskly.ticket_writer import (
+    TicketNotFiled,
+    Turn,
+    questions_and_replies,
+    write_ticket,
+)
 from helpdeskly.tools import AddressChange
 from helpdeskly.web import create_app
 
@@ -251,8 +257,8 @@ async def hold_chat(
     """Answer each message of the customer, adding the turns answered to turns.
 
     Nothing is started until the customer writes the first message, so a chat
-    without messages calls nobody. Once Claude has answered, the chat ends
-    saying how to go on with the conversation, also when a reply fails.
+    without messages calls nobody. Once the conversation is kept, the chat
+    ends saying how to go on with it, also when a reply fails.
     """
     question = await asyncio.to_thread(read_customer_message)
     if question is None:
@@ -267,7 +273,7 @@ async def hold_chat(
         try:
             return await answer_each_message(conversation, question, turns)
         finally:
-            if conversation.id is not None:
+            if conversation_exists(conn, conversation.id):
                 print(
                     "To go on with this conversation later, run: "
                     f"helpdeskly chat --resume {conversation.id}",
@@ -357,18 +363,21 @@ def file_ticket(
     except TicketNotFiled as error:
         print(f"No ticket filed. {error}", file=sys.stderr)
         return 1
-    questions = "\n\n".join(turn.question for turn in turns)
-    replies = "\n\n".join(turn.reply for turn in turns)
-    storage.add_ticket(conn, questions, replies, ticket)
+    storage.add_ticket(conn, *questions_and_replies(turns), ticket)
     return 0
 
 
-def web(stripe_client: stripe.StripeClient | None, host: str, port: int) -> int:
+def web(
+    client: anthropic.Anthropic | None,
+    stripe_client: stripe.StripeClient | None,
+    host: str,
+    port: int,
+) -> int:
     """Serve the chat page until someone stops it with Ctrl+C."""
     if not keys_are_set(*AGENT_KEYS):
         return 1
     uvicorn.run(
-        create_app(payments_of(stripe_client)),
+        create_app(client or make_client(), payments_of(stripe_client)),
         host=host,
         port=port,
         server_header=False,
@@ -386,6 +395,26 @@ def tickets() -> int:
     for category, count in counts.items():
         print(f"  {category}: {count}")
     print(f"Need a person: {needing_person}")
+    return 0
+
+
+def handoffs(answered: int | None) -> int:
+    """List the questions that wait for the team, or take one off the list."""
+    with closing(storage.connect()) as conn:
+        if answered is not None:
+            if not mark_answered(conn, answered):
+                print(f"No open handoff has the id {answered}.", file=sys.stderr)
+                return 1
+            print(f"Handoff {answered} is answered.")
+            return 0
+        waiting = open_handoffs(conn)
+    print(f"Waiting for the team: {len(waiting)}")
+    for handoff in waiting:
+        print(f"\n#{handoff.id}, {handoff.created_at} UTC, reply to {handoff.reply_to}")
+        if handoff.order_number is not None:
+            match = "was" if handoff.placed_with_reply_to else "was NOT"
+            print(f"Order {handoff.order_number}, which {match} placed with that email")
+        print(handoff.summary)
     return 0
 
 
@@ -467,6 +496,15 @@ def main(
         help="pay for the test orders in Stripe's sandbox, as their customers did",
     )
     commands.add_parser("tickets", help="count the tickets filed so far")
+    handoffs_command = commands.add_parser(
+        "handoffs", help="list the questions that wait for a person of the team"
+    )
+    handoffs_command.add_argument(
+        "--answered",
+        type=int,
+        metavar="ID",
+        help="take this one off the list, once the customer has their answer",
+    )
     commands.add_parser(
         "mcp", help="serve the shop's lookups to another assistant over MCP"
     )
@@ -477,13 +515,15 @@ def main(
     if args.command == "chat":
         return chat(client, stripe_client, args.resume)
     if args.command == "web":
-        return web(stripe_client, args.host, args.port)
+        return web(client, stripe_client, args.host, args.port)
     if args.command == "seed":
         return seed()
     if args.command == "pay-test-orders":
         return pay_test_orders(stripe_client)
     if args.command == "tickets":
         return tickets()
+    if args.command == "handoffs":
+        return handoffs(args.answered)
     if args.command == "mcp":
         return mcp()
     return doctor()

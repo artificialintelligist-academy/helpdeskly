@@ -108,7 +108,13 @@ def test_ask_leaves_the_computers_own_claude_code_alone(fake_api, tmp_path):
 def test_claude_code_gets_no_stripe_key(tmp_path):
     with closing(storage.connect()) as conn:
         options = agent_options(
-            conn, payments(), tmp_path, MODEL, REPLY_EFFORT, never_confirm
+            conn,
+            payments(),
+            tmp_path,
+            MODEL,
+            REPLY_EFFORT,
+            never_confirm,
+            "4b1e9a62-1c1f-4c8e-9d1a-6f0c2a7e5b30",
         )
 
     assert options.env["STRIPE_API_KEY"] == ""

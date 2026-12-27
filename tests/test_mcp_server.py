@@ -12,7 +12,8 @@ from mcp import Client, MCPError, StdioServerParameters
 from helpdeskly import storage
 from helpdeskly.cli import main
 from helpdeskly.guards import MAX_FAILED_LOOKUPS
-from helpdeskly.mcp_server import mcp_server
+from helpdeskly.handoffs import hand_off
+from helpdeskly.mcp_server import HANDOFFS_AT_ONCE, mcp_server
 from helpdeskly.policy import returns_policy
 
 LUCIA_1042 = {"order_number": 1042, "email": "lucia.martin@example.com"}
@@ -40,6 +41,7 @@ def test_other_assistants_get_exactly_these_tools_and_all_of_them_only_read():
         ("track_shipment", True),
         ("check_return", True),
         ("read_returns_policy", True),
+        ("list_handoffs", True),
     ]
 
 
@@ -59,6 +61,34 @@ def test_another_assistant_can_read_the_returns_policy():
 
     assert not result.is_error
     assert returns_policy() in result.content[0].text
+
+
+def test_another_assistant_gets_the_oldest_handoffs_with_their_conversation():
+    main(["seed"])
+    marco = "marco.rossi@example.com"
+    with closing(storage.connect()) as conn:
+        with conn:
+            conn.execute(
+                "INSERT INTO web_messages (session_id, question, reply) "
+                "VALUES ('conversation-0', 'Money back!', 'A person will reply.')"
+            )
+        for number in range(HANDOFFS_AT_ONCE + 1):
+            hand_off(conn, f"conversation-{number}", marco, 1044, "Wants a refund.")
+
+    result = json.loads(call("list_handoffs", {}).content[0].text)
+
+    assert result["waiting"] == HANDOFFS_AT_ONCE + 1
+    assert [handoff["id"] for handoff in result["handoffs"]] == [1, 2, 3, 4, 5]
+    oldest = result["handoffs"][0]
+    del oldest["created_at"]
+    assert oldest == {
+        "id": 1,
+        "reply_to": marco,
+        "order_number": 1044,
+        "placed_with_reply_to": True,
+        "summary": "Wants a refund.",
+        "conversation": [{"question": "Money back!", "reply": "A person will reply."}],
+    }
 
 
 def test_an_input_that_breaks_the_schema_says_what_is_wrong():
