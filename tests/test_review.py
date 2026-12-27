@@ -167,6 +167,34 @@ def test_a_finding_cannot_give_github_another_command(tmp_path):
     assert last.startswith("Findings: 1.")
 
 
+def test_the_findings_are_in_the_last_list_of_the_answer(tmp_path):
+    listed = json.dumps([FINDING], indent=2).replace("\n", "\n  ")
+    answer = f"An empty list is:\n[]\n\n- Findings:\n\n  ```json\n  {listed}\n  ```"
+
+    shown, _ = show(tmp_path, {**finished_report(), "result": answer})
+
+    assert "Findings: 1." in shown.stdout
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "I could not read it.",
+        '[{"file": "a.py"',
+        json.dumps([{**FINDING, "severity": "minor"}]),
+        json.dumps([{**FINDING, "line": None}]),
+        json.dumps([{"file": "a.py", "line": 3, "severity": "nit"}]),
+    ],
+)
+def test_an_answer_without_a_list_of_findings_fails(tmp_path, answer):
+    shown, job_summary = show(tmp_path, {**finished_report(), "result": answer})
+
+    assert shown.returncode == 1
+    assert shown.stdout == f"The review answered: {json.dumps(answer)}\n"
+    assert shown.stderr.startswith("::error::The review gave no list of findings.")
+    assert job_summary == ""
+
+
 def test_a_review_without_findings_says_so(tmp_path):
     shown, job_summary = show(tmp_path, finished_report())
 
@@ -179,7 +207,6 @@ def test_a_review_without_findings_says_so(tmp_path):
     [
         ("", "ended without a report"),
         ({"is_error": True, "result": "Credit balance is too low"}, "Credit balance"),
-        ({"is_error": False, "result": "I could not read it."}, "I could not read it."),
         ({"is_error": True, "subtype": "error_max_budget_usd"}, "error_max_budget_usd"),
     ],
 )

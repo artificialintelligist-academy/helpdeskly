@@ -11,19 +11,32 @@ import sys
 from pathlib import Path
 
 LEVELS = {"important": "warning", "nit": "notice", "pre_existing": "notice"}
+TEXTS = ("file", "severity", "summary", "failure_scenario")
 
 
 def findings_in(answer: str) -> list[dict]:
-    """Read the JSON list of findings in the answer of the review.
+    """Read the JSON list of findings that the answer of the review ends with.
 
-    Other text can come before or after the list, which is empty when the
-    review found nothing. ValueError means that the answer has no list.
+    The list is empty when the review found nothing. Other text, even another
+    list, can come before it. ValueError means that there is no such list.
     """
-    start = re.search(r"^\[\s*[\]{]", answer, re.MULTILINE)
-    if start is None:
-        raise ValueError("no list of findings")
-    findings, _ = json.JSONDecoder().raw_decode(answer, start.start())
+    starts = list(re.finditer(r"^[ \t]*(\[)\s*[\]{]", answer, re.MULTILINE))
+    if not starts:
+        raise ValueError("no list")
+    findings, _ = json.JSONDecoder().raw_decode(answer, starts[-1].start(1))
+    if not all(is_finding(item) for item in findings):
+        raise ValueError("not a list of findings")
     return findings
+
+
+def is_finding(item: object) -> bool:
+    """Tell whether an item of the list has all that is shown of a finding."""
+    return (
+        isinstance(item, dict)
+        and all(isinstance(item.get(field), str) for field in TEXTS)
+        and item["severity"] in LEVELS
+        and isinstance(item.get("line"), int)
+    )
 
 
 def escape(text: str) -> str:
@@ -65,7 +78,8 @@ def main(report_path: str) -> None:
     try:
         findings = findings_in(answer)
     except ValueError:
-        sys.exit(f"::error::The review gave no list of findings: {escape(answer)}")
+        print(f"The review answered: {json.dumps(answer)}")
+        sys.exit("::error::The review gave no list of findings. See its answer above.")
     for finding in findings:
         print(annotation(finding))
     print(f"Findings: {len(findings)}. Cost: {report['total_cost_usd']:.2f} USD")
