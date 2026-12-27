@@ -6,6 +6,7 @@ These tests need Docker and the internet, so they are not among the ones that
 
 import os
 import subprocess
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,8 @@ KEYS = {
     "STRIPE_API_KEY": "made-up-stripe-key",
     "STRIPE_CHECKOUT_KEY": "made-up-checkout-key",
 }
+# Docker picks a free port for the page, so it never clashes with the shop's.
+SETTINGS = {**KEYS, "HELPDESKLY_WEB_PORT": "0"}
 CALL = """
 import sys, urllib.error, urllib.request
 method, url = sys.argv[1:]
@@ -35,7 +38,7 @@ def compose(*args):
     return subprocess.run(
         [*COMPOSE, *args],
         cwd=ROOT,
-        env={**os.environ, **KEYS},
+        env={**os.environ, **SETTINGS},
         capture_output=True,
         text=True,
     )
@@ -50,7 +53,7 @@ def sandbox():
             assert result.returncode == 0, result.stderr
         yield
     finally:
-        compose("down", "--volumes")
+        compose("--profile", "web", "down", "--volumes")
 
 
 def in_sandbox(code, *args):
@@ -154,3 +157,15 @@ def test_the_checkout_pays_with_its_own_key():
     assert result.returncode == 1
     assert "Stripe could not pay order 1042: " in result.stderr
     assert "Invalid API Key provided: made" in result.stderr
+
+
+def test_the_chat_page_opens_through_the_entrance_which_has_no_key():
+    result = compose("up", "--detach", "--wait", "entrance")
+    assert result.returncode == 0, result.stderr
+    address = compose("port", "entrance", "8000").stdout.strip()
+
+    with urllib.request.urlopen(f"http://{address}", timeout=20) as page:
+        assert "Tostadero Norte" in page.read().decode()
+
+    assert address.startswith("127.0.0.1:")
+    assert "made-up" not in compose("exec", "-T", "entrance", "env").stdout

@@ -30,6 +30,9 @@ class FakeApi:
     def __init__(self) -> None:
         self.responses: list[dict | FakeError] = []
         self.requests: list[dict] = []
+        # Clear it to make the API wait before it answers, until it is set again.
+        self.ready = threading.Event()
+        self.ready.set()
         self._lock = threading.Lock()
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self._thread = threading.Thread(
@@ -75,6 +78,7 @@ class FakeApi:
                 length = int(self.headers.get("content-length", 0))
                 body = json.loads(self.rfile.read(length) or b"{}")
                 response = api._next(body)
+                api.ready.wait(timeout=30)
                 if isinstance(response, FakeError):
                     self.send_json(
                         response.status,

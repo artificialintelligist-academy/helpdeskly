@@ -6,6 +6,7 @@ import sqlite3
 from claude_agent_sdk import HookCallback, HookContext, HookInput, HookJSONOutput
 
 from helpdeskly import storage
+from helpdeskly.conversations import add_email
 from helpdeskly.orders import Order, normalize_email
 
 # A customer may mistype their email and then write it again: a few addresses
@@ -76,7 +77,7 @@ def too_many_emails_message() -> str:
     )
 
 
-def email_guard() -> HookCallback:
+def email_guard(conn: sqlite3.Connection) -> HookCallback:
     """Stop the shop's tools once a conversation tries too many email addresses.
 
     Every shop tool needs the email address used to place the order, so the
@@ -88,9 +89,10 @@ def email_guard() -> HookCallback:
     MAX_EMAILS_PER_CONVERSATION. It runs before the call, not after the
     result, because Claude can ask for several calls at once and all of them
     are checked before any of them runs. An input with no email address is
-    left to the tool's schema, which rejects it.
+    left to the tool's schema, which rejects it. The count is in the
+    database, by the id of the conversation, so it goes on when the
+    conversation does, in another process or another day.
     """
-    emails: set[str] = set()
 
     async def pre_tool_use(
         input_data: HookInput, tool_use_id: str | None, context: HookContext
@@ -98,9 +100,12 @@ def email_guard() -> HookCallback:
         email = input_data.get("tool_input", {}).get("email")
         if not isinstance(email, str):
             return {}
-        email = normalize_email(email)
-        if email in emails or len(emails) < MAX_EMAILS_PER_CONVERSATION:
-            emails.add(email)
+        if add_email(
+            conn,
+            input_data["session_id"],
+            normalize_email(email),
+            MAX_EMAILS_PER_CONVERSATION,
+        ):
             return {}
         logger.warning(
             "Denied %s: too many email addresses in one conversation",

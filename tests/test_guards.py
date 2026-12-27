@@ -26,25 +26,34 @@ DENIED = {
 }
 
 
-def lookup(guard, email, order_number=1042):
+@pytest.fixture
+def conn():
+    """The test shop's database, open for the whole test."""
+    main(["seed"])
+    with closing(storage.connect()) as conn:
+        yield conn
+
+
+def lookup(guard, email, order_number=1042, conversation="conversation-1"):
     """What the guard decides about a call to find_order, as Claude Code asks it."""
     tool_input = {"order_number": order_number, "email": email}
     hook_input = {
         "hook_event_name": "PreToolUse",
+        "session_id": conversation,
         "tool_name": "mcp__shop__find_order",
         "tool_input": tool_input,
     }
     return asyncio.run(guard(hook_input, "toolu_01A", {"signal": None}))
 
 
-def test_the_guard_lets_the_first_three_emails_through():
-    guard = email_guard()
+def test_the_guard_lets_the_first_three_emails_through(conn):
+    guard = email_guard(conn)
 
     assert [lookup(guard, email) for email in EMAILS] == [{}, {}, {}]
 
 
-def test_the_guard_denies_a_fourth_email_and_logs_it(caplog):
-    guard = email_guard()
+def test_the_guard_denies_a_fourth_email_and_logs_it(conn, caplog):
+    guard = email_guard(conn)
     for email in EMAILS:
         lookup(guard, email)
 
@@ -56,36 +65,35 @@ def test_the_guard_denies_a_fourth_email_and_logs_it(caplog):
     )
 
 
-def test_the_guard_lets_through_an_email_already_used_in_any_letter_case():
-    guard = email_guard()
+def test_the_guard_lets_through_an_email_already_used_in_any_letter_case(conn):
+    guard = email_guard(conn)
     for email in EMAILS:
         lookup(guard, email)
 
     assert lookup(guard, " Lucia@Example.COM ", order_number=1043) == {}
 
 
-def test_the_guard_leaves_an_input_without_an_email_to_the_tool_schema():
-    guard = email_guard()
+def test_the_guard_leaves_an_input_without_an_email_to_the_tool_schema(conn):
+    guard = email_guard(conn)
     for email in EMAILS:
         lookup(guard, email)
 
     assert lookup(guard, None) == {}
 
 
-def test_each_conversation_has_its_own_count_of_emails():
-    first, second = email_guard(), email_guard()
+def test_each_conversation_has_its_own_count_of_emails(conn):
+    guard = email_guard(conn)
     for email in EMAILS:
-        lookup(first, email)
+        lookup(guard, email)
 
-    assert lookup(second, "lucia.martin@example.com") == {}
+    assert lookup(guard, LUCIA, conversation="conversation-2") == {}
 
 
-@pytest.fixture
-def conn():
-    """The test shop's database, open for the whole test."""
-    main(["seed"])
-    with closing(storage.connect()) as conn:
-        yield conn
+def test_the_count_goes_on_when_the_conversation_does(conn):
+    for email in EMAILS:
+        lookup(email_guard(conn), email)
+
+    assert lookup(email_guard(conn), LUCIA) == DENIED
 
 
 def fail_lookups(conn, pairs):

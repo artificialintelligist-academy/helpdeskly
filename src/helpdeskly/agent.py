@@ -19,6 +19,7 @@ from claude_agent_sdk import (
     CanUseToolShadowedWarning,
     ClaudeAgentOptions,
     ClaudeSDKClient,
+    ClaudeSDKError,
     HookMatcher,
     Message,
     PermissionResult,
@@ -42,6 +43,7 @@ from helpdeskly.client import (
     TIMEOUT_SECONDS,
     Effort,
 )
+from helpdeskly.conversations import ConversationState, load_state, save_state
 from helpdeskly.guards import email_guard
 from helpdeskly.payments import (
     CHECKOUT_KEY_VARIABLE,
@@ -81,6 +83,9 @@ language: when they write in English, reply in English. Never choose the \
 language from the customer's name, their email address or the shop's name. A \
 message written in English that has Spanish names, Spanish words or .es email \
 addresses in it is still in English, so the reply is in English.
+The customer sees your reply exactly as you write it, as plain text. Never use \
+Markdown, such as ** for bold or # for headings: write sentences, and when a \
+list helps, start each line with a hyphen.
 To look up an order you need its order number and the email address used to \
 place it. If the customer has not given both, ask for the missing one. Never \
 guess them. If the customer gave an email address earlier in the conversation, \
@@ -155,8 +160,14 @@ API_ERRORS = {
 
 # Shows the customer a change to their order and says whether they confirmed it.
 type Confirm = Callable[[AddressChange], Awaitable[bool]]
+# Gets each event of the API's stream while Claude writes, to show it as it comes.
+type Watch = Callable[[dict[str, Any]], None]
 
 logger = logging.getLogger(__name__)
+
+
+def watch_nothing(event: dict[str, Any]) -> None:
+    """Show nothing until the whole answer is there."""
 
 
 async def never_confirm(change: AddressChange) -> bool:
@@ -245,6 +256,7 @@ def agent_options(
     confirm: Confirm,
     store: SessionStore | None = None,
     resume: str | None = None,
+    new_id: str | None = None,
 ) -> ClaudeAgentOptions:
     """How the Agent SDK must run Claude to answer the shop's customers.
 
@@ -261,6 +273,7 @@ def agent_options(
     folder instead of the home folder, where the computer's own Claude Code
     keeps its sign-in and its connectors. With a store, the SDK copies the
     transcript there too, and with resume it goes on with that conversation.
+    With new_id, a new conversation gets that id, a UUID, and not a random one.
     """
     workdir = storage.folder_of(conn) / WORK_FOLDER
     config = folder / "claude"
@@ -280,7 +293,7 @@ def agent_options(
             "PreToolUse": [
                 HookMatcher(
                     matcher=f"^{TOOL_PREFIX}",
-                    hooks=[email_guard()],
+                    hooks=[email_guard(conn)],
                     on_failure="block",
                 )
             ]
@@ -289,6 +302,7 @@ def agent_options(
         cwd=workdir,
         session_store=store,
         resume=resume,
+        session_id=new_id,
         max_turns=MAX_TURNS,
         include_partial_messages=True,
         env={**AGENT_ENVIRONMENT, "CLAUDE_CONFIG_DIR": str(config)},
@@ -308,7 +322,9 @@ class Conversation:
 
     With a store, the conversation is kept there, and it can go on another
     day: a new Conversation with the same store and resume set to its id
-    starts where it was left. Without one, it is gone once it closes.
+    starts where it was left. Without one, it is gone once it closes. A new
+    conversation gets a random id, or new_id when the caller needs to know
+    it before Claude answers.
     """
 
     def __init__(
@@ -321,12 +337,14 @@ class Conversation:
         confirm: Confirm = never_confirm,
         store: SessionStore | None = None,
         resume: str | None = None,
+        new_id: str | None = None,
     ) -> None:
         self.model = model
-        self._resumed_id = resume
-        # A conversation that goes on already has the policy in it.
-        self._policy_sent = resume is not None
-        self._context_tokens = 0
+        self._conn = conn
+        self._kept = store is not None
+        self._first_id = resume or new_id
+        # A conversation that goes on may already have the policy in it.
+        self._state = load_state(conn, resume) if resume else ConversationState()
         self._last_result: ResultMessage | None = None
         self._folder = tempfile.TemporaryDirectory(prefix="helpdeskly-")
         self._client = ClaudeSDKClient(
@@ -339,15 +357,25 @@ class Conversation:
                 confirm,
                 store,
                 resume,
+                new_id,
             )
         )
 
     @property
     def id(self) -> str | None:
-        """The id to go on with the conversation, once Claude has answered in it."""
+        """The id to go on with the conversation.
+
+        A conversation that started without one has it once Claude has answered.
+        """
         if self._last_result is not None:
             return self._last_result.session_id
-        return self._resumed_id
+        return self._first_id
+
+    def _set_state(self, state: ConversationState) -> None:
+        """Remember the state, also for another day when the conversation is kept."""
+        self._state = state
+        if self._kept and self.id is not None:
+            save_state(self._conn, self.id, state)
 
     async def __aenter__(self) -> Self:
         try:
@@ -377,7 +405,10 @@ class Conversation:
                 charge(REPLY_REQUEST, cost_of_models(self._last_result.model_usage))
 
     async def ask(
-        self, question: str, attachments: Sequence[AttachmentBlock] = ()
+        self,
+        question: str,
+        attachments: Sequence[AttachmentBlock] = (),
+        watch: Watch = watch_nothing,
     ) -> Answer:
         """Answer the customer's next message, running the tools Claude asks for.
 
@@ -385,20 +416,21 @@ class Conversation:
         citations enabled, so Claude can quote the exact rule behind its
         answer. The files the customer attached go between the policy and the
         question. When the conversation has grown past COMPACT_AT_TOKENS, it
-        is summarized first. When a request to the API fails, AgentError says
-        why.
+        is summarized first. While Claude writes, watch gets the events of the
+        API's stream. When a request to the API fails, AgentError says why.
         """
         summarized = (
-            self._context_tokens > COMPACT_AT_TOKENS and await self._summarize()
+            self._state.context_tokens > COMPACT_AT_TOKENS and await self._summarize()
         )
-        policy = [] if self._policy_sent else [returns_policy_document()]
+        policy = [] if self._state.policy_sent else [returns_policy_document()]
         content = [*policy, *attachments, {"type": "text", "text": question}]
         started = time.perf_counter()
         await self._client.query(customer_message(content))
-        self._policy_sent = True
         turn = Turn()
         async for message in self._client.receive_response():
             turn.add(message)
+            if isinstance(message, StreamEvent):
+                watch(message.event)
         result = turn.result
         if result is None:
             raise AgentError("Claude Code stopped without saying how the turn ended.")
@@ -408,7 +440,7 @@ class Conversation:
             raise AgentError(explain_api_failure(turn.api_error, result))
         if not turn.responses:
             raise AgentError(f"Claude Code sent no reply. {result.result}")
-        self._context_tokens = context_tokens(turn.responses[-1])
+        self._set_state(ConversationState(context_tokens(turn.responses[-1]), True))
         return Answer(
             tuple(turn.responses),
             turn.tool_results,
@@ -437,8 +469,7 @@ class Conversation:
         if not turn.summarized:
             logger.warning("Conversation not summarized. %s", turn.result.result)
             return False
-        self._policy_sent = False
-        self._context_tokens = 0
+        self._set_state(ConversationState())
         return True
 
 
@@ -604,6 +635,13 @@ def explain_api_failure(error: str | None, result: ResultMessage) -> str:
     if error in API_ERRORS:
         return API_ERRORS[error]
     return f"The API refused the request. {result.result}"
+
+
+def explain_agent_error(error: AgentError | ClaudeSDKError) -> str:
+    """Say in one line why Claude could not answer."""
+    if isinstance(error, AgentError):
+        return str(error)
+    return f"Could not run Claude through the Agent SDK. {error}"
 
 
 def reply_with_sources(message: BetaMessage) -> str:
