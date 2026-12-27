@@ -1,5 +1,6 @@
 """The chat page: the real server and the real Claude Code, with a fake API."""
 
+import asyncio
 import json
 import socket
 import threading
@@ -34,7 +35,7 @@ from helpdeskly.client import make_client
 from helpdeskly.guards import too_many_emails_message
 from helpdeskly.policy import returns_policy_document
 from helpdeskly.seed import MARCO_ADDRESS
-from helpdeskly.web import MAX_MESSAGE_CHARACTERS, create_app
+from helpdeskly.web import MAX_MESSAGE_CHARACTERS, create_app, file_tickets
 
 FOLLOW_UP = "And when will it arrive?"
 CHANGE_REQUEST = "Please send order 1044 to Calle Mayor 5, 28013 Madrid."
@@ -407,6 +408,24 @@ def test_a_ticket_the_api_did_not_write_is_tried_again(
 
     assert tickets(1) == [(QUESTION, ANSWER)]
     assert any("it will be tried again" in message for message in caplog.messages)
+
+
+def test_a_conversation_the_api_refuses_does_not_stop_the_tickets_of_the_others(
+    fake_api,
+):
+    refused = FakeError(400, "invalid_request_error", "Bad request")
+    with closing(storage.connect()) as conn:
+        with conn:
+            conn.executemany(
+                "INSERT INTO web_messages (session_id, question, reply, stored_at) "
+                "VALUES (?, ?, ?, datetime('now', '-61 minutes'))",
+                [("one", QUESTION, ANSWER), ("two", FOLLOW_UP, ORDER_ANSWER)],
+            )
+        fake_api.reply(refused, written_ticket())
+
+        asyncio.run(file_tickets(conn, make_client()))
+
+    assert tickets(1) == [(FOLLOW_UP, ORDER_ANSWER)]
 
 
 def test_a_conversation_claude_writes_no_ticket_for_is_paid_for_once(

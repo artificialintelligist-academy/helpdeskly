@@ -34,8 +34,9 @@ def too_many_failed_lookups_message() -> str:
         "There have been too many failed lookups with this order number or this "
         "email address, so the shop did not look the order up. This does not "
         "say whether the order exists or the email is right. Do not ask the "
-        "customer for another order number or email address: tell them that a "
-        "person from the team will check and reply by email."
+        "customer for another order number or email address: call "
+        "hand_off_to_team, and then tell them that a person from the team will "
+        "check and reply by email."
     )
 
 
@@ -72,8 +73,9 @@ def too_many_emails_message() -> str:
     return (
         f"This conversation has already used {MAX_EMAILS_PER_CONVERSATION} "
         "different email addresses, so the shop looks up no order with "
-        "another one. Do not ask the customer for more email addresses: tell "
-        "them that a person from the team will check and reply by email."
+        "another one. Do not ask the customer for more email addresses to look "
+        "the order up: call hand_off_to_team, and then tell them that a person "
+        "from the team will check and reply by email."
     )
 
 

@@ -396,7 +396,8 @@ async def file_tickets(conn: sqlite3.Connection, client: anthropic.Anthropic) ->
 
     The ticket only counts what customers ask about: what a person must
     answer was handed off during the conversation. When the API fails, the
-    conversation keeps its place and is tried again next time. When Claude's
+    conversation is tried again next time, and the others get their ticket
+    all the same: the API may refuse one of them every time. When Claude's
     answer is not a ticket, there is none, or the same conversation could be
     paid for again every hour. The request runs in a thread of its own, so
     the customers do not wait for it.
@@ -411,7 +412,7 @@ async def file_tickets(conn: sqlite3.Connection, client: anthropic.Anthropic) ->
                     "No ticket filed, it will be tried again. %s",
                     explain_api_error(error),
                 )
-                return
+                continue
             except TicketNotFiled as error:
                 logger.error("No ticket filed. %s", error)
         with conn:
