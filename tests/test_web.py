@@ -2,7 +2,10 @@
 
 import asyncio
 import json
+import os
+import signal
 import socket
+import subprocess
 import threading
 import time
 from contextlib import closing
@@ -11,6 +14,7 @@ import httpx2
 import pytest
 import uvicorn
 from fake_api import FakeError
+from fake_stripe import FakeStripe
 from fakes import (
     ANSWER,
     FIRST_CONTENT,
@@ -24,6 +28,7 @@ from fakes import (
     conversation_for_ticket,
     find_order_call,
     payments,
+    refund_order_call,
     shop_call,
     without_cache_control,
 )
@@ -35,27 +40,58 @@ from helpdeskly.client import make_client
 from helpdeskly.guards import too_many_emails_message
 from helpdeskly.policy import returns_policy_document
 from helpdeskly.seed import MARCO_ADDRESS
+from helpdeskly.unanswered import MAX_ATTEMPTS, unanswered_messages
 from helpdeskly.web import MAX_MESSAGE_CHARACTERS, create_app, file_tickets
 
 FOLLOW_UP = "And when will it arrive?"
+REFUND_REQUEST = "Order 1045 was cancelled. Please give me my money back."
 CHANGE_REQUEST = "Please send order 1044 to Calle Mayor 5, 28013 Madrid."
 
 
+class ShopServer:
+    """The page of the test shop, on a port that stays the same when it restarts."""
+
+    def __init__(self) -> None:
+        self.stripe = FakeStripe()
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self.url = f"http://127.0.0.1:{self._listener.getsockname()[1]}"
+
+    def start(self) -> None:
+        app = create_app(make_client(), payments(self.stripe))
+        # A page that is being followed does not hold the server back.
+        self._server = uvicorn.Server(
+            uvicorn.Config(app, log_level="warning", timeout_graceful_shutdown=1)
+        )
+        self._thread = threading.Thread(
+            target=self._server.run, kwargs={"sockets": [self._listener.dup()]}
+        )
+        self._thread.start()
+        while not self._server.started and self._thread.is_alive():
+            time.sleep(0.01)
+
+    def stop(self) -> None:
+        self._server.should_exit = True
+        self._thread.join()
+
+    def close(self) -> None:
+        self._listener.close()
+
+
 @pytest.fixture
-def shop_url(fake_api):
+def shop(fake_api):
     """Serve the page of the test shop on a free port of this computer."""
     main(["seed"])
-    config = uvicorn.Config(create_app(make_client(), payments()), log_level="warning")
-    server = uvicorn.Server(config)
-    with socket.create_server(("127.0.0.1", 0)) as listener:
-        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]})
-        thread.start()
-        while not server.started and thread.is_alive():
-            time.sleep(0.01)
-        yield f"http://127.0.0.1:{listener.getsockname()[1]}"
-        fake_api.ready.set()
-        server.should_exit = True
-        thread.join()
+    server = ShopServer()
+    server.start()
+    yield server
+    fake_api.ready.set()
+    server.stop()
+    server.close()
+
+
+@pytest.fixture
+def shop_url(shop):
+    return shop.url
 
 
 @pytest.fixture
@@ -100,10 +136,9 @@ def chat(browser, *texts):
     return messages
 
 
-def follow(browser, last_event_id=0):
+def follow(browser):
     """Follow the reply being written: each event comes as soon as it happens."""
-    headers = {"Last-Event-ID": str(last_event_id)}
-    request = browser.build_request("GET", "/api/reply", headers=headers)
+    request = browser.build_request("GET", "/api/reply")
     response = browser.send(request, stream=True)
     assert response.status_code == 200
     return events_of(response)
@@ -117,7 +152,7 @@ def events_of(response):
             if line:
                 event[name] = value
             elif event:
-                yield event["event"], json.loads(event["data"]), event["id"]
+                yield event["event"], json.loads(event["data"])
                 event = {}
 
 
@@ -197,7 +232,7 @@ def test_the_reply_comes_while_claude_writes_it(fake_api, browser):
     events = follow(browser)
     fake_api.ready.set()
 
-    assert [(name, data) for name, data, _ in events] == [
+    assert list(events) == [
         ("start", {}),
         ("tool", {}),
         ("start", {}),
@@ -206,18 +241,16 @@ def test_the_reply_comes_while_claude_writes_it(fake_api, browser):
     ]
 
 
-def test_a_browser_that_lost_the_connection_goes_on_from_the_last_event(
-    fake_api, browser
-):
+def test_a_page_opened_halfway_gets_the_reply_from_its_first_event(fake_api, browser):
     fake_api.reply(tool_call(change_address_call("toolu_01A")), reply(ORDER_ANSWER))
     send(browser)
-    all_events = follow(browser)
-    seen = [next(all_events) for _ in range(3)]
+    events = follow(browser)
+    seen = [next(events) for _ in range(3)]
 
-    name, change, _ = next(follow(browser, last_event_id=seen[1][2]))
+    again = follow(browser)
 
-    assert [event[0] for event in seen] == ["start", "tool", "confirm"]
-    assert (name, change) == ("confirm", seen[2][1])
+    assert [name for name, _ in seen] == ["start", "tool", "confirm"]
+    assert [next(again) for _ in range(3)] == seen
 
 
 @pytest.mark.parametrize(
@@ -229,7 +262,7 @@ def test_the_customer_confirms_a_change_in_the_page(
     fake_api.reply(tool_call(change_address_call("toolu_01A")), reply("Noted."))
     send(browser, CHANGE_REQUEST)
     events = follow(browser)
-    change = next(data for name, data, _ in events if name == "confirm")
+    change = next(data for name, data in events if name == "confirm")
 
     decision = {"id": change.pop("id"), "confirmed": confirmed}
     assert browser.post("/api/decisions", json=decision).status_code == 204
@@ -239,7 +272,7 @@ def test_the_customer_confirms_a_change_in_the_page(
         "old_address": MARCO_ADDRESS,
         "new_address": NEW_ADDRESS,
     }
-    assert ("decided", {"id": decision["id"]}) in [event[:2] for event in events]
+    assert ("decided", {"id": decision["id"]}) in list(events)
     assert answered(browser) == [(CHANGE_REQUEST, "Noted.")]
     with closing(storage.connect()) as conn:
         assert storage.get_order(conn, 1044).delivery_address == address
@@ -467,6 +500,109 @@ def test_messages_without_a_reply_get_no_ticket(busy_shop, fake_api, browser):
 
     assert len(fake_api.requests) == asked
     assert tickets(0) == []
+
+
+def wait_for_requests(fake_api, count):
+    deadline = time.monotonic() + 30
+    while len(fake_api.requests) < count:
+        assert time.monotonic() < deadline, "Claude was not asked"
+        time.sleep(0.02)
+
+
+def test_a_refund_whose_reply_was_cut_by_a_restart_is_answered_and_made_once(
+    fake_api, shop, browser
+):
+    with closing(storage.connect()) as conn:
+        total = storage.get_order(conn, 1045).total_cents
+        storage.set_payment(conn, 1045, shop.stripe.add_payment(total))
+    fake_api.reply(reply(ANSWER))
+    chat(browser, QUESTION)
+    fake_api.reply(
+        tool_call(refund_order_call("toolu_01A", 1045)),
+        FakeError(529, "overloaded_error", "Overloaded"),
+    )
+    # The answer to the second request, after the refund, never comes in time.
+    fake_api.hold_from = 3
+    send(browser, REFUND_REQUEST)
+    wait_for_requests(fake_api, 3)
+    [charge] = shop.stripe.charges.values()
+    assert charge["amount_refunded"] == total
+
+    shop.stop()
+    fake_api.hold_from = None
+    fake_api.ready.set()
+    fake_api.responses.clear()
+    fake_api.reply(
+        tool_call(refund_order_call("toolu_01B", 1045)), reply("It is refunded.")
+    )
+    shop.start()
+
+    assert answered(browser) == [
+        (QUESTION, ANSWER),
+        (REFUND_REQUEST, "It is refunded."),
+    ]
+    assert charge["amount_refunded"] == total
+    # Claude reads the question once, with nothing of the reply that was cut.
+    assert spoken(fake_api.requests[3]) == [
+        FIRST_CONTENT,
+        [{"type": "text", "text": ANSWER}],
+        [returns_policy_document(), {"type": "text", "text": REFUND_REQUEST}],
+    ]
+
+
+@pytest.mark.parametrize("stop", [signal.SIGINT, signal.SIGKILL])
+def test_a_reply_is_written_again_when_claude_code_is_stopped(fake_api, browser, stop):
+    fake_api.hold_from = 1
+    fake_api.reply(reply("Never read."))
+    send(browser)
+    wait_for_requests(fake_api, 1)
+
+    fake_api.hold_from = None
+    fake_api.reply(reply(ANSWER))
+    # The newest one: another that an earlier test stopped may still be listed.
+    newest = subprocess.run(
+        ["pgrep", "-n", "-P", str(os.getpid()), "claude"],
+        capture_output=True,
+        text=True,
+    ).stdout
+    os.kill(int(newest), stop)
+    fake_api.ready.set()
+
+    assert answered(browser) == [(QUESTION, ANSWER)]
+
+
+@pytest.mark.parametrize(
+    ("attempts", "minutes_ago", "answer"),
+    [
+        (MAX_ATTEMPTS - 1, 59, ANSWER),
+        (MAX_ATTEMPTS, 0, None),
+        (0, 61, None),
+    ],
+    ids=["answered", "too many attempts", "too late"],
+)
+def test_a_waiting_message_is_not_answered_for_ever(
+    fake_api, shop, browser, attempts, minutes_ago, answer
+):
+    fake_api.reply(FakeError(400, "invalid_request_error", "Bad request"))
+    chat(browser, QUESTION)
+    shop.stop()
+    with closing(storage.connect()) as conn, conn:
+        conn.execute(
+            "INSERT INTO unanswered_messages (message_id, last_entry_id, attempts) "
+            "SELECT id, 0, ? FROM web_messages",
+            (attempts,),
+        )
+        conn.execute(
+            "UPDATE web_messages SET stored_at = datetime('now', ?)",
+            (f"-{minutes_ago} minutes",),
+        )
+    fake_api.reply(reply(ANSWER))
+
+    shop.start()
+
+    assert answered(browser) == [(QUESTION, answer)]
+    with closing(storage.connect()) as conn:
+        assert unanswered_messages(conn) == []
 
 
 def test_the_emails_of_a_conversation_count_across_its_messages(fake_api, browser):

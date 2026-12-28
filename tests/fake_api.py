@@ -33,6 +33,8 @@ class FakeApi:
         # Clear it to make the API wait before it answers, until it is set again.
         self.ready = threading.Event()
         self.ready.set()
+        # From this request on, counting from 1, it waits in the same way.
+        self.hold_from: int | None = None
         self._lock = threading.Lock()
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self._thread = threading.Thread(
@@ -59,6 +61,8 @@ class FakeApi:
     def _next(self, request: dict) -> dict | FakeError:
         with self._lock:
             self.requests.append(request)
+            if self.hold_from is not None and len(self.requests) >= self.hold_from:
+                self.ready.clear()
             if not self.responses:
                 return FakeError(500, "api_error", "The fake API has no response left")
             response = self.responses.pop(0)

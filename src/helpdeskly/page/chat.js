@@ -2,7 +2,8 @@
 // Whatever the customer or Claude write is shown as text, never as HTML.
 
 const NO_REPLY = "Sorry, we could not answer this message. Please send it again.";
-const NO_SERVER = "We cannot reach the shop. Check your connection and try again.";
+const NO_SERVER = "We cannot reach the shop. Trying again…";
+const TRY_AGAIN_MS = 3000;
 
 const messages = document.querySelector("#messages");
 const state = document.querySelector("#status");
@@ -10,6 +11,8 @@ const form = document.querySelector("#form");
 const text = document.querySelector("#text");
 const send = form.querySelector("button");
 const restart = document.querySelector("#restart");
+let events = null;
+let nextTry = null;
 
 function add(parent, tag, content = "", className = "") {
   const element = document.createElement(tag);
@@ -39,6 +42,7 @@ async function call(method, path, body) {
 async function load() {
   const response = await call("GET", "/api/conversation");
   const conversation = await response.json();
+  events?.close();
   messages.replaceChildren();
   for (const { question, reply } of conversation.messages) {
     add(messages, "p", question, "message question");
@@ -61,7 +65,7 @@ async function load() {
 
 // Show the reply while Claude writes it. At the end, the server has all of it.
 function follow() {
-  const events = new EventSource("/api/reply");
+  events = new EventSource("/api/reply");
   let reply = null;
   const on = (name, show) =>
     events.addEventListener(name, (event) => {
@@ -88,11 +92,11 @@ function follow() {
     events.close();
     refresh();
   });
-  // The browser connects again on its own, unless there is no reply to follow.
+  // The server may have stopped, and it writes the reply again from the start
+  // when it is back. So the page also starts again, from what the server has.
   events.addEventListener("error", () => {
-    if (events.readyState === EventSource.CLOSED) {
-      refresh();
-    }
+    events.close();
+    tryAgainLater();
   });
 }
 
@@ -114,21 +118,28 @@ function askToConfirm({ id, order_number, old_address, new_address }) {
       try {
         await call("POST", "/api/decisions", { id, confirmed });
       } catch {
-        yes.disabled = no.disabled = false;
-        state.textContent = NO_SERVER;
+        // The change may be waiting no more: show what the server has now.
+        refresh();
       }
     });
   }
   state.textContent = "Waiting for your answer…";
 }
 
+// Show the conversation, trying again until the server answers.
 async function refresh() {
+  clearTimeout(nextTry);
   try {
     await load();
   } catch {
-    send.disabled = false;
-    state.textContent = NO_SERVER;
+    tryAgainLater();
   }
+}
+
+function tryAgainLater() {
+  send.disabled = true;
+  state.textContent = NO_SERVER;
+  nextTry = setTimeout(refresh, TRY_AGAIN_MS);
 }
 
 form.addEventListener("submit", async (event) => {
@@ -159,7 +170,7 @@ restart.addEventListener("click", async () => {
   try {
     await call("DELETE", "/api/conversation");
   } catch {
-    state.textContent = NO_SERVER;
+    refresh();
     return;
   }
   location.reload();

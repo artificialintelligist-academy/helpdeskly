@@ -10,6 +10,9 @@ from claude_agent_sdk import SessionKey, SessionStore, SessionStoreEntry
 # Conversations hold the customers' personal data, so they are kept no longer
 # than a customer may take to come back about the same question.
 KEEP_CONVERSATIONS_DAYS = 30
+# Nobody says goodbye on a web page, so a conversation ends when the customer
+# has written nothing for this long.
+CONVERSATION_ENDS_AFTER_MINUTES = 60
 
 
 class ConversationStore(SessionStore):

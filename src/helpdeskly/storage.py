@@ -98,6 +98,12 @@ CREATE TABLE IF NOT EXISTS web_messages (
     stored_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS unanswered_messages (
+    message_id INTEGER PRIMARY KEY REFERENCES web_messages (id) ON DELETE CASCADE,
+    last_entry_id INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE TABLE IF NOT EXISTS web_tickets (
     session_id TEXT PRIMARY KEY,
     last_message_id INTEGER NOT NULL
