@@ -14,6 +14,7 @@ import httpx2
 import pytest
 import uvicorn
 from fake_api import FakeError
+from fake_collector import FakeCollector
 from fake_stripe import FakeStripe
 from fakes import (
     ANSWER,
@@ -32,6 +33,7 @@ from fakes import (
     shop_call,
     without_cache_control,
 )
+from opentelemetry.proto.trace.v1.trace_pb2 import Status
 
 from helpdeskly import storage
 from helpdeskly.agent import COMPACTION_INSTRUCTIONS
@@ -39,7 +41,8 @@ from helpdeskly.cli import main
 from helpdeskly.client import MAX_RETRIES, make_client
 from helpdeskly.guards import too_many_emails_message
 from helpdeskly.policy import returns_policy_document
-from helpdeskly.seed import MARCO_ADDRESS
+from helpdeskly.seed import LUCIA_ADDRESS, MARCO_ADDRESS
+from helpdeskly.tracing import ENDPOINT_VARIABLE, claude_code_environment, open_tracer
 from helpdeskly.unanswered import MAX_ATTEMPTS, unanswered_messages
 from helpdeskly.web import (
     API_RETRIES,
@@ -774,3 +777,98 @@ def test_a_long_conversation_is_summarized_before_the_next_message(fake_api, bro
         returns_policy_document(),
         {"type": "text", "text": FOLLOW_UP},
     ]
+
+
+@pytest.fixture
+def traces(fake_api, monkeypatch):
+    """Send the traces of the page to a fake collector. Ask for it before the page."""
+    collector = FakeCollector()
+    monkeypatch.setenv(ENDPOINT_VARIABLE, collector.url)
+    collector.start()
+    yield collector
+    collector.stop()
+
+
+def test_a_trace_says_where_the_time_of_a_reply_went(fake_api, traces, shop, browser):
+    fake_api.reply(tool_call(change_address_call("toolu_01A")), reply(ANSWER))
+    send(browser, CHANGE_REQUEST)
+    change = next(data for name, data in follow(browser) if name == "confirm")
+    time.sleep(0.5)
+    browser.post("/api/decisions", json={"id": change["id"], "confirmed": True})
+    answered(browser)
+    shop.stop()
+
+    names = {span.span_id: span.name for span in traces.spans}
+    assert sorted(
+        (names.get(span.parent_span_id, ""), span.name) for span in traces.spans
+    ) == [
+        ("", "reply"),
+        ("claude_code.interaction", "claude_code.llm_request"),
+        ("claude_code.interaction", "claude_code.llm_request"),
+        ("claude_code.interaction", "claude_code.tool"),
+        ("claude_code.tool", "claude_code.tool.blocked_on_user"),
+        ("claude_code.tool", "claude_code.tool.execution"),
+        ("reply", "claude_code.interaction"),
+    ]
+    assert len({span.trace_id for span in traces.spans}) == 1
+    [answer] = [span for span in traces.spans if span.name == "reply"]
+    ids = {item.key: item.value.string_value for item in answer.attributes}
+    cookie = browser.cookies["helpdeskly_conversation"]
+    assert ids["gen_ai.conversation.id"] == cookie
+    [waited] = [span for span in traces.spans if span.name.endswith("blocked_on_user")]
+    assert waited.end_time_unix_nano - waited.start_time_unix_nano >= 0.5e9
+
+
+def test_a_trace_has_nothing_the_customer_or_claude_wrote(
+    fake_api, traces, shop, browser
+):
+    fake_api.reply(tool_call(find_order_call("toolu_01A", 1042)), reply(ORDER_ANSWER))
+    question = f"{QUESTION} My email is lucia.martin@example.com."
+    chat(browser, question)
+    shop.stop()
+
+    sent = b"".join(traces.received)
+    assert b"claude_code.tool" in sent
+    for private in (QUESTION, "lucia.martin", LUCIA_ADDRESS, ORDER_ANSWER):
+        assert private.encode() not in sent
+
+
+def test_a_trace_shows_the_time_in_the_line(
+    fake_api, traces, one_place, shop, customers
+):
+    fake_api.ready.clear()
+    fake_api.reply(reply(ANSWER), reply(ANSWER))
+    for customer in customers[:2]:
+        send(customer)
+    fake_api.ready.set()
+    for customer in customers[:2]:
+        answered(customer)
+    shop.stop()
+
+    replies = [span for span in traces.spans if span.name == "reply"]
+    [waiting] = [span for span in traces.spans if span.name == "wait in line"]
+    assert waiting.parent_span_id == replies[1].span_id
+
+
+def test_a_trace_without_a_reply_is_marked_as_an_error(fake_api, traces, shop, browser):
+    fake_api.reply(FakeError(401, "authentication_error", "invalid x-api-key"))
+    chat(browser, QUESTION)
+    shop.stop()
+
+    [answer] = [span for span in traces.spans if span.name == "reply"]
+    assert answer.status.code == Status.STATUS_CODE_ERROR
+
+
+def test_customers_get_their_reply_when_the_traces_cannot_be_sent(
+    fake_api, traces, shop, browser
+):
+    traces.stop()
+    fake_api.reply(reply(ANSWER))
+
+    assert chat(browser, QUESTION) == [(QUESTION, ANSWER)]
+
+
+def test_nothing_is_traced_until_someone_says_where_to_send_it(fake_api):
+    with open_tracer() as tracer, tracer.start_as_current_span("reply") as span:
+        assert not span.is_recording()
+        assert claude_code_environment() == {}

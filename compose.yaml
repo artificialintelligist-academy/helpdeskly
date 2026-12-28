@@ -1,13 +1,13 @@
 # Helpdeskly in a sandbox: it cannot see this computer's disk, it can only talk
-# to Anthropic and Stripe, through the gateway, and it never gets their keys. Its
-# chat page can only be opened through the entrance.
+# to Anthropic, Stripe and Jaeger, through the gateway, and it never gets a key.
+# Its chat page can only be opened through the entrance.
 name: helpdeskly
 
 services:
   helpdeskly: &helpdeskly
     build: .
     image: helpdeskly
-    environment:
+    environment: &sandboxed
       # The gateway puts the real keys in their place.
       ANTHROPIC_API_KEY: kept-in-the-gateway
       STRIPE_API_KEY: kept-in-the-gateway
@@ -60,6 +60,10 @@ services:
     <<: *helpdeskly
     profiles: [web]
     command: [web, --host, 0.0.0.0]
+    environment:
+      <<: *sandboxed
+      # Where each reply goes, step by step: the gateway passes it to Jaeger.
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://gateway:8082
     # Docker starts it again when it falls, and it answers what was waiting.
     restart: unless-stopped
     healthcheck:
@@ -82,10 +86,30 @@ services:
     depends_on:
       web:
         condition: service_healthy
+      # The page works without it, so nobody waits until it is ready.
+      jaeger:
+        condition: service_started
     healthcheck:
       test: ["CMD", "nc", "-z", "127.0.0.1", "8000"]
       interval: 2s
       retries: 15
+
+  # Keeps the traces of the replies and shows them. It asks nobody who they are,
+  # so its page opens only from this computer, and the sandbox can send it
+  # traces but not read them. They are in memory: they are gone when it stops.
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
+    profiles: [web]
+    # Past this many traces it forgets the oldest, so they fit in its memory.
+    command: [--set=extensions.jaeger_storage.backends.some_storage.memory.max_traces=2000]
+    networks: [outside]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${HELPDESKLY_TRACES_PORT:-16686}:16686"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
 
   # The shop's checkout, a program of its own with its own key. Claude does
   # not run in it, so it calls Stripe directly.

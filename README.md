@@ -238,6 +238,27 @@ What the page does not do yet:
 - it is one server with one SQLite file, without HTTPS;
 - when the API refuses every request, for example because the account has spent its monthly limit, each customer waits half a minute before they are asked to send the message again.
 
+## Traces
+
+A customer says that their reply took more than a minute. The log only says how long Claude Code worked on it, 67.5 seconds in one real case, as if Claude were slow. In that case the customer had taken almost all that time to press a button. A trace tells the two apart: it is the list of the steps of one reply, each with its start and its end, and each inside the step it belongs to.
+
+| Step | What it tells |
+| --- | --- |
+| `reply` | the whole reply, from the moment the message arrives. It is marked as an error when the customer got none |
+| `wait in line` | the time before one of the [fifteen places](#the-chat-page) was free. It is only there when the customer had to wait |
+| `claude_code.interaction` | the work of Claude Code |
+| `claude_code.llm_request` | one request to Claude, with its tokens, its cost and how many times it was sent |
+| `claude_code.tool` | one tool, with its name |
+| `claude_code.tool.blocked_on_user` | inside a tool, the time until it was allowed to run. When a change has to be confirmed, it is what the customer took |
+| `claude_code.tool.execution` | inside a tool, the time it ran, with the calls to Stripe |
+
+In the [sandbox](#running-it-in-a-sandbox), the chat page sends its traces to [Jaeger](https://www.jaegertracing.io/), a free program that keeps traces and shows them. Open the chat page, send a message and look for the service `helpdeskly` at <http://localhost:16686>. To find the replies of one conversation, search for the tag `gen_ai.conversation.id=` followed by its id, which is also in its handoffs and in the database.
+
+- **It is a standard.** The traces travel with [OpenTelemetry](https://opentelemetry.io/), which most monitoring products read, so changing Jaeger for another one means changing an address. Claude Code [makes its own steps](https://code.claude.com/docs/en/agent-sdk/observability), and Helpdeskly adds only the first two, in [`tracing.py`](src/helpdeskly/tracing.py) and [`web.py`](src/helpdeskly/web.py). The traces of Claude Code are a beta, so a new version can rename its steps, and a test would then fail.
+- **They have no personal data.** The ids of the conversation and of the message are there, but not what the customer or Claude wrote, nor what the tools got or gave. Claude Code can add all that with other variables, such as `OTEL_LOG_USER_PROMPTS`: leave them unset.
+- **They never stop the shop.** They are sent in the background. When Jaeger is not there, the customers get their replies just the same and the traces of that time are lost. When it is there but does not answer, each reply takes 2 seconds more to finish.
+- **Without an address there are none.** Outside the sandbox, set `OTEL_EXPORTER_OTLP_ENDPOINT` to the address of a program that takes OpenTelemetry over HTTP, such as `http://localhost:4318`, before `helpdeskly web`. Only the replies of the chat page are traced.
+
 ## Prompt caching
 
 Every request sends the tools, the system prompt, the returns policy and the conversation so far, and most of it is exactly what the previous request sent. Claude Code asks the API to keep that in its [prompt cache](https://platform.claude.com/docs/en/build-with-claude/prompt-caching) for 5 minutes, so the next request reads it from there. With Claude Sonnet 5.5, a token read from the cache costs 5% of a normal input token, and a token written to it costs 25% more. Each read keeps the entry for another 5 minutes.
@@ -534,12 +555,13 @@ docker compose up --detach --wait entrance
 
 If another program uses that port, put `HELPDESKLY_WEB_PORT=8001` before the command. `docker compose logs web` shows the server's log.
 
-[`compose.yaml`](compose.yaml) has five containers:
+[`compose.yaml`](compose.yaml) has six containers:
 
 - **`helpdeskly`** sees none of your files. It does not run as root and has none of root's powers, its disk is read-only, and its memory and its processes have a limit. It writes only in `/data`, a volume with a database of its own, apart from the one in `~/.helpdeskly`, and in `/tmp`, which is gone when it ends and from where no program can run. It gets no key: where the keys go, it has the text `kept-in-the-gateway`, which is also what `doctor` finds there.
 - **`gateway`** is its only way out, and it keeps the keys of Anthropic and Stripe. The network of `helpdeskly` has no exit to the internet, so it calls Claude and Stripe through [nginx](https://nginx.org/), which puts the real key in each request and sends it on, encrypted. This is the pattern Anthropic [recommends](https://code.claude.com/docs/en/agent-sdk/secure-deployment#the-proxy-pattern): a program that goes wrong in the sandbox has no key to steal. [`sandbox/gateway.conf`](sandbox/gateway.conf) lists the few requests that Helpdeskly makes, and any other one gets a 403, also when the key would allow it, such as listing the payments of every customer. `docker compose logs gateway` lists every request, also the refused ones.
-- **`web`** is `helpdeskly` serving the chat page, with the same walls and the same database. When it falls, Docker starts it again (`restart: unless-stopped`), and it answers [the messages that were waiting](#the-chat-page). The same goes for the two containers of nginx.
+- **`web`** is `helpdeskly` serving the chat page, with the same walls and the same database. When it falls, Docker starts it again (`restart: unless-stopped`), and it answers [the messages that were waiting](#the-chat-page). The same goes for the two containers of nginx and for Jaeger.
 - **`entrance`** is the only way into that page. Docker opens no port of a container whose network has no exit, so another nginx takes the requests from this computer and passes them to `web`, and it limits the messages of each address. It is not the gateway, so the container that receives the customers has no key.
+- **`jaeger`** keeps the [traces](#traces) of the chat page, the last 2,000 replies, in memory: they are gone when it stops. For longer, Jaeger can use a [database](https://www.jaegertracing.io/docs/2.23/storage/). It has no sign-in, so its page opens only from this computer, and the gateway lets the sandbox send traces but not read them. If another program uses its port, put `HELPDESKLY_TRACES_PORT=16687` before the command.
 - **`checkout`** pays for the test orders and ends. It stands for the shop's checkout, another program with a key of its own, so it calls Stripe directly, and only it gets that key. Claude does not run in it.
 
 To change a key, for example because it may have leaked, [rotate it](https://docs.stripe.com/keys#rolling-keys) in Stripe's Dashboard or create another one in the Claude Console, paste the new one in `.env` and run `docker compose up --detach gateway`. Nothing else has the keys. In Stripe the old one can go on working for up to 7 days, which gives time to change it without a cut.

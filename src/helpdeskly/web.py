@@ -31,6 +31,7 @@ from fastapi import (
 )
 from fastapi.sse import EventSourceResponse, ServerSentEvent
 from fastapi.staticfiles import StaticFiles
+from opentelemetry.trace import StatusCode, Tracer
 from pydantic import BaseModel, Field
 
 from helpdeskly import storage
@@ -61,6 +62,7 @@ from helpdeskly.ticket_writer import (
 )
 from helpdeskly.tickets import Ticket
 from helpdeskly.tools import AddressChange
+from helpdeskly.tracing import open_tracer
 from helpdeskly.unanswered import (
     UnansweredMessage,
     add_message,
@@ -214,14 +216,21 @@ class Chats:
     Only MAX_REPLIES are written at once. The other messages wait in line,
     the oldest first, and each customer sees how many are before them.
 
+    Each reply leaves a trace, which says where its time went: how long it
+    waited in line and, from Claude Code, each request to Claude, each tool
+    and how long the customer took to confirm a change.
+
     Everything runs in one thread, except the calls to Stripe and the
     requests for tickets, and shares one connection to the database, whose
     transactions never wait for anything halfway.
     """
 
-    def __init__(self, conn: sqlite3.Connection, payments: Payments) -> None:
+    def __init__(
+        self, conn: sqlite3.Connection, payments: Payments, tracer: Tracer
+    ) -> None:
         self._conn = conn
         self._payments = payments
+        self._tracer = tracer
         self._running: dict[str, RunningReply] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._places = asyncio.Semaphore(MAX_REPLIES)
@@ -267,7 +276,8 @@ class Chats:
             running.wait_in_line(len(self._line))
             self._line.append(running)
             try:
-                await self._places.acquire()
+                with self._tracer.start_as_current_span("wait in line"):
+                    await self._places.acquire()
             finally:
                 self._line.remove(running)
                 for ahead, other in enumerate(self._line):
@@ -282,7 +292,23 @@ class Chats:
     async def _write_reply(
         self, message: UnansweredMessage, running: RunningReply
     ) -> None:
-        """Answer one message and save the reply, only when it is complete.
+        """Answer one message, and trace it from the moment it starts to wait.
+
+        The trace has the ids of the conversation and of the message, to find
+        it, and nothing of what the customer wrote.
+        """
+        with self._tracer.start_as_current_span(
+            "reply",
+            attributes={
+                "gen_ai.conversation.id": message.conversation_id,
+                "helpdeskly.message.id": message.id,
+            },
+        ) as span:
+            if not await self._answer(message, running):
+                span.set_status(StatusCode.ERROR)
+
+    async def _answer(self, message: UnansweredMessage, running: RunningReply) -> bool:
+        """Save the reply to one message, only when it is complete, and tell if it is.
 
         When it is not, the log says why, for the shop's team. The customer
         only sees that there is no reply. The message waits no more either:
@@ -300,9 +326,9 @@ class Chats:
                         continue
                     if reply is None:
                         give_up(self._conn, message)
-                    else:
-                        save_reply(self._conn, message, reply)
-                    return
+                        return False
+                    save_reply(self._conn, message, reply)
+                    return True
                 logger.error("Message %d was left without a reply.", message.id)
         except AgentError as error:
             logger.error(explain_agent_error(error))
@@ -313,6 +339,7 @@ class Chats:
         finally:
             del self._running[message.conversation_id]
             running.end()
+        return False
 
     async def _ask(
         self, message: UnansweredMessage, running: RunningReply
@@ -581,13 +608,14 @@ def only_page() -> Iterator[None]:
 def create_app(client: anthropic.Anthropic, payments: Payments) -> FastAPI:
     """The chat page and the API behind it.
 
-    The tickets are written with client, and the refunds go to payments.
+    The tickets are written with client, and the refunds go to payments. The
+    last spans leave when the app closes, because the process may end with it.
     """
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        with closing(storage.connect()) as conn:
-            app.state.chats = chats = Chats(conn, payments)
+        with open_tracer() as tracer, closing(storage.connect()) as conn:
+            app.state.chats = chats = Chats(conn, payments, tracer)
             chats.answer_waiting()
             tidying = asyncio.create_task(keep_tidy(conn, client))
             try:

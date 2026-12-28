@@ -4,8 +4,10 @@ These tests need Docker and the internet, so they are not among the ones that
 `uv run pytest` runs. Run them with `uv run pytest sandbox`.
 """
 
+import json
 import os
 import subprocess
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -20,8 +22,8 @@ KEYS = {
     "STRIPE_API_KEY": "made-up-stripe-key",
     "STRIPE_CHECKOUT_KEY": "made-up-checkout-key",
 }
-# Docker picks a free port for the page, so it never clashes with the shop's.
-SETTINGS = {**KEYS, "HELPDESKLY_WEB_PORT": "0"}
+# Docker picks free ports for the pages, so they never clash with the shop's.
+SETTINGS = {**KEYS, "HELPDESKLY_WEB_PORT": "0", "HELPDESKLY_TRACES_PORT": "0"}
 CALL = """
 import sys, urllib.error, urllib.request
 method, url = sys.argv[1:]
@@ -138,6 +140,8 @@ except stripe.AuthenticationError as error:
         ("GET", "http://gateway:8081/v1/refunds"),
         ("GET", "http://gateway:8081/v1/refunds/../charges"),
         ("POST", "http://gateway:8081/v2/core/approval_requests/apreq_1042/cancel"),
+        ("GET", "http://gateway:8082/v1/traces"),
+        ("GET", "http://gateway:8082/api/v3/services"),
     ],
 )
 def test_the_gateway_refuses_what_helpdeskly_never_asks_for(method, url):
@@ -193,3 +197,27 @@ def test_the_entrance_limits_the_messages_of_each_address():
 
     assert messages == [422] * 30 + [429]
     assert status("/api/conversation") == 200
+
+
+def test_the_traces_leave_the_sandbox_and_only_this_computer_sees_them():
+    result = compose("up", "--detach", "--wait", "entrance")
+    assert result.returncode == 0, result.stderr
+    address = compose("port", "jaeger", "16686").stdout.strip()
+    assert address.startswith("127.0.0.1:")
+
+    code = """
+import os
+from helpdeskly.tracing import ENDPOINT_VARIABLE, open_tracer
+os.environ[ENDPOINT_VARIABLE] = "http://gateway:8082"
+with open_tracer() as tracer, tracer.start_as_current_span("reply"):
+    pass
+"""
+    in_sandbox(code)
+
+    deadline = time.monotonic() + 20
+    services = []
+    while "helpdeskly" not in services and time.monotonic() < deadline:
+        time.sleep(0.5)
+        with urllib.request.urlopen(f"http://{address}/api/v3/services") as answer:
+            services = json.load(answer)["services"]
+    assert "helpdeskly" in services
