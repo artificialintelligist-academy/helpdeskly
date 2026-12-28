@@ -155,6 +155,19 @@ def test_one_customer_cannot_fill_the_list_of_the_team(limit, conversation, emai
     assert len(waiting()) == limit
 
 
+def test_an_open_question_cannot_move_to_an_address_with_too_many():
+    with closing(storage.connect()) as conn:
+        for number in range(MAX_OPEN_PER_ADDRESS):
+            hand_off(conn, f"conversation {number}", MARCO, None, "Decaf?")
+        hand_off(conn, "one", "lucia.martin@example.com", None, "Decaf?")
+
+        with pytest.raises(TooManyOpenHandoffs):
+            hand_off(conn, "one", MARCO, None, "Big bags?")
+
+    last = waiting()[-1]
+    assert (last.reply_to, last.summary) == ("lucia.martin@example.com", "Decaf?")
+
+
 def test_claude_is_told_when_a_question_does_not_reach_the_team(fake_api):
     with closing(storage.connect()) as conn:
         for number in range(MAX_OPEN_PER_ADDRESS):

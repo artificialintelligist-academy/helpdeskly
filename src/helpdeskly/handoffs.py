@@ -46,9 +46,10 @@ def hand_off(
 
     A customer may add something to a question nobody has answered yet. The
     team must not get it twice, so a conversation has one open handoff for
-    each order, and one for everything that is about no order. A new one
-    raises TooManyOpenHandoffs when the conversation already has
-    MAX_OPEN_PER_CONVERSATION open, or the address MAX_OPEN_PER_ADDRESS.
+    each order, and one for everything that is about no order. When it would
+    leave more than MAX_OPEN_PER_CONVERSATION open in the conversation, or
+    more than MAX_OPEN_PER_ADDRESS with the address, it raises
+    TooManyOpenHandoffs and saves nothing.
     """
     with conn:
         updated = conn.execute(
@@ -57,22 +58,22 @@ def hand_off(
             (reply_to, summary, conversation, order_number),
         )
         if updated.rowcount == 0:
-            [of_conversation, of_address] = conn.execute(
-                "SELECT COUNT(*) FILTER (WHERE session_id = ?), "
-                "COUNT(*) FILTER (WHERE LOWER(reply_to) = LOWER(?)) "
-                "FROM handoffs WHERE answered_at IS NULL",
-                (conversation, reply_to),
-            ).fetchone()
-            if (
-                of_conversation >= MAX_OPEN_PER_CONVERSATION
-                or of_address >= MAX_OPEN_PER_ADDRESS
-            ):
-                raise TooManyOpenHandoffs
             conn.execute(
                 "INSERT INTO handoffs (session_id, reply_to, order_number, summary) "
                 "VALUES (?, ?, ?, ?)",
                 (conversation, reply_to, order_number, summary),
             )
+        [of_conversation, of_address] = conn.execute(
+            "SELECT COUNT(*) FILTER (WHERE session_id = ?), "
+            "COUNT(*) FILTER (WHERE LOWER(reply_to) = LOWER(?)) "
+            "FROM handoffs WHERE answered_at IS NULL",
+            (conversation, reply_to),
+        ).fetchone()
+        if (
+            of_conversation > MAX_OPEN_PER_CONVERSATION
+            or of_address > MAX_OPEN_PER_ADDRESS
+        ):
+            raise TooManyOpenHandoffs
 
 
 def open_handoffs(conn: sqlite3.Connection) -> list[Handoff]:
