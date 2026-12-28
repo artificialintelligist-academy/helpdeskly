@@ -1,6 +1,7 @@
 # Helpdeskly in a sandbox: it cannot see this computer's disk, it can only talk
-# to Anthropic, Stripe and Jaeger, through the gateway, and it never gets a key.
-# Its chat page can only be opened through the entrance.
+# to Anthropic and Stripe, through the gateway, and it never gets their keys. Its
+# chat page can only be opened through the entrance, and its traces leave through
+# the relay.
 name: helpdeskly
 
 services:
@@ -39,7 +40,7 @@ services:
       STRIPE_API_KEY: ${STRIPE_API_KEY:?paste it in .env}
     volumes:
       - ./sandbox/gateway.conf:/etc/nginx/templates/default.conf.template:ro
-    networks: [inside, outside, traces]
+    networks: [inside, outside]
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "nc", "-z", "127.0.0.1", "8081"]
@@ -62,8 +63,8 @@ services:
     command: [web, --host, 0.0.0.0]
     environment:
       <<: *sandboxed
-      # Where each reply goes, step by step: the gateway passes it to Jaeger.
-      OTEL_EXPORTER_OTLP_ENDPOINT: http://gateway:8082
+      # Where each reply goes, step by step: the relay passes it to Jaeger.
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://relay:4318
     # Docker starts it again when it falls, and it answers what was waiting.
     restart: unless-stopped
     healthcheck:
@@ -86,11 +87,29 @@ services:
     depends_on:
       web:
         condition: service_healthy
-      # The page works without it, so nobody waits until it is ready.
+      # The page works without traces, so nobody waits until these are ready.
+      relay:
+        condition: service_started
       jaeger:
         condition: service_started
     healthcheck:
       test: ["CMD", "nc", "-z", "127.0.0.1", "8000"]
+      interval: 2s
+      retries: 15
+
+  # Passes the traces from the sandbox to Jaeger. The gateway could do it, but
+  # then Jaeger could also ask it for a refund, because it adds the keys to
+  # whatever reaches it.
+  relay:
+    <<: *nginx
+    profiles: [web]
+    # It gets no key.
+    environment: {}
+    volumes:
+      - ./sandbox/relay.conf:/etc/nginx/templates/default.conf.template:ro
+    networks: [inside, traces]
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "4318"]
       interval: 2s
       retries: 15
 
@@ -127,7 +146,7 @@ networks:
   inside:
     internal: true
   outside:
-  # Only the gateway reaches Jaeger from another container.
+  # Only the relay and Jaeger are in it.
   traces:
 
 volumes:

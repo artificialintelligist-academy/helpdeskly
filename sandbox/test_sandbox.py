@@ -140,8 +140,6 @@ except stripe.AuthenticationError as error:
         ("GET", "http://gateway:8081/v1/refunds"),
         ("GET", "http://gateway:8081/v1/refunds/../charges"),
         ("POST", "http://gateway:8081/v2/core/approval_requests/apreq_1042/cancel"),
-        ("GET", "http://gateway:8082/v1/traces"),
-        ("GET", "http://gateway:8082/api/v3/services"),
     ],
 )
 def test_the_gateway_refuses_what_helpdeskly_never_asks_for(method, url):
@@ -208,7 +206,7 @@ def test_the_traces_leave_the_sandbox_and_only_this_computer_sees_them():
     code = """
 import os
 from helpdeskly.tracing import ENDPOINT_VARIABLE, open_tracer
-os.environ[ENDPOINT_VARIABLE] = "http://gateway:8082"
+os.environ[ENDPOINT_VARIABLE] = "http://relay:4318"
 with open_tracer() as tracer, tracer.start_as_current_span("reply"):
     pass
 """
@@ -227,3 +225,24 @@ with open_tracer() as tracer, tracer.start_as_current_span("reply"):
         assert time.monotonic() < deadline, "No trace reached Jaeger"
         in_sandbox(code)
         time.sleep(0.5)
+
+    assert in_sandbox(CALL, "GET", "http://relay:4318/v1/traces") == "403"
+    assert in_sandbox(CALL, "GET", "http://relay:4318/api/v3/services") == "403"
+
+
+def test_what_shares_a_network_with_jaeger_cannot_use_the_keys():
+    result = compose("up", "--detach", "--wait", "entrance")
+    assert result.returncode == 0, result.stderr
+
+    def call_from_the_traces_network(url):
+        network = f"{COMPOSE[-1]}_traces"
+        container = ["docker", "run", "--rm", "--network", network]
+        program = ["--entrypoint", "python", "helpdeskly", "-c", CALL, "GET", url]
+        return subprocess.run(
+            [*container, *program], capture_output=True, text=True
+        ).stdout.strip()
+
+    assert call_from_the_traces_network("http://relay:4318") == "403"
+    for port in (8080, 8081):
+        answer = call_from_the_traces_network(f"http://gateway:{port}/v1/models")
+        assert "Name or service not known" in answer
