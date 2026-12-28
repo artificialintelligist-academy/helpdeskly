@@ -37,6 +37,7 @@ services:
     volumes:
       - ./sandbox/gateway.conf:/etc/nginx/templates/default.conf.template:ro
     networks: [inside, outside]
+    restart: unless-stopped
     healthcheck:
       test: ["CMD", "nc", "-z", "127.0.0.1", "8081"]
       interval: 2s
@@ -56,6 +57,8 @@ services:
     <<: *helpdeskly
     profiles: [web]
     command: [web, --host, 0.0.0.0]
+    # Docker starts it again when it falls, and it answers what was waiting.
+    restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000')"]
       # Each check leaves a line in the log, so once the page works they are few.

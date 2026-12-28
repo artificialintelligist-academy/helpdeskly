@@ -4,8 +4,14 @@ import asyncio
 import logging
 import sqlite3
 import uuid
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager, closing
+from collections.abc import (
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterator,
+)
+from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Annotated, Any
@@ -18,7 +24,6 @@ from fastapi import (
     Cookie,
     Depends,
     FastAPI,
-    Header,
     HTTPException,
     Request,
     Response,
@@ -31,6 +36,7 @@ from pydantic import BaseModel, Field
 from helpdeskly import storage
 from helpdeskly.agent import (
     AgentError,
+    AgentStopped,
     Conversation,
     explain_agent_error,
     explain_unfinished_reply,
@@ -38,6 +44,7 @@ from helpdeskly.agent import (
 )
 from helpdeskly.client import explain_api_error
 from helpdeskly.conversations import (
+    CONVERSATION_ENDS_AFTER_MINUTES,
     KEEP_CONVERSATIONS_DAYS,
     ConversationStore,
     conversation_exists,
@@ -53,15 +60,21 @@ from helpdeskly.ticket_writer import (
 )
 from helpdeskly.tickets import Ticket
 from helpdeskly.tools import AddressChange
+from helpdeskly.unanswered import (
+    UnansweredMessage,
+    add_message,
+    give_up,
+    save_reply,
+    start_attempt,
+    unanswered_messages,
+)
 
 PAGE = Path(__file__).parent / "page"
+LOCK_FILE = "web.lock"
 COOKIE = "helpdeskly_conversation"
 MAX_MESSAGE_CHARACTERS = 4000
 # A customer who does not answer keeps the order as it was.
 CONFIRM_SECONDS = 300
-# Nobody says goodbye on a web page, so a conversation ends when the customer
-# has written nothing for this long.
-CONVERSATION_ENDS_AFTER_MINUTES = 60
 # The page can run for months, so it files tickets and looks for old
 # conversations all along.
 TIDY_EVERY_SECONDS = 60 * 60
@@ -108,18 +121,18 @@ class RunningReply:
         self._decisions: dict[str, asyncio.Future[bool]] = {}
 
     def _add(self, event: str, data: dict[str, Any] | None = None) -> None:
-        number = str(len(self._events) + 1)
-        self._events.append(ServerSentEvent(event=event, data=data or {}, id=number))
+        self._events.append(ServerSentEvent(event=event, data=data or {}))
         self._news.set()
         self._news = asyncio.Event()
 
-    async def follow(self, after: int) -> AsyncIterator[ServerSentEvent]:
-        """Give the events after this number, and then each new one, until the end."""
+    async def follow(self) -> AsyncIterator[ServerSentEvent]:
+        """Give every event so far, and then each new one, until the end."""
+        given = 0
         while True:
             news = self._news
-            while after < len(self._events):
-                yield self._events[after]
-                after += 1
+            while given < len(self._events):
+                yield self._events[given]
+                given += 1
             if self._ended:
                 return
             await news.wait()
@@ -175,7 +188,9 @@ class Chats:
     with the conversation from the database and stops it, so a customer who
     is thinking, or who left, takes no memory. A reply does not depend on
     the page that asked for it: if the customer closes it, Claude finishes,
-    and the reply is there when they come back.
+    and the reply is there when they come back. Nor does it depend on the
+    server: a message waits in the database until it is answered, so if the
+    server stops halfway, it is answered when the server starts again.
 
     Everything runs in one thread and shares one connection to the database,
     whose transactions never wait for anything halfway.
@@ -197,59 +212,74 @@ class Chats:
 
     def answer(self, conversation_id: str, question: str) -> None:
         """Start to answer the customer, without waiting for the reply."""
-        with self._conn:
-            message_id = self._conn.execute(
-                "INSERT INTO web_messages (session_id, question) VALUES (?, ?)",
-                (conversation_id, question),
-            ).lastrowid
-        running = self._running[conversation_id] = RunningReply()
-        task = asyncio.create_task(
-            self._write_reply(conversation_id, message_id, question, running)
-        )
+        self._start(add_message(self._conn, conversation_id, question))
+
+    def answer_waiting(self) -> None:
+        """Start to answer the messages that waited when the server stopped."""
+        for message in unanswered_messages(self._conn):
+            self._start(message)
+
+    def _start(self, message: UnansweredMessage) -> None:
+        running = self._running[message.conversation_id] = RunningReply()
+        task = asyncio.create_task(self._write_reply(message, running))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
     async def _write_reply(
-        self,
-        conversation_id: str,
-        message_id: int | None,
-        question: str,
-        running: RunningReply,
+        self, message: UnansweredMessage, running: RunningReply
     ) -> None:
         """Answer one message and save the reply, only when it is complete.
 
         When it is not, the log says why, for the shop's team. The customer
-        only sees that there is no reply.
+        only sees that there is no reply. The message waits no more either:
+        the API was already tried several times. But when something stops
+        Claude Code, or this server, the message still waits. Ctrl+C stops
+        both, and Claude Code may be the first to go.
         """
         try:
-            kept = conversation_exists(self._conn, conversation_id)
-            async with Conversation(
-                self._conn,
-                self._payments,
-                confirm=running.confirm,
-                store=ConversationStore(self._conn),
-                resume=conversation_id if kept else None,
-                new_id=None if kept else conversation_id,
-            ) as conversation:
-                answer = await conversation.ask(question, watch=running.watch)
-            if answer.finished:
-                with self._conn:
-                    self._conn.execute(
-                        "UPDATE web_messages SET reply = ? WHERE id = ?",
-                        (reply_with_sources(answer.reply), message_id),
-                    )
-            else:
-                logger.error(explain_unfinished_reply(answer))
-        except (AgentError, ClaudeSDKError) as error:
+            while start_attempt(self._conn, message):
+                try:
+                    reply = await self._ask(message, running)
+                except (AgentStopped, ClaudeSDKError) as error:
+                    logger.error(explain_agent_error(error))
+                    continue
+                if reply is None:
+                    give_up(self._conn, message)
+                else:
+                    save_reply(self._conn, message, reply)
+                return
+            logger.error("Message %d was left without a reply.", message.id)
+        except AgentError as error:
             logger.error(explain_agent_error(error))
+            give_up(self._conn, message)
         except Exception:
             logger.exception("The page could not answer a customer")
+            give_up(self._conn, message)
         finally:
-            del self._running[conversation_id]
+            del self._running[message.conversation_id]
             running.end()
 
+    async def _ask(
+        self, message: UnansweredMessage, running: RunningReply
+    ) -> str | None:
+        """Ask Claude to answer the message. None means that it did not finish."""
+        kept = conversation_exists(self._conn, message.conversation_id)
+        async with Conversation(
+            self._conn,
+            self._payments,
+            confirm=running.confirm,
+            store=ConversationStore(self._conn),
+            resume=message.conversation_id if kept else None,
+            new_id=None if kept else message.conversation_id,
+        ) as conversation:
+            answer = await conversation.ask(message.question, watch=running.watch)
+        if answer.finished:
+            return reply_with_sources(answer.reply)
+        logger.error(explain_unfinished_reply(answer))
+        return None
+
     async def close(self) -> None:
-        """Stop the replies that are still being written."""
+        """Stop the replies being written. Their messages wait for the next start."""
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
@@ -329,14 +359,9 @@ async def send_message(
 @api.get("/reply", response_class=EventSourceResponse)
 async def follow_reply(
     running: RunningReplyOfCustomer,
-    last_event_id: Annotated[int, Header(ge=0)] = 0,
 ) -> AsyncIterable[ServerSentEvent]:
-    """Stream the reply while Claude writes it.
-
-    A browser that lost the connection says the last event it got, and goes
-    on from there.
-    """
-    async for event in running.follow(after=last_event_id):
+    """Stream the reply while Claude writes it, from its first event."""
+    async for event in running.follow():
         yield event
 
 
@@ -454,6 +479,33 @@ async def keep_tidy(conn: sqlite3.Connection, client: anthropic.Anthropic) -> No
         await asyncio.sleep(TIDY_EVERY_SECONDS)
 
 
+class PageAlreadyOpen(Exception):
+    """Another server already serves the page of this database."""
+
+
+@contextmanager
+def only_page() -> Iterator[None]:
+    """Let one server at a time serve the page of the shop's database.
+
+    A server answers the messages it finds waiting when it starts, and with
+    two of them that would include the ones the other is answering. So the
+    server holds a lock on a file next to the database. The computer frees it
+    when the server ends, however it ends.
+    """
+    folder = storage.db_path().parent
+    folder.mkdir(parents=True, exist_ok=True)
+    with closing(
+        sqlite3.connect(folder / LOCK_FILE, timeout=0, autocommit=True)
+    ) as lock:
+        try:
+            lock.execute("BEGIN EXCLUSIVE")
+        except sqlite3.OperationalError as error:
+            raise PageAlreadyOpen(
+                "Another `helpdeskly web` already serves the page of this database."
+            ) from error
+        yield
+
+
 def create_app(client: anthropic.Anthropic, payments: Payments) -> FastAPI:
     """The chat page and the API behind it.
 
@@ -464,6 +516,7 @@ def create_app(client: anthropic.Anthropic, payments: Payments) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         with closing(storage.connect()) as conn:
             app.state.chats = chats = Chats(conn, payments)
+            chats.answer_waiting()
             tidying = asyncio.create_task(keep_tidy(conn, client))
             try:
                 yield

@@ -307,7 +307,9 @@ def address_change(shop: Shop, tool_input: dict[str, Any]) -> AddressChange | No
     schema, because the SDK rejects it before the tool runs, when no order
     matches, when too many lookups have failed and when the order can no
     longer change its address: the tool itself tells Claude why, and the
-    customer sees nothing about an order that is not theirs.
+    customer sees nothing about an order that is not theirs. Nor is there
+    when the order already goes to that address, as when a reply that had
+    changed it is written again.
     """
     if not Draft202012Validator(CHANGE_ADDRESS_INPUT_SCHEMA).is_valid(tool_input):
         return None
@@ -318,6 +320,8 @@ def address_change(shop: Shop, tool_input: dict[str, Any]) -> AddressChange | No
     except TooManyFailedLookups:
         return None
     if order is None or not order.can_change_delivery_address:
+        return None
+    if order.delivery_address == tool_input["address"]:
         return None
     return AddressChange(order.number, order.delivery_address, tool_input["address"])
 

@@ -62,7 +62,7 @@ from helpdeskly.ticket_writer import (
     write_ticket,
 )
 from helpdeskly.tools import AddressChange
-from helpdeskly.web import create_app
+from helpdeskly.web import PageAlreadyOpen, create_app, only_page
 
 logger = logging.getLogger("helpdeskly")
 
@@ -376,13 +376,18 @@ def web(
     """Serve the chat page until someone stops it with Ctrl+C."""
     if not keys_are_set(*AGENT_KEYS):
         return 1
-    uvicorn.run(
-        create_app(client or make_client(), payments_of(stripe_client)),
-        host=host,
-        port=port,
-        server_header=False,
-        timeout_graceful_shutdown=WEB_SHUTDOWN_SECONDS,
-    )
+    try:
+        with only_page():
+            uvicorn.run(
+                create_app(client or make_client(), payments_of(stripe_client)),
+                host=host,
+                port=port,
+                server_header=False,
+                timeout_graceful_shutdown=WEB_SHUTDOWN_SECONDS,
+            )
+    except PageAlreadyOpen as error:
+        print(error, file=sys.stderr)
+        return 1
     return 0
 
 

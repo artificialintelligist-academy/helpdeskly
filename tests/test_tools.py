@@ -208,10 +208,17 @@ def test_only_a_change_the_order_can_make_is_shown_to_the_customer():
                 {**marco, "email": "lucia.martin@example.com"},
                 {"order_number": 1042, "email": "lucia.martin@example.com"},
             ]
-        ] + [address_change(fake_shop(conn), {**marco, "street": NEW_ADDRESS})]
+        ] + [
+            address_change(fake_shop(conn), tool_input)
+            for tool_input in [
+                {**marco, "street": NEW_ADDRESS},
+                {**marco, "address": MARCO_ADDRESS},
+            ]
+        ]
 
     assert changes == [
         AddressChange(1044, MARCO_ADDRESS, NEW_ADDRESS),
+        None,
         None,
         None,
         None,

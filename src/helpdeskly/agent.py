@@ -166,6 +166,8 @@ API_ERRORS = {
     "rate_limit": "Too many requests for this account. Try again in a minute.",
     "server_error": "Claude is not available. Try again later.",
 }
+# How the result of a turn says that something stopped Claude Code halfway.
+STOPPED = ("aborted_streaming", "aborted_tools")
 
 # Shows the customer a change to their order and says whether they confirmed it.
 type Confirm = Callable[[AddressChange], Awaitable[bool]]
@@ -224,6 +226,10 @@ def shop_permissions(shop: Shop, confirm: Confirm) -> CanUseTool:
 
 class AgentError(Exception):
     """Claude could not answer because the API failed. The message says why."""
+
+
+class AgentStopped(AgentError):
+    """Something stopped Claude Code before it finished, such as Ctrl+C."""
 
 
 @dataclass(frozen=True)
@@ -418,7 +424,8 @@ class Conversation:
         answer. The files the customer attached go between the policy and the
         question. When the conversation has grown past COMPACT_AT_TOKENS, it
         is summarized first. While Claude writes, watch gets the events of the
-        API's stream. When a request to the API fails, AgentError says why.
+        API's stream. When a request to the API fails, AgentError says why,
+        and it is an AgentStopped when Claude Code was stopped halfway.
         """
         summarized = (
             self._state.context_tokens > COMPACT_AT_TOKENS and await self._summarize()
@@ -434,9 +441,11 @@ class Conversation:
                 watch(message.event)
         result = turn.result
         if result is None:
-            raise AgentError("Claude Code stopped without saying how the turn ended.")
+            raise AgentStopped("Claude Code stopped without saying how the turn ended.")
         self._last_result = result
         log_turn(result, started)
+        if result.terminal_reason in STOPPED:
+            raise AgentStopped("Claude Code was stopped before it finished.")
         if not turn.unfinished_reply and result.terminal_reason == "api_error":
             raise AgentError(explain_api_failure(turn.api_error, result))
         if not turn.responses:
@@ -465,7 +474,7 @@ class Conversation:
         async for message in self._client.receive_response():
             turn.add(message)
         if turn.result is None:
-            raise AgentError("Claude Code stopped without saying how the turn ended.")
+            raise AgentStopped("Claude Code stopped without saying how the turn ended.")
         self._last_result = turn.result
         if not turn.summarized:
             logger.warning("Conversation not summarized. %s", turn.result.result)
