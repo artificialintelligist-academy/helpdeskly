@@ -212,12 +212,18 @@ os.environ[ENDPOINT_VARIABLE] = "http://gateway:8082"
 with open_tracer() as tracer, tracer.start_as_current_span("reply"):
     pass
 """
-    in_sandbox(code)
 
-    deadline = time.monotonic() + 20
-    services = []
-    while "helpdeskly" not in services and time.monotonic() < deadline:
+    def services():
+        try:
+            url = f"http://{address}/api/v3/services"
+            with urllib.request.urlopen(url, timeout=5) as answer:
+                return json.load(answer)["services"]
+        except OSError:
+            return []
+
+    # Jaeger may still be starting, and it loses what comes before it is ready.
+    deadline = time.monotonic() + 60
+    while "helpdeskly" not in services():
+        assert time.monotonic() < deadline, "No trace reached Jaeger"
+        in_sandbox(code)
         time.sleep(0.5)
-        with urllib.request.urlopen(f"http://{address}/api/v3/services") as answer:
-            services = json.load(answer)["services"]
-    assert "helpdeskly" in services

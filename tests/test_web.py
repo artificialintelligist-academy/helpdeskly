@@ -41,7 +41,7 @@ from helpdeskly.cli import main
 from helpdeskly.client import MAX_RETRIES, make_client
 from helpdeskly.guards import too_many_emails_message
 from helpdeskly.policy import returns_policy_document
-from helpdeskly.seed import LUCIA_ADDRESS, MARCO_ADDRESS
+from helpdeskly.seed import MARCO_ADDRESS
 from helpdeskly.tracing import ENDPOINT_VARIABLE, claude_code_environment, open_tracer
 from helpdeskly.unanswered import MAX_ATTEMPTS, unanswered_messages
 from helpdeskly.web import (
@@ -237,6 +237,24 @@ def test_only_the_cookie_opens_the_conversation(fake_api, browser, shop_url):
     ]
     assert invented not in given.headers["set-cookie"]
     assert name not in given.headers["set-cookie"]
+
+
+def conversation_ids():
+    """The ids of the conversations of the page, as the shop's team sees them."""
+    with closing(storage.connect()) as conn, conn:
+        rows = conn.execute("SELECT DISTINCT session_id FROM web_messages")
+        return [row["session_id"] for row in rows]
+
+
+def test_the_id_of_a_conversation_does_not_open_it(fake_api, browser, shop_url):
+    fake_api.reply(reply(ANSWER))
+    chat(browser, QUESTION)
+    [conversation_id] = conversation_ids()
+
+    with httpx2.Client(
+        base_url=shop_url, cookies={"helpdeskly_conversation": conversation_id}
+    ) as stranger:
+        assert conversation(stranger) == {"messages": [], "answering": False}
 
 
 def test_the_reply_comes_while_claude_writes_it(fake_api, browser):
@@ -813,8 +831,7 @@ def test_a_trace_says_where_the_time_of_a_reply_went(fake_api, traces, shop, bro
     assert len({span.trace_id for span in traces.spans}) == 1
     [answer] = [span for span in traces.spans if span.name == "reply"]
     ids = {item.key: item.value.string_value for item in answer.attributes}
-    cookie = browser.cookies["helpdeskly_conversation"]
-    assert ids["gen_ai.conversation.id"] == cookie
+    assert [ids["gen_ai.conversation.id"]] == conversation_ids()
     [waited] = [span for span in traces.spans if span.name.endswith("blocked_on_user")]
     assert waited.end_time_unix_nano - waited.start_time_unix_nano >= 0.5e9
 
@@ -822,14 +839,28 @@ def test_a_trace_says_where_the_time_of_a_reply_went(fake_api, traces, shop, bro
 def test_a_trace_has_nothing_the_customer_or_claude_wrote(
     fake_api, traces, shop, browser
 ):
-    fake_api.reply(tool_call(find_order_call("toolu_01A", 1042)), reply(ORDER_ANSWER))
-    question = f"{QUESTION} My email is lucia.martin@example.com."
-    chat(browser, question)
+    fake_api.reply(
+        tool_call(find_order_call("toolu_01A", 1044, "marco.rossi@example.com")),
+        tool_call(change_address_call("toolu_01B")),
+        reply(ORDER_ANSWER),
+    )
+    send(browser, CHANGE_REQUEST)
+    change = next(data for name, data in follow(browser) if name == "confirm")
+    browser.post("/api/decisions", json={"id": change["id"], "confirmed": True})
+    answered(browser)
     shop.stop()
 
     sent = b"".join(traces.received)
-    assert b"claude_code.tool" in sent
-    for private in (QUESTION, "lucia.martin", LUCIA_ADDRESS, ORDER_ANSWER):
+    assert sent.count(b"claude_code.tool.execution") == 2
+    cookie = browser.cookies["helpdeskly_conversation"]
+    for private in (
+        CHANGE_REQUEST,
+        "marco.rossi",
+        MARCO_ADDRESS,
+        NEW_ADDRESS,
+        ORDER_ANSWER,
+        cookie,
+    ):
         assert private.encode() not in sent
 
 

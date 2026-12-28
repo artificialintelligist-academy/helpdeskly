@@ -1,7 +1,9 @@
 """The shop's chat page: the same agent, answering customers in their browser."""
 
 import asyncio
+import hashlib
 import logging
+import secrets
 import sqlite3
 import uuid
 from collections.abc import (
@@ -378,8 +380,28 @@ ChatsOfApp = Annotated[Chats, Depends(chats_of)]
 ConversationCookie = Annotated[str | None, Cookie(alias=COOKIE)]
 
 
+def conversation_of(cookie: str) -> str:
+    """The id of the conversation that a cookie opens.
+
+    The cookie is a secret, like a key, but the id is not: it is in the
+    database, in the handoffs and in the traces. The id is made from the
+    cookie with a hash, which only goes one way, so nobody who reads an id
+    can work out the cookie and open the conversation with it.
+    """
+    digest = hashlib.sha256(cookie.encode()).digest()
+    return str(uuid.UUID(bytes=digest[:16], version=4))
+
+
+async def conversation_of_customer(cookie: ConversationCookie = None) -> str | None:
+    """The id of the customer's conversation, or None when they have no cookie."""
+    return conversation_of(cookie) if cookie else None
+
+
+ConversationOfCustomer = Annotated[str | None, Depends(conversation_of_customer)]
+
+
 async def running_reply(
-    chats: ChatsOfApp, conversation_id: ConversationCookie = None
+    chats: ChatsOfApp, conversation_id: ConversationOfCustomer
 ) -> RunningReply:
     """The reply being written in the customer's conversation, or a 404."""
     running = chats.running(conversation_id) if conversation_id else None
@@ -394,7 +416,7 @@ api = APIRouter(prefix="/api")
 
 @api.get("/conversation")
 async def read_conversation(
-    chats: ChatsOfApp, conversation_id: ConversationCookie = None
+    chats: ChatsOfApp, conversation_id: ConversationOfCustomer
 ) -> dict[str, Any]:
     """What the customer and Claude said, and whether Claude is answering now."""
     if conversation_id is None:
@@ -416,20 +438,21 @@ async def send_message(
     message: CustomerMessage,
     response: Response,
     chats: ChatsOfApp,
-    conversation_id: ConversationCookie = None,
+    cookie: ConversationCookie = None,
 ) -> None:
     """Start to answer the customer. The reply comes through /api/reply.
 
-    The conversation is known by a random id in a cookie, so whoever has the
-    cookie has the conversation. The code of the page cannot read it
-    (HttpOnly) and other sites cannot use it (SameSite). An id that did not
-    come from here is never taken: the customer gets a new one.
+    A random cookie opens the conversation, so whoever has the cookie has the
+    conversation. The code of the page cannot read it (HttpOnly) and other
+    sites cannot use it (SameSite). A cookie that did not come from here is
+    never taken: the customer gets a new one.
 
     A conversation can send MAX_MESSAGES_PER_HOUR. Starting another one is
     easy, so the server in front of this one must also limit each address.
     """
-    if conversation_id is None or not chats.messages(conversation_id):
-        conversation_id = str(uuid.uuid4())
+    if cookie is None or not chats.messages(conversation_of(cookie)):
+        cookie = secrets.token_urlsafe()
+    conversation_id = conversation_of(cookie)
     if chats.running(conversation_id) is not None:
         raise HTTPException(
             status.HTTP_409_CONFLICT, "Claude is still answering the last message."
@@ -448,7 +471,7 @@ async def send_message(
     chats.answer(conversation_id, message.text)
     response.set_cookie(
         COOKIE,
-        conversation_id,
+        cookie,
         max_age=KEEP_CONVERSATIONS_DAYS * 24 * 60 * 60,
         httponly=True,
         samesite="strict",

@@ -39,7 +39,7 @@ services:
       STRIPE_API_KEY: ${STRIPE_API_KEY:?paste it in .env}
     volumes:
       - ./sandbox/gateway.conf:/etc/nginx/templates/default.conf.template:ro
-    networks: [inside, outside]
+    networks: [inside, outside, traces]
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "nc", "-z", "127.0.0.1", "8081"]
@@ -102,7 +102,7 @@ services:
     profiles: [web]
     # Past this many traces it forgets the oldest, so they fit in its memory.
     command: [--set=extensions.jaeger_storage.backends.some_storage.memory.max_traces=2000]
-    networks: [outside]
+    networks: [traces]
     restart: unless-stopped
     ports:
       - "127.0.0.1:${HELPDESKLY_TRACES_PORT:-16686}:16686"
@@ -127,6 +127,8 @@ networks:
   inside:
     internal: true
   outside:
+  # Only the gateway reaches Jaeger from another container.
+  traces:
 
 volumes:
   data:
