@@ -73,7 +73,9 @@ def test_another_assistant_gets_the_oldest_handoffs_with_their_conversation():
                 "VALUES ('conversation-0', 'Money back!', 'A person will reply.')"
             )
         for number in range(HANDOFFS_AT_ONCE + 1):
-            hand_off(conn, f"conversation-{number}", marco, 1044, "Wants a refund.")
+            # One address cannot have so many open.
+            email = marco if number == 0 else f"customer-{number}@example.com"
+            hand_off(conn, f"conversation-{number}", email, 1044, "Wants a refund.")
 
     result = json.loads(call("list_handoffs", {}).content[0].text)
 

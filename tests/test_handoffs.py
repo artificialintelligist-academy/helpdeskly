@@ -19,7 +19,14 @@ from fakes import (
 
 from helpdeskly import storage
 from helpdeskly.cli import main
-from helpdeskly.handoffs import hand_off, open_handoffs
+from helpdeskly.handoffs import (
+    MAX_OPEN_PER_ADDRESS,
+    MAX_OPEN_PER_CONVERSATION,
+    TooManyOpenHandoffs,
+    hand_off,
+    open_handoffs,
+)
+from helpdeskly.tools import TOO_MANY_OPEN_HANDOFFS
 
 MARCO = "marco.rossi@example.com"
 
@@ -117,6 +124,64 @@ def test_the_team_gets_a_question_once_with_its_last_summary():
         "Asks about decaf in big bags.",
         "Wants a refund.",
     ]
+
+
+@pytest.mark.parametrize(
+    ("limit", "conversation", "email"),
+    [
+        (MAX_OPEN_PER_CONVERSATION, "one", "guess{}@example.com"),
+        (MAX_OPEN_PER_ADDRESS, "conversation {}", "marco.rossi@example.com"),
+    ],
+    ids=["conversation", "address"],
+)
+def test_one_customer_cannot_fill_the_list_of_the_team(limit, conversation, email):
+    with closing(storage.connect()) as conn:
+
+        def ask_the_team(number, summary="Wants a refund."):
+            hand_off(
+                conn, conversation.format(number), email.format(number), number, summary
+            )
+
+        for number in range(limit):
+            ask_the_team(number)
+        with pytest.raises(TooManyOpenHandoffs):
+            ask_the_team(limit)
+
+        ask_the_team(0, "Wants a refund and is in a hurry.")
+        assert waiting()[0].summary == "Wants a refund and is in a hurry."
+        main(["handoffs", "--answered", "1"])
+        ask_the_team(limit)
+
+    assert len(waiting()) == limit
+
+
+def test_an_open_question_cannot_move_to_an_address_with_too_many():
+    with closing(storage.connect()) as conn:
+        for number in range(MAX_OPEN_PER_ADDRESS):
+            hand_off(conn, f"conversation {number}", MARCO, None, "Decaf?")
+        hand_off(conn, "one", "lucia.martin@example.com", None, "Decaf?")
+
+        with pytest.raises(TooManyOpenHandoffs):
+            hand_off(conn, "one", MARCO, None, "Big bags?")
+
+    last = waiting()[-1]
+    assert (last.reply_to, last.summary) == ("lucia.martin@example.com", "Decaf?")
+
+
+def test_claude_is_told_when_a_question_does_not_reach_the_team(fake_api):
+    with closing(storage.connect()) as conn:
+        for number in range(MAX_OPEN_PER_ADDRESS):
+            hand_off(conn, f"conversation {number}", MARCO.upper(), None, "Decaf?")
+    fake_api.reply(
+        tool_call(hand_off_call("toolu_01A", 1044)),
+        claude_response([{"type": "text", "text": ANSWER}]),
+    )
+
+    ask(fake_client([ticket_response()], []))
+
+    result = last_tool_result(fake_api)
+    assert result["is_error"]
+    assert TOO_MANY_OPEN_HANDOFFS in json.dumps(result)
 
 
 def test_a_question_asked_again_after_the_answer_waits_again():

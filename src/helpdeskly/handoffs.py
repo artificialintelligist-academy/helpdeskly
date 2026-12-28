@@ -5,6 +5,16 @@ from dataclasses import dataclass
 
 from helpdeskly import storage
 
+# One customer rarely has more questions open than these. Without a limit,
+# someone could bury the team's list under made-up ones. The address counts
+# across conversations, because starting another conversation is free.
+MAX_OPEN_PER_CONVERSATION = 3
+MAX_OPEN_PER_ADDRESS = 5
+
+
+class TooManyOpenHandoffs(Exception):
+    """The team already has too many open questions of this customer."""
+
 
 @dataclass(frozen=True)
 class Handoff:
@@ -36,7 +46,10 @@ def hand_off(
 
     A customer may add something to a question nobody has answered yet. The
     team must not get it twice, so a conversation has one open handoff for
-    each order, and one for everything that is about no order.
+    each order, and one for everything that is about no order. When it would
+    leave more than MAX_OPEN_PER_CONVERSATION open in the conversation, or
+    more than MAX_OPEN_PER_ADDRESS with the address, it raises
+    TooManyOpenHandoffs and saves nothing.
     """
     with conn:
         updated = conn.execute(
@@ -50,6 +63,17 @@ def hand_off(
                 "VALUES (?, ?, ?, ?)",
                 (conversation, reply_to, order_number, summary),
             )
+        [of_conversation, of_address] = conn.execute(
+            "SELECT COUNT(*) FILTER (WHERE session_id = ?), "
+            "COUNT(*) FILTER (WHERE LOWER(reply_to) = LOWER(?)) "
+            "FROM handoffs WHERE answered_at IS NULL",
+            (conversation, reply_to),
+        ).fetchone()
+        if (
+            of_conversation > MAX_OPEN_PER_CONVERSATION
+            or of_address > MAX_OPEN_PER_ADDRESS
+        ):
+            raise TooManyOpenHandoffs
 
 
 def open_handoffs(conn: sqlite3.Connection) -> list[Handoff]:

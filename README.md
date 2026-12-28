@@ -205,7 +205,24 @@ Claude Code keeps transcripts as files in its own folder, which Helpdeskly delet
 
 This is a small case of what is called durable execution. Programs such as [Temporal](https://temporal.io/) or [DBOS](https://docs.dbos.dev/architecture) save every step, so a job goes on from the last one. They are worth it for jobs that take hours, wait for days or are shared among many servers. A reply takes seconds, so doing it again is simpler.
 
-**The customer confirms a change with two buttons.** They show the old and the new address, from the shop's database. Reloading the page shows them again. If nobody answers in 5 minutes, the order stays as it was.
+**Fifteen replies are written at once, and the other customers wait in line.** Each reply runs a Claude Code of its own, which takes about a dozen threads, and more on a computer with more processors. The sandbox puts a limit on them, so before there was a line, 40 customers who wrote at the same moment were too many: half of them got no reply. A higher limit alone would only need more customers to fail. Now the oldest message goes first, and each customer sees how many are before them.
+
+- **The line is the table `unanswered_messages`**, so it also survives a restart. Several servers would need a queue that they all share, such as [Redis](https://redis.io/) or a table in PostgreSQL.
+- **It has an end.** With 200 customers waiting, the page takes no more messages: it asks to send them again in a few minutes, and what the customer wrote stays in the box.
+- **It is patient with the API.** The API also has [limits](https://platform.claude.com/docs/en/api/rate-limits), and many customers at once can reach them. So here each request is sent again up to 6 times, for about half a minute, and not 2 as in the terminal.
+- **Nobody stops the others.** Stripe is asked for a refund in a thread of its own. A customer who has to confirm a change keeps their place, but only for 2 minutes.
+
+**Nobody can write without end**, because each message costs money:
+
+| Limit | Where it is |
+| --- | --- |
+| 20 messages an hour in one conversation | `MAX_MESSAGES_PER_HOUR`, in [`web.py`](src/helpdeskly/web.py) |
+| 30 messages at once from one address, and then 10 a minute | the [entrance](#running-it-in-a-sandbox) of the sandbox, in [`entrance.conf`](sandbox/entrance.conf) |
+| 3 open questions for the team in one conversation, and 5 with one email address | [`handoffs.py`](src/helpdeskly/handoffs.py) |
+
+The second one is needed because "New conversation" starts the first one again. A whole office can share one address, so it is not strict.
+
+**The customer confirms a change with two buttons.** They show the old and the new address, from the shop's database. Reloading the page shows them again. If nobody answers in 2 minutes, the order stays as it was.
 
 **A cookie opens the conversation.** Its id is random, the code of the page cannot read it (`HttpOnly`) and other sites cannot use it (`SameSite=Strict`). It lasts 30 days, like the conversation, and an id that the shop did not give is never taken. "New conversation" deletes the cookie, not the conversation.
 
@@ -217,9 +234,9 @@ This is a small case of what is called durable execution. Programs such as [Temp
 
 What the page does not do yet:
 
-- it does not limit how many messages someone can send, and each one costs money, so do not open it to the internet;
-- while a refund waits for Stripe's answer, the other customers wait too;
-- it is one server with one SQLite file, without HTTPS.
+- without the sandbox there is no limit for each address, so do not open it to the internet;
+- it is one server with one SQLite file, without HTTPS;
+- when the API refuses every request, for example because the account has spent its monthly limit, each customer waits half a minute before they are asked to send the message again.
 
 ## Prompt caching
 
@@ -287,6 +304,7 @@ Wants the 311.50 EUR of order 1044 back because it is taking too long. The order
 - When the order **was NOT** placed with that email, whoever asks may not be the customer: check it before writing anything about the order.
 - The team's assistant reads the same list, with the whole conversation when it comes from the chat page, and drafts the email: see [the team's plugin](#the-teams-plugin-for-claude-code).
 - `reply_to` is not counted among [the three email addresses](#how-many-email-addresses-a-conversation-may-try) of a conversation, because it opens no order. A customer who used them all can still be answered.
+- One conversation can have 3 questions open, and one email address 5, or someone could bury the list under made-up ones. Past that, the tool refuses the call, and Claude tells the customer that this question did not reach the team. Someone who writes with the address of another customer can use up their 5, until the team answers them.
 - Helpdeskly sends no email and no alert: somebody has to look at the list.
 - That Claude calls the tool before every promise depends on the prompt, not on code. The golden set checks it, in every case where a person must reply.
 
@@ -521,7 +539,7 @@ If another program uses that port, put `HELPDESKLY_WEB_PORT=8001` before the com
 - **`helpdeskly`** sees none of your files. It does not run as root and has none of root's powers, its disk is read-only, and its memory and its processes have a limit. It writes only in `/data`, a volume with a database of its own, apart from the one in `~/.helpdeskly`, and in `/tmp`, which is gone when it ends and from where no program can run. It gets no key: where the keys go, it has the text `kept-in-the-gateway`, which is also what `doctor` finds there.
 - **`gateway`** is its only way out, and it keeps the keys of Anthropic and Stripe. The network of `helpdeskly` has no exit to the internet, so it calls Claude and Stripe through [nginx](https://nginx.org/), which puts the real key in each request and sends it on, encrypted. This is the pattern Anthropic [recommends](https://code.claude.com/docs/en/agent-sdk/secure-deployment#the-proxy-pattern): a program that goes wrong in the sandbox has no key to steal. [`sandbox/gateway.conf`](sandbox/gateway.conf) lists the few requests that Helpdeskly makes, and any other one gets a 403, also when the key would allow it, such as listing the payments of every customer. `docker compose logs gateway` lists every request, also the refused ones.
 - **`web`** is `helpdeskly` serving the chat page, with the same walls and the same database. When it falls, Docker starts it again (`restart: unless-stopped`), and it answers [the messages that were waiting](#the-chat-page). The same goes for the two containers of nginx.
-- **`entrance`** is the only way into that page. Docker opens no port of a container whose network has no exit, so another nginx takes the requests from this computer and passes them to `web`. It is not the gateway, so the container that receives the customers has no key.
+- **`entrance`** is the only way into that page. Docker opens no port of a container whose network has no exit, so another nginx takes the requests from this computer and passes them to `web`, and it limits the messages of each address. It is not the gateway, so the container that receives the customers has no key.
 - **`checkout`** pays for the test orders and ends. It stands for the shop's checkout, another program with a key of its own, so it calls Stripe directly, and only it gets that key. Claude does not run in it.
 
 To change a key, for example because it may have leaked, [rotate it](https://docs.stripe.com/keys#rolling-keys) in Stripe's Dashboard or create another one in the Claude Console, paste the new one in `.env` and run `docker compose up --detach gateway`. Nothing else has the keys. In Stripe the old one can go on working for up to 7 days, which gives time to change it without a cut.
@@ -539,7 +557,7 @@ What the sandbox does not do:
 
 Claude Code streams each reply, so it notices quickly when the API goes silent.
 
-- If the API is overloaded, rate limited or unreachable, it tries again up to 2 more times, waiting a little longer each time.
+- If the API is overloaded, rate limited or unreachable, it tries again up to 2 more times, waiting a little longer each time. On [the chat page](#the-chat-page), up to 6.
 - If a reply does not start within 60 seconds, it gives up on that attempt.
 - If it still fails, Helpdeskly prints one line on the error output saying why and exits with code 1. For the ticket, which goes through the Anthropic SDK, the line ends with the request id to give to Anthropic support.
 - If Claude declines a message for safety reasons, Claude Code tries once more and then, for some kinds of refusal, passes the message to a fallback model, such as `claude-sonnet-5` for `claude-sonnet-5-5`. Helpdeskly then prints the answer and notes on the error output which model wrote it. When no fallback model answers, it says that Claude declined the message.

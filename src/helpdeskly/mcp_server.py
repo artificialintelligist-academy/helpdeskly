@@ -158,7 +158,7 @@ async def call_tool(
         return error_result(f"Input validation error: {'; '.join(messages)}")
     with closing(storage.connect_read_only()) as conn:
         shop = Shop(conn, NoPayments(), look_up=storage.find_order)
-        result = answer_tool_call(shop, shop_tool, args)
+        result = await answer_tool_call(shop, shop_tool, args)
     return CallToolResult.model_validate(result, by_name=True)
 
 

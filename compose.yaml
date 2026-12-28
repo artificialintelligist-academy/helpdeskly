@@ -24,7 +24,10 @@ services:
       - /tmp:mode=1777,noexec,nosuid,size=256m
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
-    pids_limit: 200
+    # It counts threads. Each reply the chat page writes takes about 12 with 10
+    # processors, so 15 at once (MAX_REPLIES in web.py) took 183 in all. The rest
+    # is room for computers with more processors, where each reply takes more.
+    pids_limit: 512
     mem_limit: 2g
 
   gateway: &nginx

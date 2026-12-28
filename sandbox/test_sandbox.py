@@ -6,6 +6,7 @@ These tests need Docker and the internet, so they are not among the ones that
 
 import os
 import subprocess
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -169,3 +170,26 @@ def test_the_chat_page_opens_through_the_entrance_which_has_no_key():
 
     assert address.startswith("127.0.0.1:")
     assert "made-up" not in compose("exec", "-T", "entrance", "env").stdout
+
+
+def test_the_entrance_limits_the_messages_of_each_address():
+    result = compose("up", "--detach", "--wait", "entrance")
+    assert result.returncode == 0, result.stderr
+    address = compose("port", "entrance", "8000").stdout.strip()
+
+    def status(path, message=None):
+        request = urllib.request.Request(
+            f"http://{address}{path}",
+            data=message,
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            return urllib.request.urlopen(request, timeout=20).status
+        except urllib.error.HTTPError as error:
+            return error.code
+
+    # The page refuses an empty message, so none of these costs money.
+    messages = [status("/api/messages", b'{"text": ""}') for _ in range(31)]
+
+    assert messages == [422] * 30 + [429]
+    assert status("/api/conversation") == 200
