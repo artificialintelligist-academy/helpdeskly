@@ -4,6 +4,11 @@
 const NO_REPLY = "Sorry, we could not answer this message. Please send it again.";
 const NO_SERVER = "We cannot reach the shop. Trying again…";
 const TRY_AGAIN_MS = 3000;
+// Why the shop took no message, by the status it answered with.
+const NOT_TAKEN = {
+  429: "You have sent many messages. Please wait a while and send it again.",
+  503: "Many customers are writing now. Please send it again in a few minutes.",
+};
 
 const messages = document.querySelector("#messages");
 const state = document.querySelector("#status");
@@ -33,7 +38,9 @@ async function call(method, path, body) {
     body: body && JSON.stringify(body),
   });
   if (!response.ok) {
-    throw new Error(`${method} ${path}: ${response.status}`);
+    const error = new Error(`${method} ${path}: ${response.status}`);
+    error.status = response.status;
+    throw error;
   }
   return response;
 }
@@ -74,9 +81,16 @@ function follow() {
     });
 
   state.textContent = "Thinking…";
+  on("waiting", ({ ahead }) => {
+    state.textContent =
+      ahead === 0
+        ? "Many customers are writing now. You are next."
+        : `Many customers are writing now. Before you: ${ahead}.`;
+  });
   on("start", () => {
     reply?.remove();
     reply = null;
+    state.textContent = "Thinking…";
   });
   on("text", (piece) => {
     reply ??= add(messages, "p", "", "message reply");
@@ -148,13 +162,19 @@ form.addEventListener("submit", async (event) => {
     return;
   }
   send.disabled = true;
+  let problem;
   try {
     await call("POST", "/api/messages", { text: text.value });
     text.value = "";
-  } catch {
+  } catch (error) {
     // What the customer wrote stays in the box, to send it again.
+    problem = NOT_TAKEN[error.status];
   }
   await refresh();
+  if (problem && !send.disabled) {
+    state.textContent = problem;
+    showLast();
+  }
 });
 
 // Enter sends the message and Shift+Enter starts a new line. While someone

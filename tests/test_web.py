@@ -36,12 +36,19 @@ from fakes import (
 from helpdeskly import storage
 from helpdeskly.agent import COMPACTION_INSTRUCTIONS
 from helpdeskly.cli import main
-from helpdeskly.client import make_client
+from helpdeskly.client import MAX_RETRIES, make_client
 from helpdeskly.guards import too_many_emails_message
 from helpdeskly.policy import returns_policy_document
 from helpdeskly.seed import MARCO_ADDRESS
 from helpdeskly.unanswered import MAX_ATTEMPTS, unanswered_messages
-from helpdeskly.web import MAX_MESSAGE_CHARACTERS, create_app, file_tickets
+from helpdeskly.web import (
+    API_RETRIES,
+    MAX_MESSAGE_CHARACTERS,
+    MAX_MESSAGES_PER_HOUR,
+    RETRY_AFTER_SECONDS,
+    create_app,
+    file_tickets,
+)
 
 FOLLOW_UP = "And when will it arrive?"
 REFUND_REQUEST = "Order 1045 was cancelled. Please give me my money back."
@@ -78,8 +85,12 @@ class ShopServer:
 
 
 @pytest.fixture
-def shop(fake_api):
-    """Serve the page of the test shop on a free port of this computer."""
+def shop(fake_api, monkeypatch):
+    """Serve the page of the test shop on a free port of this computer.
+
+    It gives up on a failing API as soon as the terminal does, to be quick.
+    """
+    monkeypatch.setattr("helpdeskly.web.API_RETRIES", MAX_RETRIES)
     main(["seed"])
     server = ShopServer()
     server.start()
@@ -603,6 +614,136 @@ def test_a_waiting_message_is_not_answered_for_ever(
     assert answered(browser) == [(QUESTION, answer)]
     with closing(storage.connect()) as conn:
         assert unanswered_messages(conn) == []
+
+
+@pytest.fixture
+def one_place(monkeypatch):
+    """Let the page write one reply at a time. It goes before browser."""
+    monkeypatch.setattr("helpdeskly.web.MAX_REPLIES", 1)
+
+
+@pytest.fixture
+def customers(shop_url):
+    """Three customers, each in a browser of their own."""
+    browsers = [httpx2.Client(base_url=shop_url, timeout=30) for _ in range(3)]
+    yield browsers
+    for browser in browsers:
+        browser.close()
+
+
+def test_customers_wait_in_line_and_see_how_many_are_before_them(
+    one_place, fake_api, customers
+):
+    fake_api.ready.clear()
+    fake_api.reply(reply("First."), reply("Second."), reply("Third."))
+    first, second, third = customers
+    for customer in customers:
+        send(customer)
+    follows = follow(second), follow(third)
+    seen = [next(events) for events in follows]
+    wait_for_requests(fake_api, 1)
+    time.sleep(0.2)
+    assert len(fake_api.requests) == 1
+
+    fake_api.ready.set()
+
+    assert seen == [("waiting", {"ahead": 0}), ("waiting", {"ahead": 1})]
+    assert next(follows[1]) == ("waiting", {"ahead": 0})
+    assert [answered(customer) for customer in customers] == [
+        [(QUESTION, "First.")],
+        [(QUESTION, "Second.")],
+        [(QUESTION, "Third.")],
+    ]
+
+
+def test_the_page_answers_when_the_server_can_start_no_more_threads(
+    browser, monkeypatch
+):
+    def no_more_threads(thread):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", no_more_threads)
+
+    assert conversation(browser) == {"messages": [], "answering": False}
+    assert browser.get("/api/reply").status_code == 404
+
+
+def test_a_customer_is_turned_away_when_the_line_is_full(
+    one_place, monkeypatch, fake_api, customers
+):
+    monkeypatch.setattr("helpdeskly.web.MAX_WAITING", 1)
+    fake_api.ready.clear()
+    fake_api.reply(reply(ANSWER), reply(ANSWER), reply(ORDER_ANSWER))
+    *inside, late = customers
+    for customer in inside:
+        send(customer)
+
+    response = late.post("/api/messages", json={"text": QUESTION})
+
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == str(RETRY_AFTER_SECONDS)
+    fake_api.ready.set()
+    for customer in inside:
+        answered(customer)
+    assert chat(late, QUESTION) == [(QUESTION, ORDER_ANSWER)]
+
+
+def test_a_conversation_takes_so_many_messages_an_hour(fake_api, browser):
+    fake_api.reply(reply(ANSWER), reply(ORDER_ANSWER))
+    chat(browser, QUESTION)
+    with closing(storage.connect()) as conn, conn:
+        conn.executemany(
+            "INSERT INTO web_messages (session_id, question, reply) "
+            "SELECT session_id, question, reply FROM web_messages WHERE id = ?",
+            [(1,)] * (MAX_MESSAGES_PER_HOUR - 1),
+        )
+
+    response = browser.post("/api/messages", json={"text": FOLLOW_UP})
+
+    assert response.status_code == 429
+    with closing(storage.connect()) as conn, conn:
+        conn.execute(
+            "UPDATE web_messages SET stored_at = datetime('now', '-61 minutes') "
+            "WHERE id = 1"
+        )
+    assert chat(browser, FOLLOW_UP)[-1] == (FOLLOW_UP, ORDER_ANSWER)
+
+
+def test_the_page_waits_longer_than_the_terminal_for_a_busy_api(
+    fake_api, browser, monkeypatch
+):
+    monkeypatch.setattr("helpdeskly.web.API_RETRIES", API_RETRIES)
+    busy = FakeError(429, "rate_limit_error", "Too many requests")
+    fake_api.reply(*[busy] * (MAX_RETRIES + 1), reply(ANSWER))
+
+    assert chat(browser, QUESTION) == [(QUESTION, ANSWER)]
+
+
+def test_a_refund_that_waits_for_stripe_does_not_stop_the_page(
+    fake_api, shop, browser, monkeypatch
+):
+    with closing(storage.connect()) as conn:
+        total = storage.get_order(conn, 1045).total_cents
+        storage.set_payment(conn, 1045, shop.stripe.add_payment(total))
+    asked, answer = threading.Event(), threading.Event()
+    request = shop.stripe.request
+
+    def slow_request(*args, **kwargs):
+        asked.set()
+        answer.wait(timeout=10)
+        return request(*args, **kwargs)
+
+    monkeypatch.setattr(shop.stripe, "request", slow_request)
+    fake_api.reply(
+        tool_call(refund_order_call("toolu_01A", 1045)), reply("It is refunded.")
+    )
+    send(browser, REFUND_REQUEST)
+    assert asked.wait(timeout=10)
+
+    assert browser.get("/", timeout=2).status_code == 200
+
+    answer.set()
+    assert answered(browser) == [(REFUND_REQUEST, "It is refunded.")]
 
 
 def test_the_emails_of_a_conversation_count_across_its_messages(fake_api, browser):

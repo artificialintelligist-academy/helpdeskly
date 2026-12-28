@@ -142,6 +142,17 @@ def web_conversation(
     return [dict(row) for row in rows]
 
 
+def messages_in_last_hour(conn: sqlite3.Connection, conversation_id: str) -> int:
+    """Count what the customer wrote on the chat page in the last hour."""
+    with conn:
+        [count] = conn.execute(
+            "SELECT COUNT(*) FROM web_messages "
+            "WHERE session_id = ? AND stored_at >= datetime('now', '-1 hour')",
+            (conversation_id,),
+        ).fetchone()
+    return count
+
+
 def forget_old_conversations(conn: sqlite3.Connection) -> int:
     """Delete the conversations untouched for KEEP_CONVERSATIONS_DAYS, and count them.
 

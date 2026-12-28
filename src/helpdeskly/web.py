@@ -49,6 +49,7 @@ from helpdeskly.conversations import (
     ConversationStore,
     conversation_exists,
     forget_old_conversations,
+    messages_in_last_hour,
     web_conversation,
 )
 from helpdeskly.payments import Payments
@@ -73,8 +74,22 @@ PAGE = Path(__file__).parent / "page"
 LOCK_FILE = "web.lock"
 COOKIE = "helpdeskly_conversation"
 MAX_MESSAGE_CHARACTERS = 4000
-# A customer who does not answer keeps the order as it was.
-CONFIRM_SECONDS = 300
+# Each reply runs a Claude Code of its own, which takes memory and a thread or
+# more per processor, and calls the API. So this many are written at once, which
+# fits in the limits of the sandbox (compose.yaml), and the others wait in line.
+MAX_REPLIES = 15
+# Past this many in the line, the wait would take minutes: better say so.
+MAX_WAITING = 200
+# When the page turns customers away, they are asked to come back after this.
+RETRY_AFTER_SECONDS = 120
+# A customer in a line can wait for the API to have room again, so its requests
+# are sent again more times than in the terminal: for about half a minute.
+API_RETRIES = 6
+# Nobody asks a shop this much, but a program could, and each message costs money.
+MAX_MESSAGES_PER_HOUR = 20
+# A customer who does not answer keeps the order as it was. The reply that waits
+# for them keeps its place, so it cannot be for long.
+CONFIRM_SECONDS = 120
 # The page can run for months, so it files tickets and looks for old
 # conversations all along.
 TIDY_EVERY_SECONDS = 60 * 60
@@ -153,6 +168,10 @@ class RunningReply:
         elif kind == "content_block_delta" and event["delta"]["type"] == "text_delta":
             self._add("text", {"text": event["delta"]["text"]})
 
+    def wait_in_line(self, ahead: int) -> None:
+        """Tell the customer how many others are before them."""
+        self._add("waiting", {"ahead": ahead})
+
     async def confirm(self, change: AddressChange) -> bool:
         """Show the customer a change to their order and wait for their buttons."""
         change_id = str(uuid.uuid4())
@@ -192,8 +211,12 @@ class Chats:
     server: a message waits in the database until it is answered, so if the
     server stops halfway, it is answered when the server starts again.
 
-    Everything runs in one thread and shares one connection to the database,
-    whose transactions never wait for anything halfway.
+    Only MAX_REPLIES are written at once. The other messages wait in line,
+    the oldest first, and each customer sees how many are before them.
+
+    Everything runs in one thread, except the calls to Stripe and the
+    requests for tickets, and shares one connection to the database, whose
+    transactions never wait for anything halfway.
     """
 
     def __init__(self, conn: sqlite3.Connection, payments: Payments) -> None:
@@ -201,6 +224,8 @@ class Chats:
         self._payments = payments
         self._running: dict[str, RunningReply] = {}
         self._tasks: set[asyncio.Task[None]] = set()
+        self._places = asyncio.Semaphore(MAX_REPLIES)
+        self._line: list[RunningReply] = []
 
     def messages(self, conversation_id: str) -> list[dict[str, Any]]:
         """Each message of the customer with its reply, None when there is none."""
@@ -209,6 +234,16 @@ class Chats:
     def running(self, conversation_id: str) -> RunningReply | None:
         """The reply Claude is writing in this conversation, if there is one."""
         return self._running.get(conversation_id)
+
+    def full(self) -> bool:
+        """Tell whether the line is so long that nobody else can join it."""
+        return len(self._running) >= MAX_REPLIES + MAX_WAITING
+
+    def wrote_too_much(self, conversation_id: str) -> bool:
+        """Tell whether the customer must wait before they write again."""
+        return (
+            messages_in_last_hour(self._conn, conversation_id) >= MAX_MESSAGES_PER_HOUR
+        )
 
     def answer(self, conversation_id: str, question: str) -> None:
         """Start to answer the customer, without waiting for the reply."""
@@ -225,6 +260,25 @@ class Chats:
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
 
+    @asynccontextmanager
+    async def _place(self, running: RunningReply) -> AsyncIterator[None]:
+        """Hold one of the places to write a reply, after waiting in line for it."""
+        if self._places.locked():
+            running.wait_in_line(len(self._line))
+            self._line.append(running)
+            try:
+                await self._places.acquire()
+            finally:
+                self._line.remove(running)
+                for ahead, other in enumerate(self._line):
+                    other.wait_in_line(ahead)
+        else:
+            await self._places.acquire()
+        try:
+            yield
+        finally:
+            self._places.release()
+
     async def _write_reply(
         self, message: UnansweredMessage, running: RunningReply
     ) -> None:
@@ -237,18 +291,19 @@ class Chats:
         both, and Claude Code may be the first to go.
         """
         try:
-            while start_attempt(self._conn, message):
-                try:
-                    reply = await self._ask(message, running)
-                except (AgentStopped, ClaudeSDKError) as error:
-                    logger.error(explain_agent_error(error))
-                    continue
-                if reply is None:
-                    give_up(self._conn, message)
-                else:
-                    save_reply(self._conn, message, reply)
-                return
-            logger.error("Message %d was left without a reply.", message.id)
+            async with self._place(running):
+                while start_attempt(self._conn, message):
+                    try:
+                        reply = await self._ask(message, running)
+                    except (AgentStopped, ClaudeSDKError) as error:
+                        logger.error(explain_agent_error(error))
+                        continue
+                    if reply is None:
+                        give_up(self._conn, message)
+                    else:
+                        save_reply(self._conn, message, reply)
+                    return
+                logger.error("Message %d was left without a reply.", message.id)
         except AgentError as error:
             logger.error(explain_agent_error(error))
             give_up(self._conn, message)
@@ -271,6 +326,7 @@ class Chats:
             store=ConversationStore(self._conn),
             resume=message.conversation_id if kept else None,
             new_id=None if kept else message.conversation_id,
+            max_retries=API_RETRIES,
         ) as conversation:
             answer = await conversation.ask(message.question, watch=running.watch)
         if answer.finished:
@@ -285,7 +341,9 @@ class Chats:
         await asyncio.gather(*self._tasks, return_exceptions=True)
 
 
-def chats_of(request: Request) -> Chats:
+# FastAPI runs a dependency that is not async in a thread of its own. These wait
+# for nothing, so they are async, and a busy page needs no threads for them.
+async def chats_of(request: Request) -> Chats:
     return request.app.state.chats
 
 
@@ -293,7 +351,7 @@ ChatsOfApp = Annotated[Chats, Depends(chats_of)]
 ConversationCookie = Annotated[str | None, Cookie(alias=COOKIE)]
 
 
-def running_reply(
+async def running_reply(
     chats: ChatsOfApp, conversation_id: ConversationCookie = None
 ) -> RunningReply:
     """The reply being written in the customer's conversation, or a 404."""
@@ -339,12 +397,26 @@ async def send_message(
     cookie has the conversation. The code of the page cannot read it
     (HttpOnly) and other sites cannot use it (SameSite). An id that did not
     come from here is never taken: the customer gets a new one.
+
+    A conversation can send MAX_MESSAGES_PER_HOUR. Starting another one is
+    easy, so the server in front of this one must also limit each address.
     """
     if conversation_id is None or not chats.messages(conversation_id):
         conversation_id = str(uuid.uuid4())
     if chats.running(conversation_id) is not None:
         raise HTTPException(
             status.HTTP_409_CONFLICT, "Claude is still answering the last message."
+        )
+    if chats.wrote_too_much(conversation_id):
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            f"A conversation takes {MAX_MESSAGES_PER_HOUR} messages an hour.",
+        )
+    if chats.full():
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Too many customers are waiting.",
+            headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
         )
     chats.answer(conversation_id, message.text)
     response.set_cookie(

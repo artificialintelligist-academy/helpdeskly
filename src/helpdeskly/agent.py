@@ -152,7 +152,6 @@ AGENT_ENVIRONMENT = {
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
     # Conversation summarizes the conversation itself, to keep the policy in it.
     "DISABLE_AUTO_COMPACT": "1",
-    "CLAUDE_CODE_MAX_RETRIES": str(MAX_RETRIES),
     "API_TIMEOUT_MS": str(TIMEOUT_SECONDS * 1000),
     # Claude Code gets every variable of Helpdeskly, and the SDK cannot take one
     # away, so the keys it has no use for reach it empty.
@@ -273,6 +272,7 @@ def agent_options(
     conversation_id: str,
     store: SessionStore | None = None,
     resume: bool = False,
+    max_retries: int = MAX_RETRIES,
 ) -> ClaudeAgentOptions:
     """How the Agent SDK must run Claude to answer the shop's customers.
 
@@ -289,7 +289,8 @@ def agent_options(
     folder instead of the home folder, where the computer's own Claude Code
     keeps its sign-in and its connectors. With a store, the SDK copies the
     transcript there too, and with resume it goes on with the conversation
-    that has this id. Without it, a new conversation gets the id, a UUID.
+    that has this id. Without it, a new conversation gets the id, a UUID. A
+    request the API fails to answer is sent again up to max_retries times.
     """
     workdir = storage.folder_of(conn) / WORK_FOLDER
     config = folder / "claude"
@@ -321,7 +322,11 @@ def agent_options(
         session_id=None if resume else conversation_id,
         max_turns=MAX_TURNS,
         include_partial_messages=True,
-        env={**AGENT_ENVIRONMENT, "CLAUDE_CONFIG_DIR": str(config)},
+        env={
+            **AGENT_ENVIRONMENT,
+            "CLAUDE_CODE_MAX_RETRIES": str(max_retries),
+            "CLAUDE_CONFIG_DIR": str(config),
+        },
     )
 
 
@@ -342,6 +347,9 @@ class Conversation:
     conversation gets a random id, or new_id when the caller already chose
     one, and has it from the start: a question handed off to the team carries
     the id of its conversation.
+
+    max_retries says how many times a request the API fails to answer is sent
+    again, waiting longer each time.
     """
 
     def __init__(
@@ -355,6 +363,7 @@ class Conversation:
         store: SessionStore | None = None,
         resume: str | None = None,
         new_id: str | None = None,
+        max_retries: int = MAX_RETRIES,
     ) -> None:
         self.model = model
         self._conn = conn
@@ -375,6 +384,7 @@ class Conversation:
                 self.id,
                 store,
                 resume=resume is not None,
+                max_retries=max_retries,
             )
         )
 

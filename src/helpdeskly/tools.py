@@ -1,9 +1,11 @@
 """The tools Helpdeskly offers to Claude, and the code that runs them."""
 
+import asyncio
+import inspect
 import json
 import logging
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date
 from importlib.metadata import version
@@ -24,7 +26,7 @@ from helpdeskly.guards import (
     find_customer_order,
     too_many_failed_lookups_message,
 )
-from helpdeskly.handoffs import hand_off
+from helpdeskly.handoffs import TooManyOpenHandoffs, hand_off
 from helpdeskly.orders import RETURN_WINDOW_DAYS, Order, format_price, shop_today
 from helpdeskly.payments import Payments, RefundStatus
 
@@ -192,6 +194,14 @@ HAND_OFF_THE_REFUND = (
     "Call hand_off_to_team before you reply, so that a person of the team gets "
     "this request."
 )
+# What Claude reads when the team has too many open questions of one customer.
+TOO_MANY_OPEN_HANDOFFS = (
+    "The team did not get this question, because it already has several from "
+    "this customer that nobody has answered yet. Do not call hand_off_to_team "
+    "again about it. Tell the customer that a person from the team will answer "
+    "the earlier questions by email, that this one did not reach the team, and "
+    "that they can write again about it once they have those answers."
+)
 
 
 # Finds an order by its number and the email used to place it.
@@ -341,11 +351,12 @@ def change_delivery_address(
     return json.dumps({"found": True, "changed": True, "delivery_address": address})
 
 
-def refund_order(shop: Shop, order_number: int, email: str) -> str:
+async def refund_order(shop: Shop, order_number: int, email: str) -> str:
     """Refund a cancelled order and say as JSON what became of the refund.
 
     A refund that was not made needs a person, so the result says what to do
-    next: Claude reads it right before it writes the reply.
+    next: Claude reads it right before it writes the reply. Stripe is asked in
+    a thread of its own, so the other customers do not wait for its answer.
     """
     order = shop.look_up(shop.conn, order_number, email)
     if order is None:
@@ -359,7 +370,7 @@ def refund_order(shop: Shop, order_number: int, email: str) -> str:
                 "next_step": HAND_OFF_THE_REFUND,
             }
         )
-    refund = shop.payments.refund(order)
+    refund = await asyncio.to_thread(shop.payments.refund, order)
     if refund.approval_request_id is not None:
         storage.set_approval_request(
             shop.conn, order.number, refund.approval_request_id
@@ -417,13 +428,14 @@ class ShopTool:
     """A tool of the shop: what Claude reads about it and the code that runs it.
 
     The function gets the shop and Claude's input, which the schema allows
-    no other property in. The annotations tell Claude Code
-    whether the tool only reads or changes something.
+    no other property in. One that waits for another service is async. The
+    annotations tell Claude Code whether the tool only reads or changes
+    something.
     """
 
     name: str
     description: str
-    function: Callable[..., str]
+    function: Callable[..., str | Awaitable[str]]
     input_schema: dict[str, Any]
     annotations: ToolAnnotations
 
@@ -515,7 +527,7 @@ def sdk_tool(shop: Shop, shop_tool: ShopTool) -> SdkMcpTool[Any]:
     """
 
     async def handler(args: dict[str, Any]) -> dict[str, Any]:
-        return answer_tool_call(shop, shop_tool, args)
+        return await answer_tool_call(shop, shop_tool, args)
 
     return tool(
         shop_tool.name,
@@ -525,7 +537,7 @@ def sdk_tool(shop: Shop, shop_tool: ShopTool) -> SdkMcpTool[Any]:
     )(handler)
 
 
-def answer_tool_call(
+async def answer_tool_call(
     shop: Shop, shop_tool: ShopTool, args: dict[str, Any]
 ) -> dict[str, Any]:
     """Run one tool call and answer it, even when the tool fails.
@@ -534,12 +546,17 @@ def answer_tool_call(
     that says what it can and cannot do next, and the details of the failure go
     to the log for the shop's team, never to Claude or the customer. Without
     this, the SDK would send Claude the exception's own message. A lookup the
-    shop refuses is answered as an error too, with its own message.
+    shop refuses is answered as an error too, with its own message, and so is
+    a handoff when the team has too many of the same customer.
     """
     try:
         content = shop_tool.function(shop, **args)
+        if inspect.isawaitable(content):
+            content = await content
     except TooManyFailedLookups:
         return tool_error(too_many_failed_lookups_message())
+    except TooManyOpenHandoffs:
+        return tool_error(TOO_MANY_OPEN_HANDOFFS)
     except Exception:
         logger.exception("Tool %s failed", shop_tool.name)
         return tool_error(tool_failed_message(shop_tool.name))

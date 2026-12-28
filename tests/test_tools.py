@@ -1,3 +1,4 @@
+import asyncio
 import json
 from contextlib import closing
 from datetime import date
@@ -237,7 +238,9 @@ def test_refund_order_refunds_a_cancelled_order():
     stripe = FakeStripe()
 
     with closing(storage.connect()) as conn:
-        result = refund_order(paid_shop(conn, stripe), 1045, "marco.rossi@example.com")
+        result = asyncio.run(
+            refund_order(paid_shop(conn, stripe), 1045, "marco.rossi@example.com")
+        )
 
     assert json.loads(result) == {
         "found": True,
@@ -257,9 +260,9 @@ def test_refund_order_remembers_the_approval_request_and_says_it_was_rejected():
 
     with closing(storage.connect()) as conn:
         shop = paid_shop(conn, stripe)
-        first = refund_order(shop, 1046, "lucia.martin@example.com")
+        first = asyncio.run(refund_order(shop, 1046, "lucia.martin@example.com"))
         stripe.review("apreq_test_1", "rejected")
-        second = refund_order(shop, 1046, "lucia.martin@example.com")
+        second = asyncio.run(refund_order(shop, 1046, "lucia.martin@example.com"))
 
     assert [json.loads(result) for result in (first, second)] == [
         {
@@ -277,7 +280,9 @@ def test_refund_order_refunds_nothing_when_the_order_is_not_cancelled():
     stripe = FakeStripe()
 
     with closing(storage.connect()) as conn:
-        result = refund_order(paid_shop(conn, stripe), 1044, "marco.rossi@example.com")
+        result = asyncio.run(
+            refund_order(paid_shop(conn, stripe), 1044, "marco.rossi@example.com")
+        )
 
     assert json.loads(result) == {
         "found": True,
@@ -293,8 +298,8 @@ def test_refund_order_says_when_no_order_matches():
     stripe = FakeStripe()
 
     with closing(storage.connect()) as conn:
-        result = refund_order(
-            paid_shop(conn, stripe), 1045, "lucia.martin@example.com"
+        result = asyncio.run(
+            refund_order(paid_shop(conn, stripe), 1045, "lucia.martin@example.com")
         )
 
     assert json.loads(result) == {"found": False}
