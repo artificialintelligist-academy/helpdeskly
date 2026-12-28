@@ -245,4 +245,5 @@ def test_what_shares_a_network_with_jaeger_cannot_use_the_keys():
     assert call_from_the_traces_network("http://relay:4318") == "403"
     for port in (8080, 8081):
         answer = call_from_the_traces_network(f"http://gateway:{port}/v1/models")
-        assert "Name or service not known" in answer
+        # Each system says in its own words that it cannot find the gateway.
+        assert answer.startswith("<urlopen error")
