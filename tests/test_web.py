@@ -559,11 +559,13 @@ def test_a_reply_is_written_again_when_claude_code_is_stopped(fake_api, browser,
 
     fake_api.hold_from = None
     fake_api.reply(reply(ANSWER))
-    children = subprocess.run(
-        ["pgrep", "-P", str(os.getpid()), "claude"], capture_output=True, text=True
+    # The newest one: another that an earlier test stopped may still be listed.
+    newest = subprocess.run(
+        ["pgrep", "-n", "-P", str(os.getpid()), "claude"],
+        capture_output=True,
+        text=True,
     ).stdout
-    [claude] = children.split()
-    os.kill(int(claude), stop)
+    os.kill(int(newest), stop)
     fake_api.ready.set()
 
     assert answered(browser) == [(QUESTION, ANSWER)]

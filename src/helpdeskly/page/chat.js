@@ -88,14 +88,16 @@ function follow() {
   });
   on("confirm", askToConfirm);
   on("decided", ({ id }) => document.getElementById(id)?.remove());
+  on("end", () => {
+    events.close();
+    refresh();
+  });
   // The server may have stopped, and it writes the reply again from the start
   // when it is back. So the page also starts again, from what the server has.
-  for (const name of ["end", "error"]) {
-    events.addEventListener(name, (event) => {
-      event.target.close();
-      refresh();
-    });
-  }
+  events.addEventListener("error", () => {
+    events.close();
+    tryAgainLater();
+  });
 }
 
 function askToConfirm({ id, order_number, old_address, new_address }) {
@@ -130,10 +132,14 @@ async function refresh() {
   try {
     await load();
   } catch {
-    send.disabled = true;
-    state.textContent = NO_SERVER;
-    nextTry = setTimeout(refresh, TRY_AGAIN_MS);
+    tryAgainLater();
   }
+}
+
+function tryAgainLater() {
+  send.disabled = true;
+  state.textContent = NO_SERVER;
+  nextTry = setTimeout(refresh, TRY_AGAIN_MS);
 }
 
 form.addEventListener("submit", async (event) => {
