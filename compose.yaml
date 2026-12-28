@@ -1,13 +1,14 @@
 # Helpdeskly in a sandbox: it cannot see this computer's disk, it can only talk
 # to Anthropic and Stripe, through the gateway, and it never gets their keys. Its
-# chat page can only be opened through the entrance.
+# chat page can only be opened through the entrance, and its traces leave through
+# the relay.
 name: helpdeskly
 
 services:
   helpdeskly: &helpdeskly
     build: .
     image: helpdeskly
-    environment:
+    environment: &sandboxed
       # The gateway puts the real keys in their place.
       ANTHROPIC_API_KEY: kept-in-the-gateway
       STRIPE_API_KEY: kept-in-the-gateway
@@ -60,6 +61,10 @@ services:
     <<: *helpdeskly
     profiles: [web]
     command: [web, --host, 0.0.0.0]
+    environment:
+      <<: *sandboxed
+      # Where each reply goes, step by step: the relay passes it to Jaeger.
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://relay:4318
     # Docker starts it again when it falls, and it answers what was waiting.
     restart: unless-stopped
     healthcheck:
@@ -82,10 +87,48 @@ services:
     depends_on:
       web:
         condition: service_healthy
+      # The page works without traces, so nobody waits until these are ready.
+      relay:
+        condition: service_started
+      jaeger:
+        condition: service_started
     healthcheck:
       test: ["CMD", "nc", "-z", "127.0.0.1", "8000"]
       interval: 2s
       retries: 15
+
+  # Passes the traces from the sandbox to Jaeger. The gateway could do it, but
+  # then Jaeger could also ask it for a refund, because it adds the keys to
+  # whatever reaches it.
+  relay:
+    <<: *nginx
+    profiles: [web]
+    # It gets no key.
+    environment: {}
+    volumes:
+      - ./sandbox/relay.conf:/etc/nginx/templates/default.conf.template:ro
+    networks: [inside, traces]
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "4318"]
+      interval: 2s
+      retries: 15
+
+  # Keeps the traces of the replies and shows them. It asks nobody who they are,
+  # so its page opens only from this computer, and the sandbox can send it
+  # traces but not read them. They are in memory: they are gone when it stops.
+  jaeger:
+    image: jaegertracing/jaeger:2.23.0@sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
+    profiles: [web]
+    # Past this many traces it forgets the oldest, so they fit in its memory.
+    command: [--set=extensions.jaeger_storage.backends.some_storage.memory.max_traces=2000]
+    networks: [traces]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${HELPDESKLY_TRACES_PORT:-16686}:16686"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
 
   # The shop's checkout, a program of its own with its own key. Claude does
   # not run in it, so it calls Stripe directly.
@@ -103,6 +146,8 @@ networks:
   inside:
     internal: true
   outside:
+  # Only the relay and Jaeger are in it.
+  traces:
 
 volumes:
   data:

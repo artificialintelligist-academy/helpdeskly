@@ -4,8 +4,10 @@ These tests need Docker and the internet, so they are not among the ones that
 `uv run pytest` runs. Run them with `uv run pytest sandbox`.
 """
 
+import json
 import os
 import subprocess
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -20,8 +22,8 @@ KEYS = {
     "STRIPE_API_KEY": "made-up-stripe-key",
     "STRIPE_CHECKOUT_KEY": "made-up-checkout-key",
 }
-# Docker picks a free port for the page, so it never clashes with the shop's.
-SETTINGS = {**KEYS, "HELPDESKLY_WEB_PORT": "0"}
+# Docker picks free ports for the pages, so they never clash with the shop's.
+SETTINGS = {**KEYS, "HELPDESKLY_WEB_PORT": "0", "HELPDESKLY_TRACES_PORT": "0"}
 CALL = """
 import sys, urllib.error, urllib.request
 method, url = sys.argv[1:]
@@ -193,3 +195,55 @@ def test_the_entrance_limits_the_messages_of_each_address():
 
     assert messages == [422] * 30 + [429]
     assert status("/api/conversation") == 200
+
+
+def test_the_traces_leave_the_sandbox_and_only_this_computer_sees_them():
+    result = compose("up", "--detach", "--wait", "entrance")
+    assert result.returncode == 0, result.stderr
+    address = compose("port", "jaeger", "16686").stdout.strip()
+    assert address.startswith("127.0.0.1:")
+
+    code = """
+import os
+from helpdeskly.tracing import ENDPOINT_VARIABLE, open_tracer
+os.environ[ENDPOINT_VARIABLE] = "http://relay:4318"
+with open_tracer() as tracer, tracer.start_as_current_span("reply"):
+    pass
+"""
+
+    def services():
+        try:
+            url = f"http://{address}/api/v3/services"
+            with urllib.request.urlopen(url, timeout=5) as answer:
+                return json.load(answer)["services"]
+        except OSError:
+            return []
+
+    # Jaeger may still be starting, and it loses what comes before it is ready.
+    deadline = time.monotonic() + 60
+    while "helpdeskly" not in services():
+        assert time.monotonic() < deadline, "No trace reached Jaeger"
+        in_sandbox(code)
+        time.sleep(0.5)
+
+    assert in_sandbox(CALL, "GET", "http://relay:4318/v1/traces") == "403"
+    assert in_sandbox(CALL, "GET", "http://relay:4318/api/v3/services") == "403"
+
+
+def test_what_shares_a_network_with_jaeger_cannot_use_the_keys():
+    result = compose("up", "--detach", "--wait", "entrance")
+    assert result.returncode == 0, result.stderr
+
+    def call_from_the_traces_network(url):
+        network = f"{COMPOSE[-1]}_traces"
+        container = ["docker", "run", "--rm", "--network", network]
+        program = ["--entrypoint", "python", "helpdeskly", "-c", CALL, "GET", url]
+        return subprocess.run(
+            [*container, *program], capture_output=True, text=True
+        ).stdout.strip()
+
+    assert call_from_the_traces_network("http://relay:4318") == "403"
+    for port in (8080, 8081):
+        answer = call_from_the_traces_network(f"http://gateway:{port}/v1/models")
+        # Each system says in its own words that it cannot find the gateway.
+        assert answer.startswith("<urlopen error")

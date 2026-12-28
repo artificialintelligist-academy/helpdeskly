@@ -66,6 +66,7 @@ from helpdeskly.tools import (
     shop_server,
     tool_name,
 )
+from helpdeskly.tracing import claude_code_environment
 
 MAX_TOOL_ROUNDS = 5
 # Each round of tools is one request to Claude, and the reply is one more.
@@ -291,6 +292,7 @@ def agent_options(
     transcript there too, and with resume it goes on with the conversation
     that has this id. Without it, a new conversation gets the id, a UUID. A
     request the API fails to answer is sent again up to max_retries times.
+    While a reply is being traced, Claude Code adds its own steps to the trace.
     """
     workdir = storage.folder_of(conn) / WORK_FOLDER
     config = folder / "claude"
@@ -324,6 +326,7 @@ def agent_options(
         include_partial_messages=True,
         env={
             **AGENT_ENVIRONMENT,
+            **claude_code_environment(),
             "CLAUDE_CODE_MAX_RETRIES": str(max_retries),
             "CLAUDE_CONFIG_DIR": str(config),
         },

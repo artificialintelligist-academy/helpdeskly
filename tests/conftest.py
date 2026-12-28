@@ -62,11 +62,11 @@ def no_credentials(tmp_path, monkeypatch):
 def fake_api(tmp_path, monkeypatch):
     """Answer the requests of Claude Code and of the client with a fake API.
 
-    Claude Code reads many variables whose names start with CLAUDE, so it
-    starts with none of them, and it keeps its own files in the test's folder.
+    Claude Code reads many variables whose names start with CLAUDE or OTEL_,
+    so it starts with none of them, and it keeps its own files in the test's folder.
     """
     for variable in list(os.environ):
-        if variable.startswith("CLAUDE"):
+        if variable.startswith(("CLAUDE", "OTEL_")):
             monkeypatch.delenv(variable)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
     monkeypatch.setenv("ANTHROPIC_API_KEY", CLAUDE_CODE_TEST_KEY)
