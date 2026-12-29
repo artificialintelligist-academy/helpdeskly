@@ -35,6 +35,10 @@ services:
     image: nginx:1.30.9-alpine-slim@sha256:2192246648c6f5e77d39051cc572201eca0eb006a4bad0347eeab4768415b682
     user: nginx
     environment:
+      <<: &nginx-environment
+        # Ask Docker's DNS for the other services, which have short names here.
+        NGINX_ENTRYPOINT_LOCAL_RESOLVERS: "1"
+        SERVICE_DOMAIN: ""
       # Compose takes the keys from .env, and stops when one is missing.
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:?paste it in .env}
       STRIPE_API_KEY: ${STRIPE_API_KEY:?paste it in .env}
@@ -80,7 +84,7 @@ services:
     <<: *nginx
     profiles: [web]
     # It gets no key.
-    environment: {}
+    environment: *nginx-environment
     volumes:
       - ./sandbox/entrance.conf:/etc/nginx/templates/default.conf.template:ro
     networks: [inside, outside]
@@ -112,7 +116,7 @@ services:
     <<: *nginx
     profiles: [web]
     # It gets no key.
-    environment: {}
+    environment: *nginx-environment
     volumes:
       - ./sandbox/relay.conf:/etc/nginx/templates/default.conf.template:ro
     networks: [inside, monitoring]

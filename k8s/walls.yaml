@@ -1,0 +1,20 @@
+# The walls that every pod has, written once. kustomization.yaml adds them.
+#
+# No pod gets a key to give orders to the cluster.
+- op: add
+  path: /spec/template/spec/automountServiceAccountToken
+  value: false
+- op: add
+  path: /spec/template/spec/securityContext/runAsNonRoot
+  value: true
+- op: add
+  path: /spec/template/spec/securityContext/seccompProfile
+  value:
+    type: RuntimeDefault
+- op: add
+  path: /spec/template/spec/containers/0/securityContext
+  value:
+    readOnlyRootFilesystem: true
+    allowPrivilegeEscalation: false
+    capabilities:
+      drop: [ALL]

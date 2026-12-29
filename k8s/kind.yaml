@@ -1,0 +1,20 @@
+# A small Kubernetes cluster to try Helpdeskly on this computer. It has one
+# machine, which is a container of Docker.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: helpdeskly
+nodes:
+  - role: control-plane
+    image: kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
+    kubeadmConfigPatches:
+      # The most threads a pod can have, as pids_limit in compose.yaml. Kubernetes
+      # sets it for the whole machine and not for each pod.
+      - |
+        kind: KubeletConfiguration
+        podPidsLimit: 512
+    extraPortMappings:
+      # The entrance, at http://localhost:8010. It is not 8000, so the page of
+      # compose.yaml can be open at the same time.
+      - containerPort: 30800
+        hostPort: 8010
+        listenAddress: "127.0.0.1"

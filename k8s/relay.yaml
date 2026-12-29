@@ -1,0 +1,36 @@
+# Passes the traces from the sandbox to Jaeger, and the metrics to Prometheus.
+apiVersion: v1
+kind: Service
+metadata:
+  name: relay
+spec:
+  selector:
+    app: relay
+  ports:
+    - port: 4318
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: relay
+  labels:
+    program: nginx
+spec:
+  selector:
+    matchLabels:
+      app: relay
+  template:
+    metadata:
+      labels:
+        app: relay
+    spec:
+      containers:
+        - name: nginx
+          readinessProbe:
+            tcpSocket:
+              port: 4318
+            periodSeconds: 2
+      volumes:
+        - name: settings
+          configMap:
+            name: relay

@@ -1,0 +1,100 @@
+# The chat page, with Claude Code in it: the sandbox.
+apiVersion: v1
+kind: Service
+metadata:
+  name: web
+spec:
+  selector:
+    app: web
+  ports:
+    - port: 8000
+---
+# A StatefulSet keeps the same disk for its pod, and never starts the new pod
+# before the old one ends.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: web
+spec:
+  serviceName: web
+  # Only one. The database is a file on its disk, so a second copy would have
+  # another one: an empty shop.
+  replicas: 1
+  selector:
+    matchLabels:
+      app: web
+  template:
+    metadata:
+      labels:
+        app: web
+    spec:
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      # No DNS: a program that goes wrong could send data out in the names it
+      # asks for. The addresses it needs are in the variables below.
+      dnsPolicy: None
+      dnsConfig:
+        nameservers: ["127.0.0.1"]
+      containers:
+        - name: web
+          image: helpdeskly
+          # It is built on this computer and loaded into the cluster.
+          imagePullPolicy: Never
+          args: [web, --host, 0.0.0.0]
+          env:
+            # The gateway puts the real keys in their place.
+            - name: ANTHROPIC_API_KEY
+              value: kept-in-the-gateway
+            - name: STRIPE_API_KEY
+              value: kept-in-the-gateway
+            # Kubernetes writes the address of each service in a variable.
+            - name: ANTHROPIC_BASE_URL
+              value: http://$(GATEWAY_SERVICE_HOST):8080
+            - name: HELPDESKLY_STRIPE_URL
+              value: http://$(GATEWAY_SERVICE_HOST):8081
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: http://$(RELAY_SERVICE_HOST):4318
+            - name: OTEL_EXPORTER_OTLP_METRICS_ENDPOINT
+              value: http://$(RELAY_SERVICE_HOST):4318/v1/metrics
+          # While it starts, it is asked often. Nobody can write until it answers.
+          startupProbe:
+            httpGet:
+              path: /
+              port: 8000
+            periodSeconds: 2
+            failureThreshold: 30
+          # Then once a minute, because each time leaves a line in the log. When it
+          # does not answer three times in a row, it is started again.
+          livenessProbe:
+            httpGet:
+              path: /
+              port: 8000
+            periodSeconds: 60
+            timeoutSeconds: 5
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              memory: 2Gi
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 256Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        # One pod at a time, because it is one SQLite file.
+        accessModes: [ReadWriteOncePod]
+        resources:
+          requests:
+            storage: 1Gi

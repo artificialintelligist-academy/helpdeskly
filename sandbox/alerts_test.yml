@@ -21,8 +21,8 @@ tests:
           - exp_annotations:
               summary: Customers are left without a reply
               description: >-
-                100% of the replies of the last 15 minutes failed. `docker
-                compose logs web` says why.
+                100% of the replies of the last 15 minutes failed. The log of
+                web says why.
 
   - name: One message in a hundred fails
     interval: 15s
@@ -60,8 +60,8 @@ tests:
           - exp_annotations:
               summary: The chat page is down
               description: >-
-                It has sent no metrics for 2 minutes. `docker compose ps --all`
-                says whether web and relay are running.
+                It has sent no metrics for 2 minutes. Look whether web and
+                relay are running.
 
   - name: A message waits
     interval: 15s
@@ -117,8 +117,8 @@ tests:
           - exp_annotations:
               summary: Claude is costing more than usual
               description: >-
-                3.00 dollars in the last hour. `docker compose run --rm
-                helpdeskly costs --hours 1` says in which conversations.
+                3.00 dollars in the last hour. `helpdeskly costs --hours
+                1` says in which conversations.
       - eval_time: 90m
         alertname: SpendingTooFast
 
@@ -138,8 +138,8 @@ tests:
             exp_annotations:
               summary: A tool of the shop fails
               description: >-
-                refund_order failed in the last 15 minutes. `docker compose
-                logs web` says why.
+                refund_order failed in the last 15 minutes. The log of web
+                says why.
       - eval_time: 21m
         alertname: ShopToolFails
 
@@ -157,5 +157,5 @@ tests:
           - exp_annotations:
               summary: Customers wait for a person of the team
               description: >-
-                Questions without an answer: 2. Read them with `docker compose
-                run --rm helpdeskly handoffs`.
+                Questions without an answer: 2. Read them with `helpdeskly
+                handoffs`.

@@ -1,0 +1,54 @@
+# Helpdeskly in Kubernetes: `kubectl apply -k .` puts all of this in a cluster. It
+# is here and not in k8s/ because it also takes the settings of sandbox/, which
+# are the ones that compose.yaml uses.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: helpdeskly
+resources:
+  - k8s/namespace.yaml
+  - k8s/network.yaml
+  - k8s/gateway.yaml
+  - k8s/relay.yaml
+  - k8s/web.yaml
+  - k8s/entrance.yaml
+  - k8s/monitoring.yaml
+# When one of these files changes, its pod starts again with the new one.
+configMapGenerator:
+  - name: gateway
+    files: [default.conf.template=sandbox/gateway.conf]
+  - name: relay
+    files: [default.conf.template=sandbox/relay.conf]
+  - name: entrance
+    files: [default.conf.template=sandbox/entrance.conf]
+  - name: prometheus
+    files: [sandbox/prometheus.yml, sandbox/alerts.yml]
+  - name: alertmanager
+    files: [sandbox/alertmanager.yml]
+patches:
+  - path: k8s/nginx.yaml
+    target:
+      labelSelector: program=nginx
+  - path: k8s/walls.yaml
+    target:
+      kind: Deployment|StatefulSet
+# The same images as in compose.yaml.
+images:
+  - name: nginx
+    newTag: 1.30.9-alpine-slim
+    digest: sha256:2192246648c6f5e77d39051cc572201eca0eb006a4bad0347eeab4768415b682
+  - name: jaeger
+    newName: jaegertracing/jaeger
+    newTag: 2.23.0
+    digest: sha256:3823829974ccfc2485d2e48b165579091f32295022ae80ca49704e2f4834116e
+  - name: prometheus
+    newName: prom/prometheus
+    newTag: v3.17.0
+    digest: sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
+  - name: alertmanager
+    newName: prom/alertmanager
+    newTag: v0.35.1
+    digest: sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36
+  - name: mailbox
+    newName: axllent/mailpit
+    newTag: v1.35.1
+    digest: sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721
