@@ -3,6 +3,7 @@
 import re
 import time
 from contextlib import closing
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -10,12 +11,16 @@ import pytest
 from helpdeskly import storage
 from helpdeskly.handoffs import hand_off, mark_answered
 from helpdeskly.metrics import METRICS_ENDPOINT_VARIABLE, open_metrics
+from helpdeskly.pricing import Bill
 from helpdeskly.unanswered import add_message
 
 ALERTS = Path(__file__).parent.parent / "sandbox" / "alerts.yml"
 NOTHING_HAPPENED = {
+    ("helpdeskly.cost.dollars", "Reply"): 0,
+    ("helpdeskly.cost.dollars", "Ticket"): 0,
     ("helpdeskly.replies", "answered"): 0,
     ("helpdeskly.replies", "failed"): 0,
+    ("helpdeskly.replies.slow",): 0,
     ("helpdeskly.tool.failures", "find_order"): 0,
     ("helpdeskly.tool.failures", "track_shipment"): 0,
     ("helpdeskly.tool.failures", "check_return"): 0,
@@ -50,6 +55,21 @@ def test_the_metrics_count_replies_and_tools_that_fail(numbers, conn):
         ("helpdeskly.replies", "answered"): 2,
         ("helpdeskly.replies", "failed"): 1,
         ("helpdeskly.tool.failures", "refund_order"): 1,
+    }
+
+
+def test_the_metrics_add_up_the_cost_and_the_slow_replies(numbers, conn):
+    with open_metrics() as metrics:
+        for seconds in (2.5, 40):
+            metrics.first_text_after(seconds)
+        metrics.spent(Bill({"Reply": Decimal("0.25"), "Ticket": Decimal("0.125")}))
+        metrics.spent(Bill({"Reply": Decimal("0.5")}))
+
+    assert numbers.metrics == {
+        **NOTHING_HAPPENED,
+        ("helpdeskly.cost.dollars", "Reply"): 0.75,
+        ("helpdeskly.cost.dollars", "Ticket"): 0.125,
+        ("helpdeskly.replies.slow",): 1,
     }
 
 
@@ -101,7 +121,13 @@ def test_each_metric_has_an_alert_that_watches_it(numbers, conn):
         pass
 
     # Prometheus names them in its own way: the unit and the kind go at the end.
-    ends = {"longest_wait": "_seconds", "replies": "_total", "failures": "_total"}
+    ends = {
+        "longest_wait": "_seconds",
+        "replies": "_total",
+        "slow": "_total",
+        "failures": "_total",
+        "dollars": "_total",
+    }
     names = {
         name.replace(".", "_") + ends.get(name.split(".")[-1], "")
         for name, *_ in numbers.metrics

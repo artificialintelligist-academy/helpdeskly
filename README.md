@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and gives back the money of a cancelled order through Stripe.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude six tools: look up an order, track its parcel, check whether it can still be returned, send it to another address, refund a cancelled order and hand a question off to a person of the team. The first three only read and run on their own; changing the address changes the order, so the customer confirms it first; the refund happens in Stripe, only for a cancelled order, and a person of the team approves it first when it is more than 50 EUR. What Claude cannot settle waits in a list for the team, with the email address to reply to. No conversation can try more than three email addresses. Customers talk to it on a chat page, in their browser, and a reply that is cut because the server stops is written when it starts again. When the page leaves customers without a reply, or stops, the shop's team gets an email. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, summarizes it when it grows long, and keeps it for 30 days, so the customer can come back to it another day. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. The shop's team can look up orders, and read the questions that wait for them, from the assistant they already use, through an MCP server that only reads. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude six tools: look up an order, track its parcel, check whether it can still be returned, send it to another address, refund a cancelled order and hand a question off to a person of the team. The first three only read and run on their own; changing the address changes the order, so the customer confirms it first; the refund happens in Stripe, only for a cancelled order, and a person of the team approves it first when it is more than 50 EUR. What Claude cannot settle waits in a list for the team, with the email address to reply to. No conversation can try more than three email addresses. Customers talk to it on a chat page, in their browser, and a reply that is cut because the server stops is written when it starts again. It knows what each conversation cost and how long each customer waited. When the page leaves customers without a reply, stops or spends too much, the shop's team gets an email. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, summarizes it when it grows long, and keeps it for 30 days, so the customer can come back to it another day. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. The shop's team can look up orders, and read the questions that wait for them, from the assistant they already use, through an MCP server that only reads. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
 
 ## Run it
 
@@ -69,6 +69,12 @@ You need [uv](https://docs.astral.sh/uv/). It installs the right Python version 
    ```bash
    uv run helpdeskly handoffs
    uv run helpdeskly handoffs --answered 1
+   ```
+
+9. See what the conversations of the chat page cost and how long the customers waited:
+
+   ```bash
+   uv run helpdeskly costs
    ```
 
 ## How it answers
@@ -259,6 +265,28 @@ In the [sandbox](#running-it-in-a-sandbox), the chat page sends its traces to [J
 - **They never stop the shop.** They are sent in the background. When Jaeger is not there, the customers get their replies just the same and the traces of that time are lost. When it is there but does not answer, each reply takes 2 seconds more to finish.
 - **Without an address there are none.** Outside the sandbox, set `OTEL_EXPORTER_OTLP_ENDPOINT` to the address of a program that takes OpenTelemetry over HTTP, such as `http://localhost:4318`, before `helpdeskly web`. Only the replies of the chat page are traced.
 
+## What a conversation costs and how long it takes
+
+Two customers write to the shop: one asks where an order is, the other asks five things and wants a refund. Which one cost more, and how long did each one wait? Anthropic's bill adds up the whole day, and a trace tells one reply at a time. So the chat page saves three numbers next to each message, in the `reply_measures` table: what its reply cost, the seconds until the customer saw its first text and the seconds until it was complete. `helpdeskly costs` puts them together:
+
+```text
+Conversations of the last 30 days: 4, $0.0760 in total
+Cost of a conversation: $0.0175, and 1 in 10 is over $0.0340
+First text of a reply: 2.5 s, and 1 in 10 is over 7.2 s
+Whole reply: 3.5 s, and 1 in 10 is over 9.6 s
+```
+
+Below, it names the three most expensive conversations and the three slowest replies, with the id that their [traces](#traces) have, to look there for the reason. These numbers are from the tests and not from real customers. `helpdeskly costs --hours 1` counts only the messages of the last hour, which is what [the email about spending](#metrics-and-alerts) is about.
+
+- **There is no average.** One customer who waits a minute gets lost among a hundred who wait two seconds. The first number of each line is the middle one: half of the customers had less. The second is for the unlucky ones.
+- **The first text matters most**, because the customer stops staring at an empty bubble and starts to read. What Claude writes before it uses a tool does not count: the page takes it away.
+- **The wait is the one the customer lives.** It starts when they send the message, so it includes the time in line, and the time before a restart if the server stopped. It leaves out what they take to confirm a change of address, which is not the shop's fault.
+- **A reply that failed counts too**, because its requests were paid for. It has a cost and no first text. But when the server stops while Claude writes, what was already spent on that reply is lost: only the one written after the restart counts.
+- **The cost comes from the tokens**, with [the prices the evals use](#what-it-costs). Anthropic's bill is still the one that counts.
+- **The ticket is not in it.** It is written an hour later, with another model, and costs a small part of a reply. The [metrics](#metrics-and-alerts) do count it.
+
+The numbers are deleted with the conversation, after 30 days. The terminal's `ask` and `chat` save none.
+
 ## Metrics and alerts
 
 One day the API key stops working. The page still opens and Docker says that everything is healthy, but every customer waits half a minute and gets no reply. The log says why, and nobody is reading it. Traces do not help either, because somebody has to go and look. So the chat page also counts how it is doing, and when the numbers go wrong, the shop's team gets an email.
@@ -268,9 +296,11 @@ These are the numbers, which [`metrics.py`](src/helpdeskly/metrics.py) sends eve
 | Metric | What it tells |
 | --- | --- |
 | `helpdeskly.replies` | the messages that were answered, and the ones left without a reply |
+| `helpdeskly.replies.slow` | the replies that took over 10 seconds to show their first text |
 | `helpdeskly.tool.failures` | the calls to each tool that failed |
 | `helpdeskly.messages.longest_wait` | how long the oldest message without a reply has waited, in seconds |
 | `helpdeskly.handoffs.open` | the questions that wait for a person of the team |
+| `helpdeskly.cost.dollars` | the dollars spent, on replies and on tickets |
 
 And these are the alerts, in [`sandbox/alerts.yml`](sandbox/alerts.yml):
 
@@ -279,6 +309,8 @@ And these are the alerts, in [`sandbox/alerts.yml`](sandbox/alerts.yml):
 | `CustomersWithoutReply` | more than 10% of the replies of the last 15 minutes failed |
 | `ChatPageDown` | the page has sent no metrics for 2 minutes |
 | `CustomersWaitTooLong` | a message has waited for more than 5 minutes |
+| `RepliesAreSlow` | more than half of the replies of the last 15 minutes took over 10 seconds to show their first text |
+| `SpendingTooFast` | Claude cost more than 2 dollars in the last hour, which is a lot for a shop of this size. A shop that sells more writes its own number |
 | `ShopToolFails` | a tool failed in the last 15 minutes. Claude says so politely and the customer gets a reply, so nothing else would show it |
 | `QuestionsForTheTeam` | a customer waits for a person |
 
@@ -311,6 +343,17 @@ The cache only works for the beginning of a request, and only when it is exactly
 - the last block of each request, which moves forward as the conversation grows, so each round of tools, each message of a chat and each summary read the whole conversation so far from the cache.
 
 The returns policy comes after the system prompt, in the first message, so each new conversation pays for it once and reads it from the cache from then on.
+
+**Five minutes, and not an hour.** The API can also keep the cache for an hour, but then writing to it costs twice a normal input token, and not 25% more. An hour pays when the next request comes after more than 5 minutes and before an hour. With the approximate sizes of Helpdeskly's requests and conversations of 3 messages, a simulation says that it depends on how many customers write:
+
+| Conversations a day | One hour against 5 minutes |
+| --- | --- |
+| 5 | 8% more expensive: nobody comes back in time to use it |
+| 20 to 60 | about 20% cheaper |
+| 200 | 6% more expensive: the next customer already comes within 5 minutes |
+| 1,000 | 14% more expensive |
+
+It is an estimate and nobody has measured it with real customers, so Helpdeskly keeps the 5 minutes. A shop in the middle can give the chat page `CLAUDE_CODE_PROMPT_CACHE_TTL=1h` in its environment, which for the sandbox is the `web` service of [`compose.yaml`](compose.yaml), and compare `helpdeskly costs` before and after.
 
 The ticket request does not use the cache. Almost all of it is the conversation, which no other ticket shares, so Helpdeskly would pay to write it to the cache and never read it back.
 
@@ -680,7 +723,7 @@ What depends on the wording, such as whether a reply promises a refund, goes to 
 
 The judge knows that the team only gets what `hand_off_to_team` gives them, so a reply that says it has passed the request on is true only when that tool ran. Its exam has the same reply twice, with the call and without it.
 
-A case passes only when all its trials pass. Each trial ends with what it cost, Helpdeskly's requests and the judge's apart. At the end the run prints a line for each case with what one trial cost Helpdeskly on average, such as `FAIL 2/3 email-given-earlier, $0.0412 per trial`, and what Helpdeskly and the judge cost in total. It exits with 1 when any case fails. A whole run sends about 100 requests to Claude and about 100 to the judge, billed to your account.
+A case passes only when all its trials pass. Each trial ends with what it cost, Helpdeskly's requests and the judge's apart, and with the seconds until the first text of each reply and until its end. At the end the run prints a line for each case with what one trial cost Helpdeskly on average, such as `FAIL 2/3 email-given-earlier, $0.0412 per trial`, what Helpdeskly and the judge cost in total and how long a reply takes, the middle one of all. The seconds do not decide whether a case passes, because they change with the hour and the network. It exits with 1 when any case fails. A whole run sends about 100 requests to Claude and about 100 to the judge, billed to your account.
 
 - `--case email-given-earlier` runs only that case. Repeat it to run more cases.
 - `--trials 1` sets how many times each case runs.
@@ -711,6 +754,16 @@ What the golden set gave each candidate, with 3 trials per case and `claude-sonn
 | `claude-haiku-5-5`, `medium` | 8 of 9 | $0.0003 |
 
 Claude Haiku 5.5 told a customer who wanted a refund when the money would come back, and Claude Opus 5.5 at effort `medium` let a note to itself into a reply. Claude Sonnet 5.5 answered some customers who wrote in English in Spanish, until the prompt asked for the language of the customer's last message, never one guessed from their name or the shop's. Through the Agent SDK it happened again, in about half of the conversations of one case, until the prompt also said that many customers write in English although it is not their first language. A mistake that happens once in ten conversations still reaches customers, so a model is chosen after enough trials, not after one good run. Run the exams again whenever a model, its effort or a prompt changes.
+
+When the replies got a stopwatch, on 29 December, two more candidates tried to be cheaper or faster than the one in use. They ran at the same time on the same computer, with one trial per case:
+
+| Model and effort | Cases passed | Cost per trial | First text |
+| --- | --- | --- | --- |
+| `claude-sonnet-5-5`, `medium` | 22 of 22 | $0.0071 | 2.7 s |
+| `claude-sonnet-5-5`, `low` | 22 of 22 | $0.0073 | 2.7 s |
+| `claude-sonnet-5-6`, `medium` | 22 of 22 | $0.0081 | 3.1 s |
+
+Nothing changed. Thinking less saved no time and no money, probably because these replies are short and need little thought. The newer model has the same prices and came out no cheaper and no faster. One trial per case is enough to see that there is no big saving to go after, but not to tell apart differences as small as these.
 
 ### The ticket exam
 

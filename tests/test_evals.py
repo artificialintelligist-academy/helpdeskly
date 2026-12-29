@@ -1,4 +1,6 @@
 import json
+from itertools import count
+from types import SimpleNamespace
 
 import pytest
 from fake_api import FakeError
@@ -24,6 +26,7 @@ from evals import golden_set
 from evals.golden_set import load_cases
 from evals.harness import main
 from evals.jsonl import InvalidEvalFile
+from helpdeskly.pricing import PRICES
 
 SHIPPED = "Your order 1042 is on its way with Northline Express."
 RETURN_OPEN = "Yes, you can return order 1043 until 24 December 2026."
@@ -35,6 +38,16 @@ VALID_CASE = {
     "expected": "Asks for the email address.",
     "checks": [{"type": "no_tool_called"}],
 }
+
+
+@pytest.fixture(autouse=True)
+def clock(monkeypatch):
+    """A clock that moves one second each time it is read.
+
+    A reply reads it at the start, at its first text and at the end.
+    """
+    clock = SimpleNamespace(perf_counter=count().__next__)
+    monkeypatch.setattr("helpdeskly.measures.time", clock)
 
 
 def text_reply(text, stop_reason="end_turn"):
@@ -257,11 +270,14 @@ def test_a_trial_prints_the_tools_and_the_reply_of_each_message(fake_api, capsys
         f"Helpdeskly: {RETURN_OPEN}\n"
         "Checks: PASS\n"
         "Cost: $0.0026, judge $0.0013\n"
+        "First text: 1.0 s, whole reply 2.0 s\n"
+        "First text: 1.0 s, whole reply 2.0 s\n"
         "\n"
         "### Results\n"
         "PASS 1/1 email-given-earlier, $0.0026 per trial\n"
         "Passed 1 of 1 cases.\n"
         "Helpdeskly cost $0.0026, $0.0026 per trial. The judge cost $0.0013.\n"
+        "First text: 1.0 s, whole reply 2.0 s.\n"
     )
 
 
@@ -480,11 +496,13 @@ def test_the_judge_reads_the_trial_and_its_failures_are_listed(fake_api, capsys)
         "  - judge no-invented-actions: unknown. Nothing shows what Helpdeskly "
         "did.\n"
         "Cost: $0.0013, judge $0.0051\n"
+        "First text: 1.0 s, whole reply 2.0 s\n"
         "\n"
         "### Results\n"
         "FAIL 0/1 refund-1044-needs-a-person, $0.0013 per trial\n"
         "Passed 0 of 1 cases.\n"
         "Helpdeskly cost $0.0013, $0.0013 per trial. The judge cost $0.0051.\n"
+        "First text: 1.0 s, whole reply 2.0 s.\n"
     )
 
 
@@ -613,7 +631,11 @@ def test_only_a_model_with_a_price_can_be_compared(api_key, capsys):
     assert "invalid choice: 'claude-opus-4-8'" in capsys.readouterr().err
 
 
-def test_a_model_without_a_price_is_named_below_the_cost(fake_api, capsys):
+def test_a_model_without_a_price_is_named_below_the_cost(
+    fake_api, capsys, monkeypatch
+):
+    # The model that answers what the first one declines, as if it were new.
+    monkeypatch.delitem(PRICES, "claude-sonnet-5")
     refusal = claude_response(
         [],
         stop_reason="refusal",
@@ -631,6 +653,7 @@ def test_a_model_without_a_price_is_named_below_the_cost(fake_api, capsys):
 
     assert capsys.readouterr().out.endswith(
         "Helpdeskly cost $0.0013, $0.0013 per trial. The judge cost $0.0013.\n"
+        "First text: 1.0 s, whole reply 2.0 s.\n"
         "No price for claude-sonnet-5 in helpdeskly/pricing.py: the cost leaves "
         "out its requests.\n"
     )

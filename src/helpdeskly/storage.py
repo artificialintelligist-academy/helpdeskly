@@ -1,4 +1,4 @@
-"""The SQLite file with the orders, tickets, conversations and handoffs."""
+"""The SQLite file with the orders, tickets, conversations, handoffs and measures."""
 
 import os
 import sqlite3
@@ -102,6 +102,13 @@ CREATE TABLE IF NOT EXISTS unanswered_messages (
     message_id INTEGER PRIMARY KEY REFERENCES web_messages (id) ON DELETE CASCADE,
     last_entry_id INTEGER NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS reply_measures (
+    message_id INTEGER PRIMARY KEY REFERENCES web_messages (id) ON DELETE CASCADE,
+    microdollars INTEGER NOT NULL,
+    first_text_seconds REAL,
+    seconds REAL NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS web_tickets (

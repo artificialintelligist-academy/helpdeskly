@@ -8,6 +8,7 @@ import sqlite3
 import sys
 from collections.abc import Sequence
 from contextlib import closing
+from decimal import Decimal
 from pathlib import Path
 
 import anthropic
@@ -45,6 +46,7 @@ from helpdeskly.conversations import (
 )
 from helpdeskly.handoffs import mark_answered, open_handoffs
 from helpdeskly.mcp_server import serve
+from helpdeskly.measures import WORST, report, spread_of
 from helpdeskly.orders import format_price
 from helpdeskly.payments import (
     CHECKOUT_KEY_VARIABLE,
@@ -54,6 +56,7 @@ from helpdeskly.payments import (
     make_stripe_client,
     pay,
 )
+from helpdeskly.pricing import dollars
 from helpdeskly.seed import add_test_orders
 from helpdeskly.ticket_writer import (
     TicketNotFiled,
@@ -423,6 +426,60 @@ def handoffs(answered: int | None) -> int:
     return 0
 
 
+def costs(hours: int | None) -> int:
+    """Say what the conversations of the chat page cost and how long customers waited.
+
+    It counts the messages of the last hours, or every one the shop keeps when
+    no hours are given. Each conversation has the same id as in its traces, so
+    the worst ones can be opened there to see why.
+    """
+    if hours is None:
+        hours, period = KEEP_CONVERSATIONS_DAYS * 24, f"{KEEP_CONVERSATIONS_DAYS} days"
+    else:
+        period = "hour" if hours == 1 else f"{hours} hours"
+    with closing(storage.connect()) as conn:
+        measured = report(conn, hours)
+    print(
+        f"Conversations of the last {period}: "
+        f"{len(measured.conversations)}, {dollars(measured.cost)} in total"
+    )
+    # When the API fails, a conversation can cost nothing. Many of those would
+    # hide what a normal one costs.
+    paid = [float(each.cost) for each in measured.conversations if each.cost]
+    if paid:
+        cost = spread_of(paid)
+        print(
+            f"Cost of a conversation: {dollars(Decimal(cost.typical))}, "
+            f"and 1 in 10 is over {dollars(Decimal(cost.high))}"
+        )
+    if measured.replies:
+        first_text = spread_of([reply.first_text for reply in measured.replies])
+        total = spread_of([reply.total for reply in measured.replies])
+        print(
+            f"First text of a reply: {first_text.typical:.1f} s, "
+            f"and 1 in 10 is over {first_text.high:.1f} s"
+        )
+        print(
+            f"Whole reply: {total.typical:.1f} s, "
+            f"and 1 in 10 is over {total.high:.1f} s"
+        )
+    if measured.conversations:
+        print("\nThe most expensive conversations:")
+        for each in measured.conversations[:WORST]:
+            print(
+                f"  {dollars(each.cost)}, messages: {each.messages}, "
+                f"{each.conversation}"
+            )
+    if measured.replies:
+        print("\nThe slowest replies:")
+        for reply in measured.replies[:WORST]:
+            print(
+                f"  first text {reply.first_text:.1f} s, whole {reply.total:.1f} s, "
+                f"{reply.conversation}"
+            )
+    return 0
+
+
 def mcp() -> int:
     """Serve the shop's lookups to an assistant of the team, which starts this command.
 
@@ -510,6 +567,18 @@ def main(
         metavar="ID",
         help="take this one off the list, once the customer has their answer",
     )
+    costs_command = commands.add_parser(
+        "costs", help="say what conversations cost and how long customers wait"
+    )
+    costs_command.add_argument(
+        "--hours",
+        type=int,
+        metavar="N",
+        help=(
+            "count only the messages of the last N hours "
+            f"(default: {KEEP_CONVERSATIONS_DAYS} days)"
+        ),
+    )
     commands.add_parser(
         "mcp", help="serve the shop's lookups to another assistant over MCP"
     )
@@ -529,6 +598,8 @@ def main(
         return tickets()
     if args.command == "handoffs":
         return handoffs(args.answered)
+    if args.command == "costs":
+        return costs(args.hours)
     if args.command == "mcp":
         return mcp()
     return doctor()

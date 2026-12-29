@@ -80,6 +80,48 @@ tests:
                 The oldest message has waited 6m 0s. The traces say where the
                 time goes.
 
+  - name: Two of three replies take long to start, and later one of three
+    interval: 15s
+    input_series:
+      - series: helpdeskly_replies_slow_total
+        values: 0x20 2x140
+      - series: helpdeskly_replies_total{outcome="answered"}
+        values: 0x20 3x20 6x120
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: RepliesAreSlow
+      - eval_time: 6m
+        alertname: RepliesAreSlow
+        exp_alerts:
+          - exp_annotations:
+              summary: Replies are slow to start
+              description: >-
+                66.67% of the replies of the last 15 minutes took over 10
+                seconds to start. The traces say where the time goes.
+      - eval_time: 12m
+        alertname: RepliesAreSlow
+
+  - name: Two dollars in an hour are fine, and three are not
+    interval: 1m
+    input_series:
+      - series: helpdeskly_cost_dollars_total{request="Reply"}
+        values: 0x10 1.5x10 2.5x100
+      - series: helpdeskly_cost_dollars_total{request="Ticket"}
+        values: 0x10 0.25x10 0.5x100
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: SpendingTooFast
+      - eval_time: 61m
+        alertname: SpendingTooFast
+        exp_alerts:
+          - exp_annotations:
+              summary: Claude is costing more than usual
+              description: >-
+                3.00 dollars in the last hour. `docker compose run --rm
+                helpdeskly costs --hours 1` says in which conversations.
+      - eval_time: 90m
+        alertname: SpendingTooFast
+
   - name: A tool fails, and it is over 15 minutes later
     interval: 15s
     input_series:

@@ -42,11 +42,11 @@ class FakeCollector:
         return sorted(spans, key=lambda span: span.start_time_unix_nano)
 
     @property
-    def metrics(self) -> dict[tuple[str, ...], int]:
+    def metrics(self) -> dict[tuple[str, ...], float]:
         """The last value of each metric, by its name and its labels."""
         return {
             (metric.name, *(label.value.string_value for label in point.attributes)): (
-                point.as_int
+                getattr(point, point.WhichOneof("value"))
             )
             for body in self.metrics_received
             for resource in ExportMetricsServiceRequest.FromString(
