@@ -1,0 +1,51 @@
+# The only way out of the sandbox, and the only pod with the keys.
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+spec:
+  selector:
+    app: gateway
+  ports:
+    - name: anthropic
+      port: 8080
+    - name: stripe
+      port: 8081
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+  labels:
+    program: nginx
+spec:
+  selector:
+    matchLabels:
+      app: gateway
+  template:
+    metadata:
+      labels:
+        app: gateway
+    spec:
+      containers:
+        - name: nginx
+          env:
+            # From the Secret made out of .env (see README.md).
+            - name: ANTHROPIC_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: keys
+                  key: ANTHROPIC_API_KEY
+            - name: STRIPE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: keys
+                  key: STRIPE_API_KEY
+          readinessProbe:
+            tcpSocket:
+              port: 8081
+            periodSeconds: 2
+      volumes:
+        - name: settings
+          configMap:
+            name: gateway

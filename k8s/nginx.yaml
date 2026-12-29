@@ -1,0 +1,49 @@
+# What the gateway, the relay and the entrance share, because the three are
+# nginx. kustomization.yaml adds it to each one.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: any
+spec:
+  template:
+    spec:
+      securityContext:
+        # The user nginx of the image.
+        runAsUser: 101
+        runAsGroup: 101
+      containers:
+        - name: nginx
+          image: nginx
+          env:
+            # Ask the cluster's DNS for the other services, by their whole name.
+            - name: NGINX_ENTRYPOINT_LOCAL_RESOLVERS
+              value: "1"
+            - name: SERVICE_DOMAIN
+              value: .helpdeskly.svc.cluster.local
+          resources:
+            requests:
+              cpu: 50m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: settings
+              mountPath: /etc/nginx/templates
+            - name: writable
+              mountPath: /etc/nginx/conf.d
+              subPath: conf.d
+            - name: writable
+              mountPath: /var/cache/nginx
+              subPath: cache
+            - name: writable
+              mountPath: /run
+              subPath: run
+            - name: writable
+              mountPath: /tmp
+              subPath: tmp
+      volumes:
+        - name: writable
+          # In memory, because nginx writes the gateway's keys in its settings.
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi

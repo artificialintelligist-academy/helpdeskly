@@ -1,0 +1,45 @@
+# The only way into the chat page.
+apiVersion: v1
+kind: Service
+metadata:
+  name: entrance
+spec:
+  # A port of the machine, which kind.yaml opens at http://localhost:8010.
+  type: NodePort
+  # Without this line, Kubernetes puts an address of its own in the place of each
+  # visitor's. The entrance would then see one visitor only, and whoever wrote
+  # too much would use up the limit of all the others.
+  externalTrafficPolicy: Local
+  selector:
+    app: entrance
+  ports:
+    - port: 8000
+      nodePort: 30800
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: entrance
+  labels:
+    program: nginx
+spec:
+  # Each copy would count the messages of a visitor on its own.
+  replicas: 1
+  selector:
+    matchLabels:
+      app: entrance
+  template:
+    metadata:
+      labels:
+        app: entrance
+    spec:
+      containers:
+        - name: nginx
+          readinessProbe:
+            tcpSocket:
+              port: 8000
+            periodSeconds: 2
+      volumes:
+        - name: settings
+          configMap:
+            name: entrance

@@ -1,0 +1,9 @@
+# The place of the cluster where everything of Helpdeskly lives.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: helpdeskly
+  labels:
+    # Kubernetes refuses here any pod that asks for more powers than it needs,
+    # such as running as root.
+    pod-security.kubernetes.io/enforce: restricted

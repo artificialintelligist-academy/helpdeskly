@@ -49,3 +49,30 @@ jobs:
 
       - name: Test the sandbox from inside
         run: uv run --locked --only-group dev pytest -q sandbox
+
+  cluster:
+    name: Cluster
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      KIND_VERSION: v0.33.0
+      KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.15"
+          enable-cache: true
+
+      - name: Install kind
+        run: |
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/kind" \
+            "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          echo "$KIND_SHA256  $RUNNER_TEMP/kind" | sha256sum --check
+          sudo install "$RUNNER_TEMP/kind" /usr/local/bin/kind
+
+      - name: Test the cluster from inside
+        run: uv run --locked --only-group dev pytest -q k8s

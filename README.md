@@ -240,7 +240,7 @@ The second one is needed because "New conversation" starts the first one again. 
 
 What the page does not do yet:
 
-- without the sandbox there is no limit for each address, so do not open it to the internet;
+- without the [sandbox](#running-it-in-a-sandbox) or [Kubernetes](#running-it-in-kubernetes) there is no limit for each address, so do not open it to the internet;
 - it is one server with one SQLite file, without HTTPS;
 - when the API refuses every request, for example because the account has spent its monthly limit, each customer waits half a minute before they are asked to send the message again.
 
@@ -664,6 +664,75 @@ What the sandbox does not do:
 - it does not hide the keys from you or from whoever controls Docker on this computer: they are in `.env` and in the gateway. On a server they belong in the platform's secrets vault;
 - containers share the kernel of the computer that runs them, or of Docker Desktop's virtual machine on a Mac. Code nobody trusts deserves a stronger wall, such as [gVisor](https://gvisor.dev/docs/) or a virtual machine of its own. Claude runs no code here.
 
+## Running it in Kubernetes
+
+In the sandbox the shop lives on one computer, and somebody has to start it there. [Kubernetes](https://kubernetes.io/docs/concepts/overview/) runs containers on servers: you give it files that say what must be running, and it keeps it running. Every cloud has it, so the shop is not tied to one. The files are in [`k8s/`](k8s), and [`kustomization.yaml`](kustomization.yaml) puts them together.
+
+To try it on this computer, besides Docker you need [kubectl](https://kubernetes.io/docs/tasks/tools/), which gives orders to a cluster, and [kind](https://kind.sigs.k8s.io/docs/user/quick-start/#installation) 0.33 or later, which makes a small cluster inside Docker:
+
+```bash
+kind create cluster --config k8s/kind.yaml
+docker compose build helpdeskly
+kind load docker-image helpdeskly --name helpdeskly
+kubectl apply --filename k8s/namespace.yaml
+sh k8s/keys.sh
+kubectl apply --kustomize .
+kubectl --namespace helpdeskly rollout status statefulset/web --timeout=5m
+kubectl --namespace helpdeskly rollout status deployment/entrance --timeout=5m
+kubectl --namespace helpdeskly exec web-0 -- helpdeskly seed
+```
+
+The chat page is at <http://localhost:8010>. Every command of Helpdeskly works after `kubectl --namespace helpdeskly exec --stdin --tty web-0 -- helpdeskly`, such as `handoffs`, `costs` or `chat`, except `pay-test-orders`: the shop's checkout and its key are not in the cluster, so nobody has paid for the test orders there. `kubectl --namespace helpdeskly logs web-0` shows the server's log.
+
+**Check that the walls are there.** Kubernetes takes the network's rules, but the cluster's network is what applies them, and one that does not says nothing. So ask the sandbox to go out to the internet:
+
+```bash
+kubectl --namespace helpdeskly exec web-0 -- python -c "import socket; socket.create_connection(('1.1.1.1', 443), timeout=5)"
+```
+
+It must end with `TimeoutError: timed out`. If it says nothing, it got out: the chat works, but without walls. The network of kind needs a recent Linux kernel. On Windows, `wsl --update` brings one. Where that is not possible, use another network that applies the rules, such as [Calico](https://docs.tigera.io/calico/latest/getting-started/kubernetes/kind).
+
+It has the same programs as [the sandbox](#running-it-in-a-sandbox), except the checkout, with the same images and the same settings, and these are the differences:
+
+| In Docker Compose | In Kubernetes |
+| --- | --- |
+| The networks say who can talk to whom | [`network.yaml`](k8s/network.yaml): nobody can talk to anybody, except for what it allows |
+| Each service has its walls | [`walls.yaml`](k8s/walls.yaml) puts them in every pod, and the namespace refuses a pod without them |
+| The gateway takes the keys from `.env` | The gateway takes them from a Secret of the cluster, which is made from `.env` |
+| All the visitors can look like one | The entrance sees the address of each one |
+
+- **Each visitor has their own limit.** Kubernetes normally puts an address of its own in the place of the visitor's. The entrance limits [the messages of each address](#the-chat-page), so one visitor who wrote too much would leave all the others without a reply. `externalTrafficPolicy: Local`, in [`entrance.yaml`](k8s/entrance.yaml), [keeps the real one](https://kubernetes.io/docs/tutorials/services/source-ip/). When something else stands in front of the entrance, such as a cloud's HTTP load balancer, the entrance sees the address of that instead, and nginx has to be told [whom to believe](https://nginx.org/en/docs/http/ngx_http_realip_module.html).
+- **The sandbox does not even have DNS.** A program that goes wrong could send data out in the names it asks for. Kubernetes gives the addresses of the gateway and the relay in variables, and it needs no others.
+- **There is one copy of the page.** Its database is a file on its disk, and a second copy would have another one, with no orders. When its pod ends, Kubernetes starts it again with the same disk. The page is gone for some seconds, connects again on its own and [answers what was waiting](#the-chat-page).
+- **The image stays on this computer.** It is built here and loaded into the cluster. A real shop keeps it in a private registry, because Claude Code is inside it.
+
+After changing the code, build and load the image again and run `kubectl --namespace helpdeskly rollout restart statefulset/web`. After changing a file of `k8s/` or `sandbox/`, run `kubectl apply --kustomize .` again.
+
+Jaeger, Prometheus and the mailbox have no sign-in, so no port of theirs is open. This opens the mailbox's, at <http://localhost:8025>, until Ctrl+C. The others are `service/jaeger 16686` and `service/prometheus 9090`:
+
+```bash
+kubectl --namespace helpdeskly port-forward service/mailbox 8025
+```
+
+To change a key, paste the new one in `.env` and give it to the gateway:
+
+```bash
+sh k8s/keys.sh
+kubectl --namespace helpdeskly rollout restart deployment/gateway
+```
+
+`kind delete cluster --name helpdeskly` deletes everything, with the database.
+
+What it does not do yet:
+
+- the page has no HTTPS, so do not open it to the internet;
+- on Docker Desktop, everybody who comes from this computer has the same address. In a server each visitor has their own;
+- the database is on the disk of one machine. If that machine is lost, so is the database;
+- whoever can read the Secrets of the cluster can read the keys. A company keeps them in a vault, such as its cloud's, and the cluster takes them from there;
+- programs could run from `/tmp`, which the sandbox forbids and the files of Kubernetes cannot;
+- the limit of threads for each pod is in [`kind.yaml`](k8s/kind.yaml), because Kubernetes sets it for the whole machine. On another cluster, whoever manages it has to set [`podPidsLimit`](https://kubernetes.io/docs/concepts/policy/pid-limiting/);
+- the policies let the pods ask the usual DNS of a cluster. One with [NodeLocal DNSCache](https://kubernetes.io/docs/tasks/administer-cluster/nodelocaldns/) has another DNS on each machine, and `network.yaml` has to allow its address too, or the page answers 502.
+
 ## When the API fails
 
 Claude Code streams each reply, so it notices quickly when the API goes silent.
@@ -824,7 +893,7 @@ How this repository is set up:
 1. In the Claude Console, the workspace `helpdeskly-ci` has a monthly spend limit.
 2. In the Console's workload identity settings, a GitHub Actions rule for that workspace accepts only tokens with the subject `repo:artificialintelligist-academy@357960447/helpdeskly@1494184563:pull_request`, the audience `https://api.anthropic.com`, and this repository, its owner and the owner's numeric id as claims. GitHub puts the numeric ids of the owner and of the repository in the subject, so a new repository that took the same name would not match.
 3. The repository variables `ANTHROPIC_FEDERATION_RULE_ID`, `ANTHROPIC_ORGANIZATION_ID` and `ANTHROPIC_SERVICE_ACCOUNT_ID` hold the ids the Console gave, and the action writes them into the profile. They name the rule and are not secrets.
-4. The ruleset of `main` requires the checks `Tests`, `Sandbox` and `Golden set`.
+4. The ruleset of `main` requires the checks `Tests`, `Sandbox`, `Cluster` and `Golden set`.
 
 ### Notes
 
@@ -843,6 +912,12 @@ The tests of the sandbox are apart, because they need Docker and the internet. T
 
 ```bash
 uv run pytest sandbox
+```
+
+The ones of [Kubernetes](#running-it-in-kubernetes) also need kind and kubectl. They make a cluster of their own, with made-up keys, check its walls from inside and delete it. The `Cluster` job runs them:
+
+```bash
+uv run pytest k8s
 ```
 
 ### Working on it with Claude Code

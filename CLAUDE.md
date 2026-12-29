@@ -7,6 +7,7 @@ A customer support agent for an online shop. `README.md` explains how it works a
 - All the tests: `uv run pytest`. They need no key and no internet.
 - One file: `uv run pytest tests/test_orders.py`
 - The sandbox's tests, only after changing `Dockerfile`, `compose.yaml` or `sandbox/`: `uv run pytest sandbox`. They need Docker.
+- The cluster's tests, only after changing any of those, `k8s/` or `kustomization.yaml`: `uv run pytest k8s`. They need Docker, kind and kubectl.
 - The evals (`python -m evals` and the `evals.*` programs) call the real API and cost money. Run them only when asked to.
 
 ## Conventions
