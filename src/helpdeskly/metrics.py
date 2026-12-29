@@ -107,6 +107,9 @@ def open_metrics() -> Iterator[Metrics]:
     )
     provider = MeterProvider([reader], resource=HELPDESKLY)
     try:
-        yield Metrics(provider.get_meter("helpdeskly"))
+        metrics = Metrics(provider.get_meter("helpdeskly"))
+        # The zeros leave now, before a reply can fail and turn one into a 1.
+        provider.force_flush()
+        yield metrics
     finally:
         provider.shutdown()

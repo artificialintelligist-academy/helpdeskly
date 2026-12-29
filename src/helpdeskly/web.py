@@ -265,7 +265,16 @@ class Chats:
 
     def answer(self, conversation_id: str, question: str) -> None:
         """Start to answer the customer, without waiting for the reply."""
-        self._start(add_message(self._conn, conversation_id, question))
+        try:
+            message = add_message(self._conn, conversation_id, question)
+        except sqlite3.Error:
+            self.turn_away()
+            raise
+        self._start(message)
+
+    def turn_away(self) -> None:
+        """Count a customer whose message was not taken, so it gets no reply."""
+        self._metrics.reply_ended(answered=False)
 
     def answer_waiting(self) -> None:
         """Start to answer the messages that waited when the server stopped."""
@@ -313,7 +322,11 @@ class Chats:
                 "helpdeskly.message.id": message.id,
             },
         ) as span:
-            answered = await self._answer(message, running)
+            try:
+                answered = await self._answer(message, running)
+            except Exception:
+                logger.exception("The end of a reply was not saved")
+                answered = False
             self._metrics.reply_ended(answered=answered)
             if not answered:
                 span.set_status(StatusCode.ERROR)
@@ -473,6 +486,7 @@ async def send_message(
             f"A conversation takes {MAX_MESSAGES_PER_HOUR} messages an hour.",
         )
     if chats.full():
+        chats.turn_away()
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "Too many customers are waiting.",

@@ -33,11 +33,9 @@ def conn():
         yield conn
 
 
-def test_every_number_is_there_before_anything_happens(numbers, conn):
+def test_every_number_is_sent_before_anything_happens(numbers, conn):
     with open_metrics():
-        pass
-
-    assert numbers.metrics == NOTHING_HAPPENED
+        assert numbers.metrics == NOTHING_HAPPENED
 
 
 def test_the_metrics_count_replies_and_tools_that_fail(numbers, conn):

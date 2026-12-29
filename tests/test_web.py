@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import socket
+import sqlite3
 import subprocess
 import threading
 import time
@@ -689,8 +690,8 @@ def test_the_page_answers_when_the_server_can_start_no_more_threads(
     assert browser.get("/api/reply").status_code == 404
 
 
-def test_a_customer_is_turned_away_when_the_line_is_full(
-    one_place, monkeypatch, fake_api, customers
+def test_a_customer_is_turned_away_when_the_line_is_full_and_counted(
+    one_place, monkeypatch, fake_api, numbers, shop, customers
 ):
     monkeypatch.setattr("helpdeskly.web.MAX_WAITING", 1)
     fake_api.ready.clear()
@@ -707,6 +708,9 @@ def test_a_customer_is_turned_away_when_the_line_is_full(
     for customer in inside:
         answered(customer)
     assert chat(late, QUESTION) == [(QUESTION, ORDER_ANSWER)]
+    shop.stop()
+    assert numbers.metrics["helpdeskly.replies", "answered"] == 3
+    assert numbers.metrics["helpdeskly.replies", "failed"] == 1
 
 
 def test_a_conversation_takes_so_many_messages_an_hour(fake_api, browser):
@@ -930,3 +934,21 @@ def test_a_tool_that_fails_is_counted_although_the_customer_gets_a_reply(
 
     assert numbers.metrics["helpdeskly.replies", "answered"] == 1
     assert numbers.metrics["helpdeskly.tool.failures", "refund_order"] == 1
+
+
+def test_customers_are_counted_when_the_database_takes_no_more(
+    fake_api, numbers, shop, browser, monkeypatch
+):
+    def full_disk(*args):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    fake_api.reply(reply(ANSWER))
+    monkeypatch.setattr("helpdeskly.web.save_reply", full_disk)
+    monkeypatch.setattr("helpdeskly.web.give_up", full_disk)
+    assert chat(browser, QUESTION) == [(QUESTION, None)]
+
+    monkeypatch.setattr("helpdeskly.web.add_message", full_disk)
+    assert browser.post("/api/messages", json={"text": QUESTION}).status_code == 500
+
+    shop.stop()
+    assert numbers.metrics["helpdeskly.replies", "failed"] == 2
