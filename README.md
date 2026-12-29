@@ -2,7 +2,7 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and gives back the money of a cancelled order through Stripe.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude six tools: look up an order, track its parcel, check whether it can still be returned, send it to another address, refund a cancelled order and hand a question off to a person of the team. The first three only read and run on their own; changing the address changes the order, so the customer confirms it first; the refund happens in Stripe, only for a cancelled order, and a person of the team approves it first when it is more than 50 EUR. What Claude cannot settle waits in a list for the team, with the email address to reply to. No conversation can try more than three email addresses. Customers talk to it on a chat page, in their browser, and a reply that is cut because the server stops is written when it starts again. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, summarizes it when it grows long, and keeps it for 30 days, so the customer can come back to it another day. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. The shop's team can look up orders, and read the questions that wait for them, from the assistant they already use, through an MCP server that only reads. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude six tools: look up an order, track its parcel, check whether it can still be returned, send it to another address, refund a cancelled order and hand a question off to a person of the team. The first three only read and run on their own; changing the address changes the order, so the customer confirms it first; the refund happens in Stripe, only for a cancelled order, and a person of the team approves it first when it is more than 50 EUR. What Claude cannot settle waits in a list for the team, with the email address to reply to. No conversation can try more than three email addresses. Customers talk to it on a chat page, in their browser, and a reply that is cut because the server stops is written when it starts again. When the page leaves customers without a reply, or stops, the shop's team gets an email. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, summarizes it when it grows long, and keeps it for 30 days, so the customer can come back to it another day. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. The shop's team can look up orders, and read the questions that wait for them, from the assistant they already use, through an MCP server that only reads. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
 
 ## Run it
 
@@ -228,7 +228,7 @@ The second one is needed because "New conversation" starts the first one again. 
 
 **What anyone writes is shown as text**, never as HTML, so a message cannot put code or images in the page. The page also carries a [content security policy](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/CSP) that lets the browser load only the shop's own files.
 
-**The customer never sees why a reply failed**, only that there is none and that they can send the message again. The reason goes to the log, for the shop's team.
+**The customer never sees why a reply failed**, only that there is none and that they can send the message again. The reason goes to the log, for the shop's team, and when it happens too often they get [an email](#metrics-and-alerts).
 
 **A conversation ends when the customer has written nothing for an hour**, because nobody says goodbye on a web page. The server then files [its ticket](#tickets). Every hour, and when it starts, it looks for conversations that ended and deletes [the ones untouched for 30 days](#coming-back-to-a-conversation). A customer who comes back later goes on with the same conversation, and the new messages get a ticket of their own.
 
@@ -258,6 +258,48 @@ In the [sandbox](#running-it-in-a-sandbox), the chat page sends its traces to [J
 - **They have no personal data.** The ids of the conversation and of the message are there, and they [open nothing](#the-chat-page), but not what the customer or Claude wrote, nor what the tools got or gave. Claude Code can add all that with other variables, such as `OTEL_LOG_USER_PROMPTS`: leave them unset.
 - **They never stop the shop.** They are sent in the background. When Jaeger is not there, the customers get their replies just the same and the traces of that time are lost. When it is there but does not answer, each reply takes 2 seconds more to finish.
 - **Without an address there are none.** Outside the sandbox, set `OTEL_EXPORTER_OTLP_ENDPOINT` to the address of a program that takes OpenTelemetry over HTTP, such as `http://localhost:4318`, before `helpdeskly web`. Only the replies of the chat page are traced.
+
+## Metrics and alerts
+
+One day the API key stops working. The page still opens and Docker says that everything is healthy, but every customer waits half a minute and gets no reply. The log says why, and nobody is reading it. Traces do not help either, because somebody has to go and look. So the chat page also counts how it is doing, and when the numbers go wrong, the shop's team gets an email.
+
+These are the numbers, which [`metrics.py`](src/helpdeskly/metrics.py) sends every 15 seconds:
+
+| Metric | What it tells |
+| --- | --- |
+| `helpdeskly.replies` | the messages that were answered, and the ones left without a reply |
+| `helpdeskly.tool.failures` | the calls to each tool that failed |
+| `helpdeskly.messages.longest_wait` | how long the oldest message without a reply has waited, in seconds |
+| `helpdeskly.handoffs.open` | the questions that wait for a person of the team |
+
+And these are the alerts, in [`sandbox/alerts.yml`](sandbox/alerts.yml):
+
+| Alert | When the team gets the email |
+| --- | --- |
+| `CustomersWithoutReply` | more than 10% of the replies of the last 15 minutes failed |
+| `ChatPageDown` | the page has sent no metrics for 2 minutes |
+| `CustomersWaitTooLong` | a message has waited for more than 5 minutes |
+| `ShopToolFails` | a tool failed in the last 15 minutes. Claude says so politely and the customer gets a reply, so nothing else would show it |
+| `QuestionsForTheTeam` | a customer waits for a person |
+
+In the [sandbox](#running-it-in-a-sandbox), [Prometheus](https://prometheus.io/) keeps the numbers and checks the alerts, at <http://localhost:9090/alerts>, and its companion Alertmanager writes the emails. They go to a mailbox to try them, at <http://localhost:8025>, and never leave this computer. To see one, start the page with a key that does not work, send a message and wait two minutes:
+
+```bash
+ANTHROPIC_API_KEY=made-up-key docker compose up --detach --wait entrance
+```
+
+The same command without the key puts yours back. A real shop writes its own mail server and address in [`sandbox/alertmanager.yml`](sandbox/alertmanager.yml).
+
+- **They watch what the customers suffer**, and not each thing that could cause it, as Google's engineers [recommend](https://sre.google/sre-book/monitoring-distributed-systems/). Too many emails, and nobody reads them.
+- **Failed replies count as a share, not as a number.** Ten failures are a lot in a quiet shop and few in a sale. With one message in 15 minutes, one failure is 100% and the team gets the email, which is fine: that reply was already tried several times.
+- **One email for each problem**, another every 4 hours while it lasts, and one more when it is over. The one about replies takes up to 15 minutes to be over, because it looks at the last 15. A second question for the team does not send another email while the first one waits.
+- **Every counter starts at 0.** Prometheus looks at how much a number went up, and one that appears for the first time with a 1 did not go up. Without the zeros, the first failure would call nobody.
+- **They have no personal data**: no names, no addresses and no orders, only numbers and the names of the tools.
+- **They never stop the shop.** Like the traces, they are sent in the background, and they are lost when nobody is there to take them.
+- **Without an address there are none.** Outside the sandbox, set `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` to the whole address of a program that takes metrics with OpenTelemetry, such as `http://localhost:9090/api/v1/otlp/v1/metrics`. It is not the variable of the traces, because many programs, Jaeger among them, take only one of the two.
+- **The alerts have tests too**, in [`sandbox/alerts_test.yml`](sandbox/alerts_test.yml): when each one goes off and when it must not.
+
+The alarm runs on the same computer as the page, so if the whole computer stops, nobody calls. For that, something outside must watch: a service that opens the page every minute from the internet.
 
 ## Prompt caching
 
@@ -326,7 +368,7 @@ Wants the 311.50 EUR of order 1044 back because it is taking too long. The order
 - The team's assistant reads the same list, with the whole conversation when it comes from the chat page, and drafts the email: see [the team's plugin](#the-teams-plugin-for-claude-code).
 - `reply_to` is not counted among [the three email addresses](#how-many-email-addresses-a-conversation-may-try) of a conversation, because it opens no order. A customer who used them all can still be answered.
 - One conversation can have 3 questions open, and one email address 5, or someone could bury the list under made-up ones. Past that, the tool refuses the call, and Claude tells the customer that this question did not reach the team. Someone who writes with the address of another customer can use up their 5, until the team answers them.
-- Helpdeskly sends no email and no alert: somebody has to look at the list.
+- The team gets [an email](#metrics-and-alerts) when a question starts to wait. It says how many there are and nothing about the customers, so the questions are read in the list. Helpdeskly never writes to the customer by email: a person does.
 - That Claude calls the tool before every promise depends on the prompt, not on code. The golden set checks it, in every case where a person must reply.
 
 ## Tickets
@@ -555,19 +597,22 @@ docker compose up --detach --wait entrance
 
 If another program uses that port, put `HELPDESKLY_WEB_PORT=8001` before the command. `docker compose logs web` shows the server's log.
 
-[`compose.yaml`](compose.yaml) has seven containers:
+[`compose.yaml`](compose.yaml) has ten containers:
 
 - **`helpdeskly`** sees none of your files. It does not run as root and has none of root's powers, its disk is read-only, and its memory and its processes have a limit. It writes only in `/data`, a volume with a database of its own, apart from the one in `~/.helpdeskly`, and in `/tmp`, which is gone when it ends and from where no program can run. It gets no key: where the keys go, it has the text `kept-in-the-gateway`, which is also what `doctor` finds there.
 - **`gateway`** is its only way out, and it keeps the keys of Anthropic and Stripe. The network of `helpdeskly` has no exit to the internet, so it calls Claude and Stripe through [nginx](https://nginx.org/), which puts the real key in each request and sends it on, encrypted. This is the pattern Anthropic [recommends](https://code.claude.com/docs/en/agent-sdk/secure-deployment#the-proxy-pattern): a program that goes wrong in the sandbox has no key to steal. [`sandbox/gateway.conf`](sandbox/gateway.conf) lists the few requests that Helpdeskly makes, and any other one gets a 403, also when the key would allow it, such as listing the payments of every customer. `docker compose logs gateway` lists every request, also the refused ones.
-- **`web`** is `helpdeskly` serving the chat page, with the same walls and the same database. When it falls, Docker starts it again (`restart: unless-stopped`), and it answers [the messages that were waiting](#the-chat-page). The same goes for the three containers of nginx and for Jaeger.
+- **`web`** is `helpdeskly` serving the chat page, with the same walls and the same database. When it falls, Docker starts it again (`restart: unless-stopped`), and it answers [the messages that were waiting](#the-chat-page). The same goes for all the others but the first and the last of this list.
 - **`entrance`** is the only way into that page. Docker opens no port of a container whose network has no exit, so another nginx takes the requests from this computer and passes them to `web`, and it limits the messages of each address. It is not the gateway, so the container that receives the customers has no key.
-- **`relay`** is one more nginx, which passes the traces of the sandbox to Jaeger. It lets the sandbox send them but not read them. It is not the gateway, because the gateway adds the keys to whatever reaches it: if Jaeger shared a network with it, a Jaeger that went wrong could ask it for a refund.
-- **`jaeger`** keeps the [traces](#traces) of the chat page, the last 2,000 replies, in memory: they are gone when it stops. For longer, Jaeger can use a [database](https://www.jaegertracing.io/docs/2.23/storage/). It has no sign-in, so its page opens only from this computer, and only the relay shares a network with it. If another program uses its port, put `HELPDESKLY_TRACES_PORT=16687` before the command.
+- **`relay`** is one more nginx, which passes the traces of the sandbox to Jaeger and its metrics to Prometheus. It lets the sandbox send them but not read them. It is not the gateway, because the gateway adds the keys to whatever reaches it: if Jaeger shared a network with it, a Jaeger that went wrong could ask it for a refund.
+- **`jaeger`** keeps the [traces](#traces) of the chat page, the last 2,000 replies, in memory: they are gone when it stops. For longer, Jaeger can use a [database](https://www.jaegertracing.io/docs/2.23/storage/). It has no sign-in, so its page opens only from this computer, and it shares a network only with the relay and the next three. If another program uses its port, put `HELPDESKLY_TRACES_PORT=16687` before the command.
+- **`prometheus`** keeps the [metrics](#metrics-and-alerts) for 15 days, in a volume of its own, and checks the alerts. It has no sign-in either, so its page opens only from this computer. Its port changes with `HELPDESKLY_METRICS_PORT`.
+- **`alertmanager`** writes the emails to the team.
+- **`mailbox`** is [Mailpit](https://mailpit.axllent.org/), which takes those emails and shows them, and sends them to nobody. Its port changes with `HELPDESKLY_MAIL_PORT`.
 - **`checkout`** pays for the test orders and ends. It stands for the shop's checkout, another program with a key of its own, so it calls Stripe directly, and only it gets that key. Claude does not run in it.
 
 To change a key, for example because it may have leaked, [rotate it](https://docs.stripe.com/keys#rolling-keys) in Stripe's Dashboard or create another one in the Claude Console, paste the new one in `.env` and run `docker compose up --detach gateway`. Nothing else has the keys. In Stripe the old one can go on working for up to 7 days, which gives time to change it without a cut.
 
-To stop them all, run `docker compose --profile web down`. Adding `--volumes` also deletes the sandbox's database.
+To stop them all, run `docker compose --profile web down`. Adding `--volumes` also deletes the sandbox's database and its metrics.
 
 What the sandbox does not do:
 

@@ -903,3 +903,30 @@ def test_nothing_is_traced_until_someone_says_where_to_send_it(fake_api):
     with open_tracer() as tracer, tracer.start_as_current_span("reply") as span:
         assert not span.is_recording()
         assert claude_code_environment() == {}
+
+
+def test_a_customer_without_a_reply_is_counted(fake_api, numbers, shop, browser):
+    fake_api.reply(
+        reply(ANSWER), FakeError(401, "authentication_error", "invalid x-api-key")
+    )
+    chat(browser, QUESTION, FOLLOW_UP)
+    shop.stop()
+
+    assert numbers.metrics["helpdeskly.replies", "answered"] == 1
+    assert numbers.metrics["helpdeskly.replies", "failed"] == 1
+
+
+def test_a_tool_that_fails_is_counted_although_the_customer_gets_a_reply(
+    fake_api, numbers, shop, browser
+):
+    # The test orders have no payment until the checkout runs.
+    fake_api.reply(
+        tool_call(refund_order_call("toolu_01A", 1045)),
+        reply("A person from the team will check it."),
+    )
+
+    chat(browser, REFUND_REQUEST)
+    shop.stop()
+
+    assert numbers.metrics["helpdeskly.replies", "answered"] == 1
+    assert numbers.metrics["helpdeskly.tool.failures", "refund_order"] == 1

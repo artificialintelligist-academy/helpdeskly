@@ -1,7 +1,7 @@
 # Helpdeskly in a sandbox: it cannot see this computer's disk, it can only talk
 # to Anthropic and Stripe, through the gateway, and it never gets their keys. Its
-# chat page can only be opened through the entrance, and its traces leave through
-# the relay.
+# chat page can only be opened through the entrance, and its traces and its
+# metrics leave through the relay.
 name: helpdeskly
 
 services:
@@ -65,6 +65,8 @@ services:
       <<: *sandboxed
       # Where each reply goes, step by step: the relay passes it to Jaeger.
       OTEL_EXPORTER_OTLP_ENDPOINT: http://relay:4318
+      # How the page is doing, in numbers: the relay passes them to Prometheus.
+      OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: http://relay:4318/v1/metrics
     # Docker starts it again when it falls, and it answers what was waiting.
     restart: unless-stopped
     healthcheck:
@@ -87,19 +89,25 @@ services:
     depends_on:
       web:
         condition: service_healthy
-      # The page works without traces, so nobody waits until these are ready.
+      # The page works without them, so nobody waits until these are ready.
       relay:
         condition: service_started
       jaeger:
+        condition: service_started
+      prometheus:
+        condition: service_started
+      alertmanager:
+        condition: service_started
+      mailbox:
         condition: service_started
     healthcheck:
       test: ["CMD", "nc", "-z", "127.0.0.1", "8000"]
       interval: 2s
       retries: 15
 
-  # Passes the traces from the sandbox to Jaeger. The gateway could do it, but
-  # then Jaeger could also ask it for a refund, because it adds the keys to
-  # whatever reaches it.
+  # Passes the traces from the sandbox to Jaeger, and the metrics to Prometheus.
+  # The gateway could do it, but then they could also ask it for a refund,
+  # because it adds the keys to whatever reaches it.
   relay:
     <<: *nginx
     profiles: [web]
@@ -107,7 +115,7 @@ services:
     environment: {}
     volumes:
       - ./sandbox/relay.conf:/etc/nginx/templates/default.conf.template:ro
-    networks: [inside, traces]
+    networks: [inside, monitoring]
     healthcheck:
       test: ["CMD", "nc", "-z", "127.0.0.1", "4318"]
       interval: 2s
@@ -121,7 +129,7 @@ services:
     profiles: [web]
     # Past this many traces it forgets the oldest, so they fit in its memory.
     command: [--set=extensions.jaeger_storage.backends.some_storage.memory.max_traces=2000]
-    networks: [traces]
+    networks: [monitoring]
     restart: unless-stopped
     ports:
       - "127.0.0.1:${HELPDESKLY_TRACES_PORT:-16686}:16686"
@@ -129,6 +137,66 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     mem_limit: 512m
+
+  # Keeps the metrics and checks the alerts. Like Jaeger, it asks nobody who
+  # they are, so its page opens only from this computer.
+  prometheus:
+    image: prom/prometheus:v3.17.0@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
+    profiles: [web]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      # Take the metrics that Helpdeskly sends, with OpenTelemetry.
+      - --web.enable-otlp-receiver
+    volumes:
+      - ./sandbox/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./sandbox/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - metrics:/prometheus
+    networks: [monitoring]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${HELPDESKLY_METRICS_PORT:-9090}:9090"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+
+  # Writes to the team when an alert goes off.
+  alertmanager:
+    image: prom/alertmanager:v0.35.1@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36
+    profiles: [web]
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      # There is only one, so it looks for no others.
+      - --cluster.listen-address=
+    volumes:
+      - ./sandbox/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+    networks: [monitoring]
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /alertmanager:mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+
+  # A mailbox to try the alerts: it takes every email, shows it in a page and
+  # sends it to nobody. A real shop has its own mail server instead.
+  mailbox:
+    image: axllent/mailpit:v1.35.1@sha256:1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721
+    profiles: [web]
+    user: "10001"
+    networks: [monitoring]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${HELPDESKLY_MAIL_PORT:-8025}:8025"
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
 
   # The shop's checkout, a program of its own with its own key. Claude does
   # not run in it, so it calls Stripe directly.
@@ -146,8 +214,9 @@ networks:
   inside:
     internal: true
   outside:
-  # Only the relay and Jaeger are in it.
-  traces:
+  # Only the relay and what it passes the traces and the metrics to are in it.
+  monitoring:
 
 volumes:
   data:
+  metrics:

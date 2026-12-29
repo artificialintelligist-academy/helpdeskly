@@ -206,6 +206,12 @@ TOO_MANY_OPEN_HANDOFFS = (
 
 # Finds an order by its number and the email used to place it.
 type FindOrder = Callable[[sqlite3.Connection, int, str], Order | None]
+# Gets the name of a tool that failed, to count it.
+type ToolFailed = Callable[[str], None]
+
+
+def count_nothing(name: str) -> None:
+    """Leave the failure only in the log."""
 
 
 @dataclass(frozen=True)
@@ -215,13 +221,15 @@ class Shop:
     Every tool finds its order with look_up. Unless told otherwise, whoever
     asks is a customer, so the limit of failed lookups applies. conversation
     is the id of the customer's conversation, for what is handed off from it.
-    The team's assistants have none, and hand nothing off.
+    The team's assistants have none, and hand nothing off. When a tool fails,
+    tool_failed gets its name.
     """
 
     conn: sqlite3.Connection
     payments: Payments
     conversation: str | None = None
     look_up: FindOrder = find_customer_order
+    tool_failed: ToolFailed = count_nothing
 
 
 def find_order(shop: Shop, order_number: int, email: str) -> str:
@@ -559,6 +567,7 @@ async def answer_tool_call(
         return tool_error(TOO_MANY_OPEN_HANDOFFS)
     except Exception:
         logger.exception("Tool %s failed", shop_tool.name)
+        shop.tool_failed(shop_tool.name)
         return tool_error(tool_failed_message(shop_tool.name))
     return {"content": [{"type": "text", "text": content}]}
 

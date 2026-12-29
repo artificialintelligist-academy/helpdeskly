@@ -1,9 +1,12 @@
-"""A fake place to send traces to, on this computer, which keeps what it gets."""
+"""A fake place to send traces and metrics to, on this computer, which keeps them."""
 
 import gzip
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from opentelemetry.proto.collector.metrics.v1.metrics_service_pb2 import (
+    ExportMetricsServiceRequest,
+)
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import (
     ExportTraceServiceRequest,
 )
@@ -15,6 +18,7 @@ class FakeCollector:
 
     def __init__(self) -> None:
         self.received: list[bytes] = []
+        self.metrics_received: list[bytes] = []
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self._thread = threading.Thread(
             target=self._server.serve_forever, kwargs={"poll_interval": 0.05}
@@ -37,6 +41,22 @@ class FakeCollector:
         ]
         return sorted(spans, key=lambda span: span.start_time_unix_nano)
 
+    @property
+    def metrics(self) -> dict[tuple[str, ...], int]:
+        """The last value of each metric, by its name and its labels."""
+        return {
+            (metric.name, *(label.value.string_value for label in point.attributes)): (
+                point.as_int
+            )
+            for body in self.metrics_received
+            for resource in ExportMetricsServiceRequest.FromString(
+                body
+            ).resource_metrics
+            for scope in resource.scope_metrics
+            for metric in scope.metrics
+            for point in (*metric.sum.data_points, *metric.gauge.data_points)
+        }
+
     def start(self) -> None:
         self._thread.start()
 
@@ -58,6 +78,8 @@ class FakeCollector:
                     body = gzip.decompress(body)
                 if self.path == "/v1/traces":
                     collector.received.append(body)
+                elif self.path == "/v1/metrics":
+                    collector.metrics_received.append(body)
                 self.send_response(200)
                 self.send_header("content-type", "application/x-protobuf")
                 self.send_header("content-length", "0")

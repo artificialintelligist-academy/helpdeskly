@@ -23,7 +23,8 @@ KEYS = {
     "STRIPE_CHECKOUT_KEY": "made-up-checkout-key",
 }
 # Docker picks free ports for the pages, so they never clash with the shop's.
-SETTINGS = {**KEYS, "HELPDESKLY_WEB_PORT": "0", "HELPDESKLY_TRACES_PORT": "0"}
+PORTS = ("WEB", "TRACES", "METRICS", "MAIL")
+SETTINGS = {**KEYS, **{f"HELPDESKLY_{page}_PORT": "0" for page in PORTS}}
 CALL = """
 import sys, urllib.error, urllib.request
 method, url = sys.argv[1:]
@@ -228,22 +229,67 @@ with open_tracer() as tracer, tracer.start_as_current_span("reply"):
 
     assert in_sandbox(CALL, "GET", "http://relay:4318/v1/traces") == "403"
     assert in_sandbox(CALL, "GET", "http://relay:4318/api/v3/services") == "403"
+    assert in_sandbox(CALL, "GET", "http://relay:4318/v1/metrics") == "403"
+
+
+def test_the_alerts_go_off_when_they_must_and_only_then():
+    result = compose(
+        *("run", "--rm", "-T", "--no-deps", "--entrypoint", "promtool"),
+        # Its disk is read-only, except where it keeps the metrics.
+        *("--env", "TMPDIR=/prometheus"),
+        *("--volume", f"{ROOT}/sandbox/alerts_test.yml:/etc/prometheus/test.yml:ro"),
+        *("prometheus", "test", "rules", "/etc/prometheus/test.yml"),
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_the_team_gets_an_email_when_customers_are_left_without_a_reply():
+    result = compose("up", "--detach", "--wait", "entrance")
+    assert result.returncode == 0, result.stderr
+    page = compose("port", "entrance", "8000").stdout.strip()
+    mailbox = compose("port", "mailbox", "8025").stdout.strip()
+    assert mailbox.startswith("127.0.0.1:")
+    assert compose("port", "prometheus", "9090").stdout.startswith("127.0.0.1:")
+
+    # Anthropic refuses the made-up key, so this customer gets no reply.
+    message = urllib.request.Request(
+        f"http://{page}/api/messages",
+        data=json.dumps({"text": "Do you ship to Portugal?"}).encode(),
+        headers={"Content-Type": "application/json"},
+    )
+    assert urllib.request.urlopen(message, timeout=20).status == 202
+
+    # The API is tried for half a minute, and the team is told a minute later.
+    deadline = time.monotonic() + 180
+    while True:
+        try:
+            url = f"http://{mailbox}/view/latest.txt"
+            with urllib.request.urlopen(url, timeout=5) as email:
+                text = email.read().decode()
+            break
+        except urllib.error.HTTPError:
+            assert time.monotonic() < deadline, "The team got no email"
+            time.sleep(1)
+
+    assert "100% of the replies of the last 15 minutes failed" in text
+    assert "Portugal" not in text
 
 
 def test_what_shares_a_network_with_jaeger_cannot_use_the_keys():
     result = compose("up", "--detach", "--wait", "entrance")
     assert result.returncode == 0, result.stderr
 
-    def call_from_the_traces_network(url):
-        network = f"{COMPOSE[-1]}_traces"
+    def call_from_the_monitoring_network(url):
+        network = f"{COMPOSE[-1]}_monitoring"
         container = ["docker", "run", "--rm", "--network", network]
         program = ["--entrypoint", "python", "helpdeskly", "-c", CALL, "GET", url]
         return subprocess.run(
             [*container, *program], capture_output=True, text=True
         ).stdout.strip()
 
-    assert call_from_the_traces_network("http://relay:4318") == "403"
+    assert call_from_the_monitoring_network("http://relay:4318") == "403"
     for port in (8080, 8081):
-        answer = call_from_the_traces_network(f"http://gateway:{port}/v1/models")
+        answer = call_from_the_monitoring_network(f"http://gateway:{port}/v1/models")
         # Each system says in its own words that it cannot find the gateway.
         assert answer.startswith("<urlopen error")
