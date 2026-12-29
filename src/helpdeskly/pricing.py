@@ -48,6 +48,14 @@ PRICES = {
         cache_read=Decimal("0.10"),
         output=Decimal("10"),
     ),
+    # Not chosen for any job: it answers what claude-sonnet-5-5 declines.
+    "claude-sonnet-5": Prices(
+        input=Decimal("2"),
+        cache_write_5m=Decimal("2.50"),
+        cache_write_1h=Decimal("4"),
+        cache_read=Decimal("0.20"),
+        output=Decimal("10"),
+    ),
     "claude-haiku-5-5": Prices(
         input=Decimal("0.10"),
         cache_write_5m=Decimal("0.125"),

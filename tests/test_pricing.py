@@ -29,6 +29,7 @@ def test_these_models_have_prices():
     assert sorted(PRICES) == [
         "claude-haiku-5-5",
         "claude-opus-5-5",
+        "claude-sonnet-5",
         "claude-sonnet-5-5",
         "claude-sonnet-5-6",
     ]
@@ -128,9 +129,9 @@ def test_a_conversation_is_priced_by_model_and_kind_of_token():
 
 
 def test_a_conversation_names_a_model_without_a_price():
-    cost = cost_of_models({"claude-sonnet-5": model_usage(1_000, 100)})
+    cost = cost_of_models({"claude-opus-4-8": model_usage(1_000, 100)})
 
-    assert cost == Cost(Decimal(0), frozenset({"claude-sonnet-5"}))
+    assert cost == Cost(Decimal(0), frozenset({"claude-opus-4-8"}))
 
 
 def test_a_cost_is_charged_to_the_open_bill_and_only_then():

@@ -43,6 +43,7 @@ from helpdeskly.client import MAX_RETRIES, make_client
 from helpdeskly.guards import too_many_emails_message
 from helpdeskly.metrics import open_metrics
 from helpdeskly.policy import returns_policy_document
+from helpdeskly.pricing import PRICES
 from helpdeskly.seed import MARCO_ADDRESS
 from helpdeskly.tracing import ENDPOINT_VARIABLE, claude_code_environment, open_tracer
 from helpdeskly.unanswered import MAX_ATTEMPTS, unanswered_messages
@@ -585,6 +586,16 @@ def test_a_refund_whose_reply_was_cut_by_a_restart_is_answered_and_made_once(
     ]
 
 
+def stop_claude_code(stop):
+    # The newest one: another that an earlier test stopped may still be listed.
+    newest = subprocess.run(
+        ["pgrep", "-n", "-P", str(os.getpid()), "claude"],
+        capture_output=True,
+        text=True,
+    ).stdout
+    os.kill(int(newest), stop)
+
+
 @pytest.mark.parametrize("stop", [signal.SIGINT, signal.SIGKILL])
 def test_a_reply_is_written_again_when_claude_code_is_stopped(fake_api, browser, stop):
     fake_api.hold_from = 1
@@ -594,13 +605,7 @@ def test_a_reply_is_written_again_when_claude_code_is_stopped(fake_api, browser,
 
     fake_api.hold_from = None
     fake_api.reply(reply(ANSWER))
-    # The newest one: another that an earlier test stopped may still be listed.
-    newest = subprocess.run(
-        ["pgrep", "-n", "-P", str(os.getpid()), "claude"],
-        capture_output=True,
-        text=True,
-    ).stdout
-    os.kill(int(newest), stop)
+    stop_claude_code(stop)
     fake_api.ready.set()
 
     assert answered(browser) == [(QUESTION, ANSWER)]
@@ -991,6 +996,23 @@ def test_each_message_is_saved_with_only_its_own_cost_and_wait(
     assert numbers.metrics["helpdeskly.replies.slow",] == 2
 
 
+def test_what_claude_code_spent_before_it_fell_is_counted(fake_api, shop, browser):
+    fake_api.hold_from = 2
+    fake_api.reply(tool_call(find_order_call("toolu_01A", 1042)), reply("Never read."))
+    send(browser)
+    wait_for_requests(fake_api, 2)
+
+    fake_api.hold_from = None
+    fake_api.reply(reply(ANSWER))
+    stop_claude_code(signal.SIGKILL)
+    fake_api.ready.set()
+    answered(browser)
+    shop.stop()
+
+    # The response before the fall and the one that answered, 640 each.
+    assert [row[0] for row in measures()] == [1280]
+
+
 def test_the_wait_leaves_out_what_the_customer_takes_to_confirm(
     fake_api, shop, browser, monkeypatch
 ):
@@ -1025,8 +1047,10 @@ def test_a_reply_is_not_lost_when_its_measures_cannot_be_saved(
 
 
 def test_a_reply_of_a_model_without_a_price_is_said_in_the_log(
-    fake_api, shop, browser, caplog
+    fake_api, shop, browser, caplog, monkeypatch
 ):
+    # The model that answers what the first one declines, as if it were new.
+    monkeypatch.delitem(PRICES, "claude-sonnet-5")
     refusal = claude_response(
         [],
         stop_reason="refusal",

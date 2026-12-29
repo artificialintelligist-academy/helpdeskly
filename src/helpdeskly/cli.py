@@ -443,8 +443,11 @@ def costs(hours: int | None) -> int:
         f"Conversations of the last {period}: "
         f"{len(measured.conversations)}, {dollars(measured.cost)} in total"
     )
-    if measured.conversations:
-        cost = spread_of([float(each.cost) for each in measured.conversations])
+    # When the API fails, a conversation can cost nothing. Many of those would
+    # hide what a normal one costs.
+    paid = [float(each.cost) for each in measured.conversations if each.cost]
+    if paid:
+        cost = spread_of(paid)
         print(
             f"Cost of a conversation: {dollars(Decimal(cost.typical))}, "
             f"and 1 in 10 is over {dollars(Decimal(cost.high))}"

@@ -133,6 +133,17 @@ def test_costs_can_look_at_the_last_hours_only(conn, capsys):
     )
 
 
+def test_conversations_that_cost_nothing_do_not_hide_the_normal_cost(conn, capsys):
+    measured(conn, "one", "0.0200", 2.0, 3.0)
+    for name in ("two", "three"):
+        measured(conn, name, "0", None, 36.0, reply=None)
+
+    assert main(["costs"]) == 0
+    output = capsys.readouterr().out
+    assert "last 30 days: 3, $0.0200 in total" in output
+    assert "Cost of a conversation: $0.0200, and 1 in 10 is over $0.0200" in output
+
+
 def test_costs_before_any_conversation(capsys):
     assert main(["costs"]) == 0
     assert capsys.readouterr().out == (

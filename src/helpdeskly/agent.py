@@ -52,7 +52,7 @@ from helpdeskly.payments import (
     Payments,
 )
 from helpdeskly.policy import returns_policy_document
-from helpdeskly.pricing import charge, cost_of_models
+from helpdeskly.pricing import charge, cost_of, cost_of_models
 from helpdeskly.tools import (
     ALLOWED_TOOLS,
     CHANGE_ADDRESS_TOOL,
@@ -455,10 +455,17 @@ class Conversation:
         started = time.perf_counter()
         await self._client.query(customer_message(content))
         turn = Turn()
-        async for message in self._client.receive_response():
-            turn.add(message)
-            if isinstance(message, StreamEvent):
-                watch(message.event)
+        try:
+            async for message in self._client.receive_response():
+                turn.add(message)
+                if isinstance(message, StreamEvent):
+                    watch(message.event)
+        finally:
+            # Claude Code adds up the cost at the end. When it falls before,
+            # the responses that came are charged one by one.
+            if turn.result is None:
+                for response in turn.responses:
+                    charge(REPLY_REQUEST, cost_of(response))
         result = turn.result
         if result is None:
             raise AgentStopped("Claude Code stopped without saying how the turn ended.")

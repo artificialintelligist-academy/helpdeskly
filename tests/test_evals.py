@@ -26,6 +26,7 @@ from evals import golden_set
 from evals.golden_set import load_cases
 from evals.harness import main
 from evals.jsonl import InvalidEvalFile
+from helpdeskly.pricing import PRICES
 
 SHIPPED = "Your order 1042 is on its way with Northline Express."
 RETURN_OPEN = "Yes, you can return order 1043 until 24 December 2026."
@@ -630,7 +631,11 @@ def test_only_a_model_with_a_price_can_be_compared(api_key, capsys):
     assert "invalid choice: 'claude-opus-4-8'" in capsys.readouterr().err
 
 
-def test_a_model_without_a_price_is_named_below_the_cost(fake_api, capsys):
+def test_a_model_without_a_price_is_named_below_the_cost(
+    fake_api, capsys, monkeypatch
+):
+    # The model that answers what the first one declines, as if it were new.
+    monkeypatch.delitem(PRICES, "claude-sonnet-5")
     refusal = claude_response(
         [],
         stop_reason="refusal",
