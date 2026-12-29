@@ -62,7 +62,9 @@ from helpdeskly.tools import (
     TOOL_PREFIX,
     AddressChange,
     Shop,
+    ToolFailed,
     address_change,
+    count_nothing,
     shop_server,
     tool_name,
 )
@@ -274,6 +276,7 @@ def agent_options(
     store: SessionStore | None = None,
     resume: bool = False,
     max_retries: int = MAX_RETRIES,
+    tool_failed: ToolFailed = count_nothing,
 ) -> ClaudeAgentOptions:
     """How the Agent SDK must run Claude to answer the shop's customers.
 
@@ -293,12 +296,13 @@ def agent_options(
     that has this id. Without it, a new conversation gets the id, a UUID. A
     request the API fails to answer is sent again up to max_retries times.
     While a reply is being traced, Claude Code adds its own steps to the trace.
+    When a shop tool fails, tool_failed gets its name.
     """
     workdir = storage.folder_of(conn) / WORK_FOLDER
     config = folder / "claude"
     workdir.mkdir(exist_ok=True)
     config.mkdir()
-    shop = Shop(conn, payments, conversation_id)
+    shop = Shop(conn, payments, conversation_id, tool_failed=tool_failed)
     return ClaudeAgentOptions(
         model=model,
         effort=effort,
@@ -352,7 +356,8 @@ class Conversation:
     the id of its conversation.
 
     max_retries says how many times a request the API fails to answer is sent
-    again, waiting longer each time.
+    again, waiting longer each time. tool_failed gets the name of each shop
+    tool that fails.
     """
 
     def __init__(
@@ -367,6 +372,7 @@ class Conversation:
         resume: str | None = None,
         new_id: str | None = None,
         max_retries: int = MAX_RETRIES,
+        tool_failed: ToolFailed = count_nothing,
     ) -> None:
         self.model = model
         self._conn = conn
@@ -388,6 +394,7 @@ class Conversation:
                 store,
                 resume=resume is not None,
                 max_retries=max_retries,
+                tool_failed=tool_failed,
             )
         )
 

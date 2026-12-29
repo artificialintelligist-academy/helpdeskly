@@ -2,7 +2,10 @@ import os
 
 import pytest
 from fake_api import FakeApi
+from fake_collector import FakeCollector
 from fake_stripe import STRIPE_TEST_KEY
+
+from helpdeskly.metrics import METRICS_ENDPOINT_VARIABLE
 
 TEST_KEY = "sk-ant-a••••••••••••••••••••••"
 # Claude Code sends the key in a header, which takes only ASCII characters.
@@ -76,3 +79,17 @@ def fake_api(tmp_path, monkeypatch):
     api.start()
     yield api
     api.stop()
+
+
+@pytest.fixture
+def numbers(monkeypatch):
+    """Send the metrics to a fake collector. The last ones leave when the page stops.
+
+    A test that also needs fake_api asks for it first, because it takes away
+    the variables that say where the metrics go.
+    """
+    collector = FakeCollector()
+    monkeypatch.setenv(METRICS_ENDPOINT_VARIABLE, f"{collector.url}/v1/metrics")
+    collector.start()
+    yield collector
+    collector.stop()

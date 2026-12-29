@@ -1,0 +1,30 @@
+# Alertmanager writes to the team when an alert goes off, once and not at each
+# check, again every 4 hours while it lasts, and when it is no longer seen.
+# That last email does not say that it is solved, because an alert also ends
+# when the page stops or when nobody writes.
+global:
+  # A mailbox to try it, in this computer. A real shop puts its own mail server
+  # here, with smtp_auth_username, smtp_auth_password_file and without the last
+  # line, so the emails travel encrypted.
+  smtp_smarthost: mailbox:1025
+  smtp_from: helpdeskly@tostadero-norte.example
+  smtp_require_tls: false
+
+route:
+  receiver: team
+  group_by: [alertname]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+
+receivers:
+  - name: team
+    email_configs:
+      - to: team@tostadero-norte.example
+        send_resolved: true
+        headers:
+          Subject: '{{ if eq .Status "resolved" }}No longer seen: {{ end }}{{ .CommonAnnotations.summary }}'
+        html: ""
+        text: |
+          {{ if eq .Status "resolved" }}It may still be there if the page is down or nobody has written since. The last we knew: {{ end }}{{ range .Alerts }}{{ .Annotations.description }}
+          {{ end }}

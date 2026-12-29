@@ -17,8 +17,10 @@ from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
 # The standard variable that says where the spans go. Without it, none is made.
 ENDPOINT_VARIABLE = "OTEL_EXPORTER_OTLP_ENDPOINT"
-# When the server stops, it waits this long for its last spans to leave.
+# When the server stops, it waits this long for its last spans and metrics to leave.
 EXPORT_TIMEOUT_SECONDS = 2
+# Who the spans and the metrics come from.
+HELPDESKLY = Resource.create({SERVICE_NAME: "helpdeskly"})
 # Claude Code makes a span of each request to Claude and of each tool, but only
 # when it is told to. It leaves out what the customer and Claude write and what
 # the tools get, which are the customers' personal data, unless other variables
@@ -43,7 +45,7 @@ def open_tracer() -> Iterator[trace.Tracer]:
     if not os.environ.get(ENDPOINT_VARIABLE):
         yield trace.NoOpTracer()
         return
-    provider = TracerProvider(resource=Resource.create({SERVICE_NAME: "helpdeskly"}))
+    provider = TracerProvider(resource=HELPDESKLY)
     provider.add_span_processor(
         BatchSpanProcessor(OTLPSpanExporter(timeout=EXPORT_TIMEOUT_SECONDS))
     )
