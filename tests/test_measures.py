@@ -112,6 +112,27 @@ def test_costs_says_what_is_normal_and_which_ones_are_the_worst(conn, capsys):
     )
 
 
+def test_costs_can_look_at_the_last_hours_only(conn, capsys):
+    measured(conn, "one", "0.0400", 9.0, 12.0)
+    with conn:
+        conn.execute("UPDATE web_messages SET stored_at = datetime('now', '-2 hours')")
+    measured(conn, "one", "0.0100", 2.0, 3.0)
+
+    assert main(["costs", "--hours", "1"]) == 0
+    assert capsys.readouterr().out == (
+        "Conversations of the last hour: 1, $0.0100 in total\n"
+        "Cost of a conversation: $0.0100, and 1 in 10 is over $0.0100\n"
+        "First text of a reply: 2.0 s, and 1 in 10 is over 2.0 s\n"
+        "Whole reply: 3.0 s, and 1 in 10 is over 3.0 s\n"
+        "\n"
+        "The most expensive conversations:\n"
+        "  $0.0100, messages: 1, one\n"
+        "\n"
+        "The slowest replies:\n"
+        "  first text 2.0 s, whole 3.0 s, one\n"
+    )
+
+
 def test_costs_before_any_conversation(capsys):
     assert main(["costs"]) == 0
     assert capsys.readouterr().out == (
@@ -127,4 +148,4 @@ def test_the_measures_are_forgotten_with_the_conversation(conn):
     forget_old_conversations(conn)
 
     assert conn.execute("SELECT COUNT(*) FROM reply_measures").fetchone()[0] == 0
-    assert report(conn).conversations == []
+    assert report(conn, 24 * 365).conversations == []

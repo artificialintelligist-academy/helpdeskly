@@ -426,16 +426,21 @@ def handoffs(answered: int | None) -> int:
     return 0
 
 
-def costs() -> int:
+def costs(hours: int | None) -> int:
     """Say what the conversations of the chat page cost and how long customers waited.
 
-    Each conversation has the same id as in its traces, so the worst ones can
-    be opened there to see why.
+    It counts the messages of the last hours, or every one the shop keeps when
+    no hours are given. Each conversation has the same id as in its traces, so
+    the worst ones can be opened there to see why.
     """
+    if hours is None:
+        hours, period = KEEP_CONVERSATIONS_DAYS * 24, f"{KEEP_CONVERSATIONS_DAYS} days"
+    else:
+        period = "hour" if hours == 1 else f"{hours} hours"
     with closing(storage.connect()) as conn:
-        measured = report(conn)
+        measured = report(conn, hours)
     print(
-        f"Conversations of the last {KEEP_CONVERSATIONS_DAYS} days: "
+        f"Conversations of the last {period}: "
         f"{len(measured.conversations)}, {dollars(measured.cost)} in total"
     )
     if measured.conversations:
@@ -559,8 +564,17 @@ def main(
         metavar="ID",
         help="take this one off the list, once the customer has their answer",
     )
-    commands.add_parser(
+    costs_command = commands.add_parser(
         "costs", help="say what conversations cost and how long customers wait"
+    )
+    costs_command.add_argument(
+        "--hours",
+        type=int,
+        metavar="N",
+        help=(
+            "count only the messages of the last N hours "
+            f"(default: {KEEP_CONVERSATIONS_DAYS} days)"
+        ),
     )
     commands.add_parser(
         "mcp", help="serve the shop's lookups to another assistant over MCP"
@@ -582,7 +596,7 @@ def main(
     if args.command == "handoffs":
         return handoffs(args.answered)
     if args.command == "costs":
-        return costs()
+        return costs(args.hours)
     if args.command == "mcp":
         return mcp()
     return doctor()

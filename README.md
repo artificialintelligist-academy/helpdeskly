@@ -276,12 +276,12 @@ First text of a reply: 2.5 s, and 1 in 10 is over 7.2 s
 Whole reply: 3.5 s, and 1 in 10 is over 9.6 s
 ```
 
-Below, it names the three most expensive conversations and the three slowest replies, with the id that their [traces](#traces) have, to look there for the reason. These numbers are from the tests and not from real customers.
+Below, it names the three most expensive conversations and the three slowest replies, with the id that their [traces](#traces) have, to look there for the reason. These numbers are from the tests and not from real customers. `helpdeskly costs --hours 1` counts only the messages of the last hour, which is what [the email about spending](#metrics-and-alerts) is about.
 
 - **There is no average.** One customer who waits a minute gets lost among a hundred who wait two seconds. The first number of each line is the middle one: half of the customers had less. The second is for the unlucky ones.
 - **The first text matters most**, because the customer stops staring at an empty bubble and starts to read. What Claude writes before it uses a tool does not count: the page takes it away.
 - **The wait is the one the customer lives.** It starts when they send the message, so it includes the time in line, and the time before a restart if the server stopped. It leaves out what they take to confirm a change of address, which is not the shop's fault.
-- **A reply that failed counts too**, because its requests were paid for. It has a cost and no first text.
+- **A reply that failed counts too**, because its requests were paid for. It has a cost and no first text. But when the server stops while Claude writes, what was already spent on that reply is lost: only the one written after the restart counts.
 - **The cost comes from the tokens**, with [the prices the evals use](#what-it-costs). Anthropic's bill is still the one that counts.
 - **The ticket is not in it.** It is written an hour later, with another model, and costs a small part of a reply. The [metrics](#metrics-and-alerts) do count it.
 
@@ -296,10 +296,10 @@ These are the numbers, which [`metrics.py`](src/helpdeskly/metrics.py) sends eve
 | Metric | What it tells |
 | --- | --- |
 | `helpdeskly.replies` | the messages that were answered, and the ones left without a reply |
+| `helpdeskly.replies.slow` | the replies that took over 10 seconds to show their first text |
 | `helpdeskly.tool.failures` | the calls to each tool that failed |
 | `helpdeskly.messages.longest_wait` | how long the oldest message without a reply has waited, in seconds |
 | `helpdeskly.handoffs.open` | the questions that wait for a person of the team |
-| `helpdeskly.reply.first_text` | how many replies took up to 1, 2, 3, 4, 5, 7, 10, 15, 30, 60 and 120 seconds to show their first text |
 | `helpdeskly.cost.dollars` | the dollars spent, on replies and on tickets |
 
 And these are the alerts, in [`sandbox/alerts.yml`](sandbox/alerts.yml):

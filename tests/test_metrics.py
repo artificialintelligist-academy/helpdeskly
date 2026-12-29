@@ -20,6 +20,7 @@ NOTHING_HAPPENED = {
     ("helpdeskly.cost.dollars", "Ticket"): 0,
     ("helpdeskly.replies", "answered"): 0,
     ("helpdeskly.replies", "failed"): 0,
+    ("helpdeskly.replies.slow",): 0,
     ("helpdeskly.tool.failures", "find_order"): 0,
     ("helpdeskly.tool.failures", "track_shipment"): 0,
     ("helpdeskly.tool.failures", "check_return"): 0,
@@ -57,7 +58,7 @@ def test_the_metrics_count_replies_and_tools_that_fail(numbers, conn):
     }
 
 
-def test_the_metrics_add_up_the_cost_and_the_waits(numbers, conn):
+def test_the_metrics_add_up_the_cost_and_the_slow_replies(numbers, conn):
     with open_metrics() as metrics:
         for seconds in (2.5, 40):
             metrics.first_text_after(seconds)
@@ -68,7 +69,7 @@ def test_the_metrics_add_up_the_cost_and_the_waits(numbers, conn):
         **NOTHING_HAPPENED,
         ("helpdeskly.cost.dollars", "Reply"): 0.75,
         ("helpdeskly.cost.dollars", "Ticket"): 0.125,
-        ("helpdeskly.reply.first_text",): 2,
+        ("helpdeskly.replies.slow",): 1,
     }
 
 
@@ -116,14 +117,14 @@ def test_nothing_is_sent_until_someone_says_where(conn, monkeypatch):
 
 
 def test_each_metric_has_an_alert_that_watches_it(numbers, conn):
-    with open_metrics() as metrics:
-        metrics.first_text_after(1)
+    with open_metrics():
+        pass
 
     # Prometheus names them in its own way: the unit and the kind go at the end.
     ends = {
         "longest_wait": "_seconds",
-        "first_text": "_seconds",
         "replies": "_total",
+        "slow": "_total",
         "failures": "_total",
         "dollars": "_total",
     }
@@ -131,5 +132,4 @@ def test_each_metric_has_an_alert_that_watches_it(numbers, conn):
         name.replace(".", "_") + ends.get(name.split(".")[-1], "")
         for name, *_ in numbers.metrics
     }
-    watched = re.findall(r"helpdeskly_\w+?(?=_bucket|_count|\b)", ALERTS.read_text())
-    assert set(watched) == names
+    assert set(re.findall(r"helpdeskly_\w+", ALERTS.read_text())) == names

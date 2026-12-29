@@ -967,8 +967,9 @@ def measures():
 
 
 def test_each_message_is_saved_with_only_its_own_cost_and_wait(
-    fake_api, numbers, shop, browser
+    fake_api, numbers, shop, browser, monkeypatch
 ):
+    monkeypatch.setattr("helpdeskly.metrics.SLOW_SECONDS", 0)
     unfinished = claude_response([], stop_reason="refusal")
     fake_api.reply(
         tool_call(find_order_call("toolu_01A", 1042)),
@@ -987,7 +988,7 @@ def test_each_message_is_saved_with_only_its_own_cost_and_wait(
         assert 0 < first_text <= total
     assert failed[1] is None
     assert numbers.metrics["helpdeskly.cost.dollars", "Reply"] == pytest.approx(0.0032)
-    assert numbers.metrics["helpdeskly.reply.first_text",] == 2
+    assert numbers.metrics["helpdeskly.replies.slow",] == 2
 
 
 def test_the_wait_leaves_out_what_the_customer_takes_to_confirm(

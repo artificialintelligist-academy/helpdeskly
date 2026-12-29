@@ -83,10 +83,10 @@ tests:
   - name: Two of three replies take long to start, and later one of three
     interval: 15s
     input_series:
-      - series: helpdeskly_reply_first_text_seconds_bucket{le="10"}
-        values: 0x20 1x20 3x120
-      - series: helpdeskly_reply_first_text_seconds_count
-        values: 0x20 3x20 5x120
+      - series: helpdeskly_replies_slow_total
+        values: 0x20 2x140
+      - series: helpdeskly_replies_total{outcome="answered"}
+        values: 0x20 3x20 6x120
     alert_rule_test:
       - eval_time: 5m
         alertname: RepliesAreSlow
@@ -118,7 +118,7 @@ tests:
               summary: Claude is costing more than usual
               description: >-
                 3.00 dollars in the last hour. `docker compose run --rm
-                helpdeskly costs` says in which conversations.
+                helpdeskly costs --hours 1` says in which conversations.
       - eval_time: 90m
         alertname: SpendingTooFast
 

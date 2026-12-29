@@ -25,9 +25,8 @@ from helpdeskly.tracing import EXPORT_TIMEOUT_SECONDS, HELPDESKLY
 # The standard variable that says where the metrics go. Without it, none is sent.
 METRICS_ENDPOINT_VARIABLE = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"
 EXPORT_EVERY_SECONDS = 15
-# The first text of a reply is counted by how long it took, in these groups of
-# seconds. The alert about slow replies needs one that ends at 10.
-FIRST_TEXT_GROUPS = (1, 2, 3, 4, 5, 7, 10, 15, 30, 60, 120)
+# The first text of a reply comes in 2 or 3 seconds, so this long is a bad sign.
+SLOW_SECONDS = 10
 
 
 class Metrics:
@@ -51,12 +50,11 @@ class Metrics:
             "helpdeskly.cost.dollars",
             description="What the requests to Claude cost, in US dollars.",
         )
-        self._first_text = meter.create_histogram(
-            "helpdeskly.reply.first_text",
-            unit="s",
-            description="How long customers waited for the first text of a reply.",
-            explicit_bucket_boundaries_advisory=FIRST_TEXT_GROUPS,
+        self._slow_replies = meter.create_counter(
+            "helpdeskly.replies.slow",
+            description=f"Replies that took over {SLOW_SECONDS} seconds to start.",
         )
+        self._slow_replies.add(0)
         for request in (REPLY_REQUEST, TICKET_REQUEST):
             self._cost.add(0.0, {"request": request})
         for outcome in ("answered", "failed"):
@@ -85,8 +83,9 @@ class Metrics:
         self._replies.add(1, {"outcome": "answered" if answered else "failed"})
 
     def first_text_after(self, seconds: float) -> None:
-        """Count how long a customer waited for the first text of their reply."""
-        self._first_text.record(seconds)
+        """Count a reply as slow when the customer waited too long for its first text."""
+        if seconds > SLOW_SECONDS:
+            self._slow_replies.add(1)
 
     def spent(self, bill: Bill) -> None:
         """Add up what the requests on a bill cost, by kind of request."""

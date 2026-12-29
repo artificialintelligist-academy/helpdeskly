@@ -122,20 +122,25 @@ class Report:
         return sum((each.cost for each in self.conversations), Decimal(0))
 
 
-def report(conn: sqlite3.Connection) -> Report:
-    """Put together what is known of the conversations the shop still keeps."""
+def report(conn: sqlite3.Connection, hours: int) -> Report:
+    """Put together what is known of the messages of the last hours."""
+    since = f"-{hours} hours"
     with conn:
         conversations = conn.execute(
             "SELECT session_id, COUNT(*) AS messages, "
             "SUM(microdollars) AS microdollars "
             "FROM reply_measures JOIN web_messages ON id = message_id "
-            "GROUP BY session_id ORDER BY SUM(microdollars) DESC, session_id"
+            "WHERE stored_at >= datetime('now', ?) "
+            "GROUP BY session_id ORDER BY SUM(microdollars) DESC, session_id",
+            (since,),
         ).fetchall()
         replies = conn.execute(
             "SELECT session_id, first_text_seconds, seconds "
             "FROM reply_measures JOIN web_messages ON id = message_id "
             "WHERE reply IS NOT NULL AND first_text_seconds IS NOT NULL "
-            "ORDER BY first_text_seconds DESC, id"
+            "AND stored_at >= datetime('now', ?) "
+            "ORDER BY first_text_seconds DESC, id",
+            (since,),
         ).fetchall()
     return Report(
         [
