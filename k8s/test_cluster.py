@@ -5,6 +5,7 @@ They need Docker, kind, kubectl and the internet, so they are not among the ones
 that `uv run pytest` runs. Run them with `uv run pytest k8s`.
 """
 
+import base64
 import json
 import re
 import subprocess
@@ -46,8 +47,8 @@ sys.stdin.read()
 """
 
 
-def run(*command):
-    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+def run(*command, cwd=ROOT):
+    result = subprocess.run(command, cwd=cwd, capture_output=True, text=True)
     assert result.returncode == 0, result.stdout + result.stderr
     return result.stdout
 
@@ -80,9 +81,12 @@ def cluster(tmp_path_factory):
             run(*kind, "--config", str(folder / "kind.yaml"), "--wait", "120s")
             run("kind", "load", "docker-image", "helpdeskly", "--name", CLUSTER)
             kubectl("apply", "--filename", "k8s/namespace.yaml")
-            for name, key in KEYS.items():
-                patch.setenv(name, key)
-            run("sh", "k8s/keys.sh")
+            # Quotes, and an old key in the terminal, as somebody may have them.
+            env_file = [f'{name}="{key}"\n' for name, key in KEYS.items()]
+            (folder / ".env").write_text("".join(env_file))
+            for name in KEYS:
+                patch.setenv(name, "an-old-key")
+            run("sh", str(ROOT / "k8s/keys.sh"), cwd=folder)
             kubectl("apply", "--kustomize", ".")
             wait_until_ready()
             yield
@@ -135,16 +139,23 @@ def test_the_images_are_the_ones_of_docker_compose():
     assert images["kustomization.yaml"] == images["compose.yaml"]
 
 
-def test_the_cluster_gets_no_keys_when_one_is_missing(monkeypatch):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", KEYS["ANTHROPIC_API_KEY"])
-    monkeypatch.setenv("STRIPE_API_KEY", "")
+def test_the_cluster_gets_no_keys_when_one_is_missing(tmp_path):
+    (tmp_path / ".env").write_text("ANTHROPIC_API_KEY=made-up\nSTRIPE_API_KEY=\n")
     result = subprocess.run(
-        ["sh", "k8s/keys.sh"], cwd=ROOT, capture_output=True, text=True
+        ["sh", str(ROOT / "k8s/keys.sh")], cwd=tmp_path, capture_output=True, text=True
     )
 
     assert result.returncode != 0
     assert "STRIPE_API_KEY" in result.stderr
     assert result.stdout == ""
+
+
+@pytest.mark.usefixtures("cluster")
+def test_the_cluster_gets_the_keys_of_the_env_file():
+    secret = json.loads(kubectl("get", "secret", "keys", "--output", "json"))
+    keys = {name: base64.b64decode(key) for name, key in secret["data"].items()}
+
+    assert keys == {name: key.encode() for name, key in KEYS.items()}
 
 
 @pytest.mark.usefixtures("cluster")

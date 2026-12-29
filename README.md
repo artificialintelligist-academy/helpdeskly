@@ -675,14 +675,14 @@ kind create cluster --config k8s/kind.yaml
 docker compose build helpdeskly
 kind load docker-image helpdeskly --name helpdeskly
 kubectl apply --filename k8s/namespace.yaml
-uv run --env-file .env sh k8s/keys.sh
+sh k8s/keys.sh
 kubectl apply --kustomize .
 kubectl --namespace helpdeskly rollout status statefulset/web --timeout=5m
 kubectl --namespace helpdeskly rollout status deployment/entrance --timeout=5m
 kubectl --namespace helpdeskly exec web-0 -- helpdeskly seed
 ```
 
-The chat page is at <http://localhost:8010>. Every command of Helpdeskly works after `kubectl --namespace helpdeskly exec web-0 -- helpdeskly`, such as `handoffs` or `costs`, and `kubectl --namespace helpdeskly logs web-0` shows the server's log.
+The chat page is at <http://localhost:8010>. Every command of Helpdeskly works after `kubectl --namespace helpdeskly exec --stdin --tty web-0 -- helpdeskly`, such as `handoffs`, `costs` or `chat`, except `pay-test-orders`: the shop's checkout and its key are not in the cluster, so nobody has paid for the test orders there. `kubectl --namespace helpdeskly logs web-0` shows the server's log.
 
 **Check that the walls are there.** Kubernetes takes the network's rules, but the cluster's network is what applies them, and one that does not says nothing. So ask the sandbox to go out to the internet:
 
@@ -717,7 +717,7 @@ kubectl --namespace helpdeskly port-forward service/mailbox 8025
 To change a key, paste the new one in `.env` and give it to the gateway:
 
 ```bash
-uv run --env-file .env sh k8s/keys.sh
+sh k8s/keys.sh
 kubectl --namespace helpdeskly rollout restart deployment/gateway
 ```
 
