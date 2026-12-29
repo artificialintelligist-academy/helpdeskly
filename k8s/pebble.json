@@ -1,0 +1,16 @@
+{
+  "pebble": {
+    "listenAddress": "127.0.0.1:14000",
+    "managementListenAddress": "127.0.0.1:15000",
+    "certificate": "/test/certs/localhost/cert.pem",
+    "privateKey": "/test/certs/localhost/key.pem",
+    "httpPort": 8080,
+    "tlsPort": 8443,
+    "profiles": {
+      "default": {
+        "description": "As long as those of Let's Encrypt from February 2027: 64 days",
+        "validityPeriod": 5529600
+      }
+    }
+  }
+}

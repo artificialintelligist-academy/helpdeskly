@@ -19,7 +19,16 @@ configMapGenerator:
   - name: relay
     files: [default.conf.template=sandbox/relay.conf]
   - name: entrance
-    files: [default.conf.template=sandbox/entrance.conf]
+    files: [sandbox/entrance.conf, k8s/https.conf, k8s/certificate.conf]
+  # The domain of the shop and who signs its certificate. README.md explains what
+  # to write here to open a real shop.
+  - name: shop
+    literals:
+      - SHOP_DOMAIN=helpdeskly.localhost
+      - ACME_URL=https://127.0.0.1:14000/dir
+      - ACME_CA=/pebble/pebble.pem
+  - name: pebble
+    files: [k8s/pebble.json, k8s/pebble.pem]
   - name: prometheus
     files: [sandbox/prometheus.yml, sandbox/alerts.yml]
   - name: alertmanager
@@ -28,14 +37,23 @@ patches:
   - path: k8s/nginx.yaml
     target:
       labelSelector: program=nginx
+  - path: k8s/pebble.yaml
   - path: k8s/walls.yaml
     target:
       kind: Deployment|StatefulSet
-# The same images as in compose.yaml.
+# The same images as in compose.yaml, and the two that HTTPS needs.
 images:
   - name: nginx
     newTag: 1.30.9-alpine-slim
     digest: sha256:2192246648c6f5e77d39051cc572201eca0eb006a4bad0347eeab4768415b682
+  - name: nginx-acme
+    newName: nginx
+    newTag: 1.30.9-alpine
+    digest: sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
+  - name: pebble
+    newName: ghcr.io/letsencrypt/pebble
+    newTag: 2.10.3
+    digest: sha256:0c81f05db371f436c97fb894bd6d2ab8fc9c8e2ce40f8bef8a8e15941bcd75ef
   - name: jaeger
     newName: jaegertracing/jaeger
     newTag: 2.23.0

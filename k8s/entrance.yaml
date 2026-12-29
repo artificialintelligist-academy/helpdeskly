@@ -4,7 +4,7 @@ kind: Service
 metadata:
   name: entrance
 spec:
-  # A port of the machine, which kind.yaml opens at http://localhost:8010.
+  # Two ports of the machine, which kind.yaml opens as 80 and 443.
   type: NodePort
   # Without this line, Kubernetes puts an address of its own in the place of each
   # visitor's. The entrance would then see one visitor only, and whoever wrote
@@ -13,8 +13,26 @@ spec:
   selector:
     app: entrance
   ports:
-    - port: 8000
-      nodePort: 30800
+    # Only to send the visitors to HTTPS, and to get the certificate.
+    - name: http
+      port: 80
+      targetPort: 8080
+      nodePort: 30080
+    - name: https
+      port: 443
+      targetPort: 8443
+      nodePort: 30443
+---
+# The certificate and its key.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: certificates
+spec:
+  accessModes: [ReadWriteOncePod]
+  resources:
+    requests:
+      storage: 10Mi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -23,8 +41,12 @@ metadata:
   labels:
     program: nginx
 spec:
-  # Each copy would count the messages of a visitor on its own.
+  # Each copy would count the messages of a visitor on its own, and ask for a
+  # certificate of its own.
   replicas: 1
+  # The disk is for one pod at a time, so the old one ends before the new one.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: entrance
@@ -33,13 +55,41 @@ spec:
       labels:
         app: entrance
     spec:
+      securityContext:
+        # So that nginx can write on the disk.
+        fsGroup: 101
       containers:
         - name: nginx
+          # The same nginx, with the module that asks for certificates.
+          image: nginx-acme
+          args:
+            - nginx
+            - -g
+            - load_module modules/ngx_http_acme_module.so; daemon off;
+          envFrom:
+            - configMapRef:
+                name: shop
+          # It does not wait for the certificate. No visitor reaches a pod that is
+          # not ready, and the authority is one more visitor.
           readinessProbe:
             tcpSocket:
-              port: 8000
+              port: 8443
             periodSeconds: 2
+          volumeMounts:
+            - name: certificates
+              mountPath: /certificates
       volumes:
+        - name: certificates
+          persistentVolumeClaim:
+            claimName: certificates
         - name: settings
           configMap:
             name: entrance
+            items:
+              - key: entrance.conf
+                path: default.conf.template
+              - key: https.conf
+                path: https.conf.template
+              # In a folder, because entrance.conf puts it inside its server.
+              - key: certificate.conf
+                path: https/certificate.conf.template

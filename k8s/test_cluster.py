@@ -6,8 +6,11 @@ that `uv run pytest` runs. Run them with `uv run pytest k8s`.
 """
 
 import base64
+import http.client
 import json
 import re
+import socket
+import ssl
 import subprocess
 import time
 import urllib.error
@@ -21,13 +24,17 @@ ROOT = Path(__file__).parent.parent
 # A cluster of their own, so they never touch the one with the shop's database.
 CLUSTER = "helpdeskly-test"
 # Where the visitors knock: the machine of the cluster, in Docker's network.
-ENTRANCE = f"http://{CLUSTER}-control-plane:30800"
+MACHINE = f"{CLUSTER}-control-plane"
+ENTRANCE = f"https://{MACHINE}:30443"
+DOMAIN = "helpdeskly.localhost"
 KEYS = {
     "ANTHROPIC_API_KEY": "made-up-anthropic-key",
     "STRIPE_API_KEY": "made-up-stripe-key",
 }
 SEND_MESSAGES = """
-import sys, urllib.error, urllib.request
+import ssl, sys, urllib.error, urllib.request
+# This one only counts answers. Another test checks the certificate.
+anybody = ssl._create_unverified_context()
 url, times = sys.argv[1:]
 answers = []
 for _ in range(int(times)):
@@ -38,7 +45,7 @@ for _ in range(int(times)):
         headers={"Content-Type": "application/json"},
     )
     try:
-        answers.append(urllib.request.urlopen(message, timeout=20).status)
+        answers.append(urllib.request.urlopen(message, timeout=20, context=anybody).status)
     except urllib.error.HTTPError as error:
         answers.append(error.code)
 print(answers, flush=True)
@@ -63,14 +70,57 @@ def wait_until_ready():
             kubectl("rollout", "status", name, "--timeout=300s")
 
 
+def connect(node_port):
+    """Knock at a port of the entrance, from this computer."""
+    place = run("docker", "port", MACHINE, str(node_port)).strip()
+    host, port = place.split(":")
+    return socket.create_connection((host, int(port)), timeout=20)
+
+
+def certificate():
+    """The certificate that a visitor gets, whoever signed it."""
+    anybody = ssl.create_default_context()
+    anybody.check_hostname = False
+    anybody.verify_mode = ssl.CERT_NONE
+    with (
+        connect(30443) as knock,
+        anybody.wrap_socket(knock, server_hostname=DOMAIN) as visit,
+    ):
+        return visit.getpeercert(binary_form=True)
+
+
+def wait_for_the_certificate():
+    """The entrance opens first and asks for its certificate after that."""
+    deadline = time.monotonic() + 60
+    while True:
+        try:
+            return certificate()
+        except OSError:
+            assert time.monotonic() < deadline, "The entrance got no certificate"
+            time.sleep(1)
+
+
+def answer_to(method, path, node_port, context=None):
+    """What the entrance answers to a browser that opens a path of the shop."""
+    browser = http.client.HTTPConnection(DOMAIN)
+    browser.sock = connect(node_port)
+    if context:
+        browser.sock = context.wrap_socket(browser.sock, server_hostname=DOMAIN)
+    try:
+        browser.request(method, path)
+        return browser.getresponse()
+    finally:
+        browser.close()
+
+
 @pytest.fixture(scope="module")
 def cluster(tmp_path_factory):
     """Put Helpdeskly in a new cluster once, and leave nothing behind."""
     folder = tmp_path_factory.mktemp("cluster")
     config = (ROOT / "k8s/kind.yaml").read_text()
-    # Docker picks a free port, so it never clashes with the shop's.
+    # Docker picks free ports, so they never clash with the shop's.
     config, changes = re.subn(r"hostPort: \d+", "hostPort: 0", config)
-    assert changes == 1
+    assert changes == 2
     (folder / "kind.yaml").write_text(config)
     with pytest.MonkeyPatch.context() as patch:
         # kubectl talks only to this cluster, whatever the computer's default is.
@@ -89,6 +139,7 @@ def cluster(tmp_path_factory):
             run("sh", str(ROOT / "k8s/keys.sh"), cwd=folder)
             kubectl("apply", "--kustomize", ".")
             wait_until_ready()
+            wait_for_the_certificate()
             yield
         finally:
             run("kind", "delete", "cluster", "--name", CLUSTER)
@@ -117,26 +168,28 @@ def visitor(messages):
 
 
 @contextmanager
-def page_of(service, port):
+def page_of(target, port):
     """Open a page that has no way in, as README.md says, and give its address."""
     command = ["kubectl", "--namespace", "helpdeskly", "port-forward"]
     with subprocess.Popen(
-        [*command, f"service/{service}", f":{port}"], stdout=subprocess.PIPE, text=True
+        [*command, target, f":{port}"], stdout=subprocess.PIPE, text=True
     ) as process:
         try:
             # Forwarding from 127.0.0.1:54321 -> 16686
-            yield "http://" + process.stdout.readline().split()[2]
+            yield process.stdout.readline().split()[2]
         finally:
             process.terminate()
 
 
-def test_the_images_are_the_ones_of_docker_compose():
-    images = {
-        name: set(re.findall(r"sha256:\w{64}", (ROOT / name).read_text()))
-        for name in ("compose.yaml", "kustomization.yaml")
-    }
+def test_only_https_adds_images_to_the_ones_of_docker_compose():
+    compose = set(re.findall(r"sha256:\w{64}", (ROOT / "compose.yaml").read_text()))
+    images = (ROOT / "kustomization.yaml").read_text().split("\nimages:\n")[1]
+    names = re.findall(r"- name: (.+)", images)
+    cluster = dict(zip(names, re.findall(r"sha256:\w{64}", images), strict=True))
 
-    assert images["kustomization.yaml"] == images["compose.yaml"]
+    assert compose <= set(cluster.values())
+    others = {name for name, digest in cluster.items() if digest not in compose}
+    assert others == {"nginx-acme", "pebble"}
 
 
 def test_the_cluster_gets_no_keys_when_one_is_missing(tmp_path):
@@ -238,6 +291,49 @@ def test_a_visitor_who_writes_too_much_does_not_stop_the_others():
 
 
 @pytest.mark.usefixtures("cluster")
+def test_without_https_a_visitor_is_only_sent_to_https():
+    answer = answer_to("GET", "/orders?page=2", 30080)
+
+    assert answer.status == 301
+    assert answer.headers["Location"] == f"https://{DOMAIN}/orders?page=2"
+
+
+@pytest.mark.usefixtures("cluster")
+def test_the_authority_signed_the_certificate_of_the_shop():
+    # Pebble makes a new signature each time it starts, and shows it here.
+    unknown = ssl._create_unverified_context()
+    with page_of("deployment/entrance", 15000) as pebble:
+        url = f"https://{pebble}/roots/0"
+        with urllib.request.urlopen(url, timeout=20, context=unknown) as root:
+            trust = ssl.create_default_context(cadata=root.read().decode())
+
+    # It fails here if the certificate is of another domain or authority.
+    answer = answer_to("GET", "/", 30443, trust)
+
+    assert answer.status == 200
+    assert answer.headers["Strict-Transport-Security"] == "max-age=31536000"
+
+
+@pytest.mark.usefixtures("cluster")
+def test_the_browser_sends_the_cookie_only_with_https():
+    # Leaving a conversation changes the cookie too, and does not call Claude.
+    anybody = ssl._create_unverified_context()
+    answer = answer_to("DELETE", "/api/conversation", 30443, anybody)
+
+    assert "Secure" in answer.headers["Set-Cookie"].split("; ")
+
+
+@pytest.mark.usefixtures("cluster")
+def test_a_new_entrance_has_the_same_certificate():
+    before = certificate()
+
+    kubectl("rollout", "restart", "deployment/entrance")
+    wait_until_ready()
+
+    assert wait_for_the_certificate() == before
+
+
+@pytest.mark.usefixtures("cluster")
 def test_a_new_pod_finds_the_same_database():
     seed = ("exec", "web-0", "--", "helpdeskly", "seed")
     assert kubectl(*seed) == "Added 5 test orders to /data/helpdeskly.db.\n"
@@ -262,10 +358,10 @@ with closing(storage.connect()) as conn:
 """
     in_sandbox(code)
 
-    with page_of("jaeger", 16686) as jaeger:
+    with page_of("service/jaeger", 16686) as jaeger:
 
         def services():
-            url = f"{jaeger}/api/v3/services"
+            url = f"http://{jaeger}/api/v3/services"
             with urllib.request.urlopen(url, timeout=20) as answer:
                 return json.load(answer)["services"]
 
@@ -276,11 +372,11 @@ with closing(storage.connect()) as conn:
             time.sleep(0.1)
 
     # The numbers leave every 15 seconds, and Alertmanager waits for 30 more.
-    with page_of("mailbox", 8025) as mailbox:
+    with page_of("service/mailbox", 8025) as mailbox:
         deadline = time.monotonic() + 180
         while True:
             try:
-                url = f"{mailbox}/view/latest.txt"
+                url = f"http://{mailbox}/view/latest.txt"
                 with urllib.request.urlopen(url, timeout=5) as email:
                     text = email.read().decode()
                 break

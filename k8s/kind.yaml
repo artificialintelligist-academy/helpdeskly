@@ -13,8 +13,11 @@ nodes:
         kind: KubeletConfiguration
         podPidsLimit: 512
     extraPortMappings:
-      # The entrance, at http://localhost:8010. It is not 8000, so the page of
-      # compose.yaml can be open at the same time.
-      - containerPort: 30800
-        hostPort: 8010
+      # The entrance, at https://helpdeskly.localhost. Browsers know that any name
+      # that ends in .localhost is this computer.
+      - containerPort: 30080
+        hostPort: 80
+        listenAddress: "127.0.0.1"
+      - containerPort: 30443
+        hostPort: 443
         listenAddress: "127.0.0.1"

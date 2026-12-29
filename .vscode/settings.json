@@ -1,0 +1,9 @@
+{
+  // The Kubernetes extension reads each file alone. It does not see what
+  // kustomization.yaml adds, and it asks for a CPU limit, which would slow Claude
+  // down even when the CPU has nothing else to do. Every container has its
+  // requests and its memory limit.
+  "vs-kubernetes": {
+    "disable-linters": ["resource-limits"]
+  }
+}
