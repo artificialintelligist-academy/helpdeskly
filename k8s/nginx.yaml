@@ -43,5 +43,7 @@ spec:
               subPath: tmp
       volumes:
         - name: writable
+          # In memory, because nginx writes the gateway's keys in its settings.
           emptyDir:
+            medium: Memory
             sizeLimit: 64Mi

@@ -675,7 +675,7 @@ kind create cluster --config k8s/kind.yaml
 docker compose build helpdeskly
 kind load docker-image helpdeskly --name helpdeskly
 kubectl apply --filename k8s/namespace.yaml
-kubectl --namespace helpdeskly create secret generic keys --from-env-file=<(grep -E '^(ANTHROPIC|STRIPE)_API_KEY=' .env)
+uv run --env-file .env sh k8s/keys.sh
 kubectl apply --kustomize .
 kubectl --namespace helpdeskly rollout status statefulset/web --timeout=5m
 kubectl --namespace helpdeskly rollout status deployment/entrance --timeout=5m
@@ -717,8 +717,7 @@ kubectl --namespace helpdeskly port-forward service/mailbox 8025
 To change a key, paste the new one in `.env` and give it to the gateway:
 
 ```bash
-kubectl --namespace helpdeskly delete secret keys
-kubectl --namespace helpdeskly create secret generic keys --from-env-file=<(grep -E '^(ANTHROPIC|STRIPE)_API_KEY=' .env)
+uv run --env-file .env sh k8s/keys.sh
 kubectl --namespace helpdeskly rollout restart deployment/gateway
 ```
 
@@ -730,7 +729,9 @@ What it does not do yet:
 - on Docker Desktop, everybody who comes from this computer has the same address. In a server each visitor has their own;
 - the database is on the disk of one machine. If that machine is lost, so is the database;
 - whoever can read the Secrets of the cluster can read the keys. A company keeps them in a vault, such as its cloud's, and the cluster takes them from there;
-- programs could run from `/tmp`, which the sandbox forbids and the files of Kubernetes cannot.
+- programs could run from `/tmp`, which the sandbox forbids and the files of Kubernetes cannot;
+- the limit of threads for each pod is in [`kind.yaml`](k8s/kind.yaml), because Kubernetes sets it for the whole machine. On another cluster, whoever manages it has to set [`podPidsLimit`](https://kubernetes.io/docs/concepts/policy/pid-limiting/);
+- the policies let the pods ask the usual DNS of a cluster. One with [NodeLocal DNSCache](https://kubernetes.io/docs/tasks/administer-cluster/nodelocaldns/) has another DNS on each machine, and `network.yaml` has to allow its address too, or the page answers 502.
 
 ## When the API fails
 

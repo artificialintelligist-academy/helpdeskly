@@ -56,8 +56,9 @@ groups:
         annotations:
           summary: Claude is costing more than usual
           description: >-
-            {{ $value | printf "%.2f" }} dollars in the last hour.
-            `helpdeskly costs --hours 1` says in which conversations.
+            {{ $value | printf "%.2f" }} dollars in the last hour. In the pod or
+            the container of web, and not on your own computer, `helpdeskly
+            costs --hours 1` says in which conversations.
 
       # Claude apologizes and the customer gets a reply, so it counts as good.
       - alert: ShopToolFails
@@ -75,5 +76,6 @@ groups:
         annotations:
           summary: Customers wait for a person of the team
           description: >-
-            Questions without an answer: {{ $value }}. Read them with
+            Questions without an answer: {{ $value }}. Read them in the pod or
+            the container of web, and not on your own computer, with
             `helpdeskly handoffs`.

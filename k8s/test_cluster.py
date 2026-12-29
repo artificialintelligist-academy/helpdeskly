@@ -80,8 +80,9 @@ def cluster(tmp_path_factory):
             run(*kind, "--config", str(folder / "kind.yaml"), "--wait", "120s")
             run("kind", "load", "docker-image", "helpdeskly", "--name", CLUSTER)
             kubectl("apply", "--filename", "k8s/namespace.yaml")
-            keys = [f"--from-literal={name}={key}" for name, key in KEYS.items()]
-            kubectl("create", "secret", "generic", "keys", *keys)
+            for name, key in KEYS.items():
+                patch.setenv(name, key)
+            run("sh", "k8s/keys.sh")
             kubectl("apply", "--kustomize", ".")
             wait_until_ready()
             yield
@@ -132,6 +133,18 @@ def test_the_images_are_the_ones_of_docker_compose():
     }
 
     assert images["kustomization.yaml"] == images["compose.yaml"]
+
+
+def test_the_cluster_gets_no_keys_when_one_is_missing(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", KEYS["ANTHROPIC_API_KEY"])
+    monkeypatch.setenv("STRIPE_API_KEY", "")
+    result = subprocess.run(
+        ["sh", "k8s/keys.sh"], cwd=ROOT, capture_output=True, text=True
+    )
+
+    assert result.returncode != 0
+    assert "STRIPE_API_KEY" in result.stderr
+    assert result.stdout == ""
 
 
 @pytest.mark.usefixtures("cluster")
@@ -199,6 +212,14 @@ except urllib.error.HTTPError as error:
 
 
 @pytest.mark.usefixtures("cluster")
+def test_the_gateway_writes_the_keys_only_in_memory():
+    look = ("grep", "/etc/nginx/conf.d", "/proc/mounts")
+    mounts = kubectl("exec", "deployment/gateway", "--", *look)
+
+    assert mounts.startswith("tmpfs /etc/nginx/conf.d tmpfs")
+
+
+@pytest.mark.usefixtures("cluster")
 def test_a_visitor_who_writes_too_much_does_not_stop_the_others():
     with visitor(messages=31) as too_many, visitor(messages=1) as one:
         assert too_many == [422] * 30 + [429]
@@ -231,8 +252,17 @@ with closing(storage.connect()) as conn:
     in_sandbox(code)
 
     with page_of("jaeger", 16686) as jaeger:
-        with urllib.request.urlopen(f"{jaeger}/api/v3/services", timeout=20) as answer:
-            assert "helpdeskly" in json.load(answer)["services"]
+
+        def services():
+            url = f"{jaeger}/api/v3/services"
+            with urllib.request.urlopen(url, timeout=20) as answer:
+                return json.load(answer)["services"]
+
+        # Jaeger saves what arrives every 0.2 seconds, and shows it after that.
+        deadline = time.monotonic() + 20
+        while "helpdeskly" not in services():
+            assert time.monotonic() < deadline, "No trace reached Jaeger"
+            time.sleep(0.1)
 
     # The numbers leave every 15 seconds, and Alertmanager waits for 30 more.
     with page_of("mailbox", 8025) as mailbox:

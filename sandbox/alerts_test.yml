@@ -117,7 +117,8 @@ tests:
           - exp_annotations:
               summary: Claude is costing more than usual
               description: >-
-                3.00 dollars in the last hour. `helpdeskly costs --hours
+                3.00 dollars in the last hour. In the pod or the container of
+                web, and not on your own computer, `helpdeskly costs --hours
                 1` says in which conversations.
       - eval_time: 90m
         alertname: SpendingTooFast
@@ -157,5 +158,6 @@ tests:
           - exp_annotations:
               summary: Customers wait for a person of the team
               description: >-
-                Questions without an answer: 2. Read them with `helpdeskly
-                handoffs`.
+                Questions without an answer: 2. Read them in the pod or the
+                container of web, and not on your own computer, with
+                `helpdeskly handoffs`.
