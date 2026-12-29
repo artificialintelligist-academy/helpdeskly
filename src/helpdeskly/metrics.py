@@ -1,4 +1,4 @@
-"""Metrics: a few numbers that say whether the chat page serves the customers.
+"""Metrics: a few numbers that say how well the chat page serves the customers.
 
 A trace tells the story of one reply, for whoever looks for it. The metrics
 count all of them, so a program can watch them and call the team when
@@ -16,12 +16,18 @@ from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 
 from helpdeskly import storage
+from helpdeskly.agent import REPLY_REQUEST
+from helpdeskly.pricing import Bill
+from helpdeskly.ticket_writer import TICKET_REQUEST
 from helpdeskly.tools import SHOP_TOOLS
 from helpdeskly.tracing import EXPORT_TIMEOUT_SECONDS, HELPDESKLY
 
 # The standard variable that says where the metrics go. Without it, none is sent.
 METRICS_ENDPOINT_VARIABLE = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT"
 EXPORT_EVERY_SECONDS = 15
+# The first text of a reply is counted by how long it took, in these groups of
+# seconds. The alert about slow replies needs one that ends at 10.
+FIRST_TEXT_GROUPS = (1, 2, 3, 4, 5, 7, 10, 15, 30, 60, 120)
 
 
 class Metrics:
@@ -41,6 +47,18 @@ class Metrics:
             "helpdeskly.tool.failures",
             description="Calls to a tool of the shop that failed.",
         )
+        self._cost = meter.create_counter(
+            "helpdeskly.cost.dollars",
+            description="What the requests to Claude cost, in US dollars.",
+        )
+        self._first_text = meter.create_histogram(
+            "helpdeskly.reply.first_text",
+            unit="s",
+            description="How long customers waited for the first text of a reply.",
+            explicit_bucket_boundaries_advisory=FIRST_TEXT_GROUPS,
+        )
+        for request in (REPLY_REQUEST, TICKET_REQUEST):
+            self._cost.add(0.0, {"request": request})
         for outcome in ("answered", "failed"):
             self._replies.add(0, {"outcome": outcome})
         for shop_tool in SHOP_TOOLS:
@@ -65,6 +83,15 @@ class Metrics:
     def reply_ended(self, *, answered: bool) -> None:
         """Count a message that was answered, or that was left without a reply."""
         self._replies.add(1, {"outcome": "answered" if answered else "failed"})
+
+    def first_text_after(self, seconds: float) -> None:
+        """Count how long a customer waited for the first text of their reply."""
+        self._first_text.record(seconds)
+
+    def spent(self, bill: Bill) -> None:
+        """Add up what the requests on a bill cost, by kind of request."""
+        for request, dollars in bill.dollars.items():
+            self._cost.add(float(dollars), {"request": request})
 
     def tool_failed(self, name: str) -> None:
         """Count a tool that failed.

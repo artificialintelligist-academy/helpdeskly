@@ -36,6 +36,29 @@ groups:
             The oldest message has waited {{ $value | humanizeDuration }}. The
             traces say where the time goes.
 
+      # Counted by groups of seconds, and the first text comes in 2 or 3 of them.
+      # So half of the customers waiting 10 says that something is wrong.
+      - alert: RepliesAreSlow
+        expr: >
+          1 - sum(increase(helpdeskly_reply_first_text_seconds_bucket{le="10"}[15m]))
+          / sum(increase(helpdeskly_reply_first_text_seconds_count[15m])) > 0.5
+        annotations:
+          summary: Replies are slow to start
+          description: >-
+            {{ $value | humanizePercentage }} of the replies of the last 15
+            minutes took over 10 seconds to start. The traces say where the
+            time goes.
+
+      # About 70 conversations in an hour, which is a lot for this shop. A shop
+      # that sells more writes its own number here.
+      - alert: SpendingTooFast
+        expr: sum(increase(helpdeskly_cost_dollars_total[1h])) > 2
+        annotations:
+          summary: Claude is costing more than usual
+          description: >-
+            {{ $value | printf "%.2f" }} dollars in the last hour. `docker
+            compose run --rm helpdeskly costs` says in which conversations.
+
       # Claude apologizes and the customer gets a reply, so it counts as good.
       - alert: ShopToolFails
         expr: sum by (tool) (increase(helpdeskly_tool_failures_total[15m])) > 0

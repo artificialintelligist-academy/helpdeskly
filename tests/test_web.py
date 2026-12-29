@@ -41,6 +41,7 @@ from helpdeskly.agent import COMPACTION_INSTRUCTIONS
 from helpdeskly.cli import main
 from helpdeskly.client import MAX_RETRIES, make_client
 from helpdeskly.guards import too_many_emails_message
+from helpdeskly.metrics import open_metrics
 from helpdeskly.policy import returns_policy_document
 from helpdeskly.seed import MARCO_ADDRESS
 from helpdeskly.tracing import ENDPOINT_VARIABLE, claude_code_environment, open_tracer
@@ -499,8 +500,9 @@ def test_a_conversation_without_a_ticket_does_not_stop_the_others(
             )
         fake_api.reply(answer, written_ticket(), answer)
 
-        for _ in range(2):
-            asyncio.run(file_tickets(conn, make_client()))
+        with open_metrics() as metrics:
+            for _ in range(2):
+                asyncio.run(file_tickets(conn, make_client(), metrics))
 
     assert tickets(1) == [(FOLLOW_UP, ORDER_ANSWER)]
     assert len(fake_api.requests) == requests
@@ -952,3 +954,101 @@ def test_customers_are_counted_when_the_database_takes_no_more(
 
     shop.stop()
     assert numbers.metrics["helpdeskly.replies", "failed"] == 2
+
+
+def measures():
+    """What the page saved of each reply: its cost, its first text and its end."""
+    with closing(storage.connect()) as conn:
+        rows = conn.execute(
+            "SELECT microdollars, first_text_seconds, seconds FROM reply_measures "
+            "ORDER BY message_id"
+        ).fetchall()
+    return [tuple(row) for row in rows]
+
+
+def test_each_message_is_saved_with_only_its_own_cost_and_wait(
+    fake_api, numbers, shop, browser
+):
+    unfinished = claude_response([], stop_reason="refusal")
+    fake_api.reply(
+        tool_call(find_order_call("toolu_01A", 1042)),
+        reply(ANSWER),
+        reply(ORDER_ANSWER),
+        *[unfinished] * 2,
+    )
+
+    chat(browser, QUESTION, FOLLOW_UP, QUESTION)
+    shop.stop()
+
+    # Each response costs 640 millionths of a dollar: 120 tokens read, 40 written.
+    [two_requests, one_request, failed] = measures()
+    assert [row[0] for row in (two_requests, one_request, failed)] == [1280, 640, 1280]
+    for _, first_text, total in (two_requests, one_request):
+        assert 0 < first_text <= total
+    assert failed[1] is None
+    assert numbers.metrics["helpdeskly.cost.dollars", "Reply"] == pytest.approx(0.0032)
+    assert numbers.metrics["helpdeskly.reply.first_text",] == 2
+
+
+def test_the_wait_leaves_out_what_the_customer_takes_to_confirm(
+    fake_api, shop, browser, monkeypatch
+):
+    monkeypatch.setattr("helpdeskly.web.CONFIRM_SECONDS", 3)
+    fake_api.reply(tool_call(change_address_call("toolu_01A")), reply("Not changed."))
+
+    started = time.monotonic()
+    chat(browser, CHANGE_REQUEST)
+    lived = time.monotonic() - started
+    shop.stop()
+
+    [(_, first_text, total)] = measures()
+    assert lived > 3
+    assert first_text <= total < lived - 2.5
+
+
+def test_a_reply_is_not_lost_when_its_measures_cannot_be_saved(
+    fake_api, shop, browser, monkeypatch, caplog
+):
+    def full_disk(*args):
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr("helpdeskly.web.save_measures", full_disk)
+    fake_api.reply(reply(ANSWER), reply(ORDER_ANSWER))
+
+    assert chat(browser, QUESTION, FOLLOW_UP) == [
+        (QUESTION, ANSWER),
+        (FOLLOW_UP, ORDER_ANSWER),
+    ]
+    shop.stop()
+    assert "What a reply cost was not saved" in caplog.messages
+
+
+def test_a_reply_of_a_model_without_a_price_is_said_in_the_log(
+    fake_api, shop, browser, caplog
+):
+    refusal = claude_response(
+        [],
+        stop_reason="refusal",
+        stop_details={"type": "refusal", "category": "cyber", "explanation": None},
+    )
+    fake_api.reply(*[refusal] * 2, {**reply(ANSWER), "model": "claude-sonnet-5"})
+
+    chat(browser, QUESTION)
+    shop.stop()
+
+    assert (
+        "No price for claude-sonnet-5 in helpdeskly/pricing.py: the cost leaves it out."
+    ) in caplog.messages
+
+
+def test_a_ticket_is_counted_at_its_cost(busy_shop, fake_api, numbers, shop, browser):
+    fake_api.reply(reply(ANSWER), written_ticket())
+    chat(browser, QUESTION)
+    stop_writing()
+    tickets(1)
+    shop.stop()
+
+    # The model of the fake reply, and not the one asked for, sets the price.
+    assert numbers.metrics["helpdeskly.cost.dollars", "Ticket"] == pytest.approx(
+        0.00064
+    )

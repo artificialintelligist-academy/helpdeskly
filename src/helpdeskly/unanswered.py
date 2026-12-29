@@ -11,11 +11,16 @@ MAX_ATTEMPTS = 3
 
 @dataclass(frozen=True)
 class UnansweredMessage:
-    """A message of a customer that Claude has to answer."""
+    """A message of a customer that Claude has to answer.
+
+    waited is how many seconds ago the customer sent it, when it is one that
+    was already waiting as the server started.
+    """
 
     id: int
     conversation_id: str
     question: str
+    waited: int = 0
 
 
 def add_message(
@@ -46,7 +51,8 @@ def unanswered_messages(conn: sqlite3.Connection) -> list[UnansweredMessage]:
     """The messages that still wait for a reply, the oldest first."""
     with conn:
         rows = conn.execute(
-            "SELECT id, session_id, question FROM unanswered_messages "
+            "SELECT id, session_id, question, unixepoch() - unixepoch(stored_at) "
+            "FROM unanswered_messages "
             "JOIN web_messages ON id = message_id ORDER BY id"
         ).fetchall()
     return [UnansweredMessage(*row) for row in rows]

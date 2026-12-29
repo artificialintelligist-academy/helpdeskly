@@ -42,11 +42,17 @@ class FakeCollector:
         return sorted(spans, key=lambda span: span.start_time_unix_nano)
 
     @property
-    def metrics(self) -> dict[tuple[str, ...], int]:
-        """The last value of each metric, by its name and its labels."""
+    def metrics(self) -> dict[tuple[str, ...], float]:
+        """The last value of each metric, by its name and its labels.
+
+        The value of one that groups what it counts, such as the first text of
+        the replies, is how many it has counted.
+        """
         return {
             (metric.name, *(label.value.string_value for label in point.attributes)): (
-                point.as_int
+                point.count
+                if metric.HasField("histogram")
+                else getattr(point, point.WhichOneof("value"))
             )
             for body in self.metrics_received
             for resource in ExportMetricsServiceRequest.FromString(
@@ -54,7 +60,11 @@ class FakeCollector:
             ).resource_metrics
             for scope in resource.scope_metrics
             for metric in scope.metrics
-            for point in (*metric.sum.data_points, *metric.gauge.data_points)
+            for point in (
+                *metric.sum.data_points,
+                *metric.gauge.data_points,
+                *metric.histogram.data_points,
+            )
         }
 
     def start(self) -> None:

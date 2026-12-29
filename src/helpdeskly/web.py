@@ -5,6 +5,7 @@ import hashlib
 import logging
 import secrets
 import sqlite3
+import time
 import uuid
 from collections.abc import (
     AsyncIterable,
@@ -55,8 +56,10 @@ from helpdeskly.conversations import (
     messages_in_last_hour,
     web_conversation,
 )
+from helpdeskly.measures import Stopwatch, save_measures
 from helpdeskly.metrics import Metrics, open_metrics
 from helpdeskly.payments import Payments
+from helpdeskly.pricing import Bill, metered
 from helpdeskly.ticket_writer import (
     TicketNotFiled,
     Turn,
@@ -131,10 +134,12 @@ class RunningReply:
     """A reply that Claude is writing, which any tab of the customer can follow.
 
     It keeps every event since it started, so a page that is opened again
-    halfway gets all of them, also a change that waits to be confirmed.
+    halfway gets all of them, also a change that waits to be confirmed. It
+    also times the reply, since the customer sent the message.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, waited: float = 0) -> None:
+        self.stopwatch = Stopwatch(waited)
         self._events: list[ServerSentEvent] = []
         self._ended = False
         self._news = asyncio.Event()
@@ -164,6 +169,7 @@ class RunningReply:
         Each response starts from nothing: what Claude writes before it uses
         a tool is not the reply.
         """
+        self.stopwatch.watch(event)
         kind = event["type"]
         if kind == "message_start":
             self._add("start")
@@ -182,12 +188,14 @@ class RunningReply:
         change_id = str(uuid.uuid4())
         self._decisions[change_id] = asyncio.get_running_loop().create_future()
         self._add("confirm", {"id": change_id, **asdict(change)})
+        asked = time.perf_counter()
         try:
             async with asyncio.timeout(CONFIRM_SECONDS):
                 return await self._decisions[change_id]
         except TimeoutError:
             return False
         finally:
+            self.stopwatch.leave_out(time.perf_counter() - asked)
             del self._decisions[change_id]
             self._add("decided", {"id": change_id})
 
@@ -222,7 +230,8 @@ class Chats:
     Each reply leaves a trace, which says where its time went: how long it
     waited in line and, from Claude Code, each request to Claude, each tool
     and how long the customer took to confirm a change. The metrics count the
-    replies that customers got and the ones they did not.
+    replies that customers got and the ones they did not. What each reply cost
+    and how long the customer waited for it is kept next to the message.
 
     Everything runs in one thread, except the calls to Stripe and the
     requests for tickets, and shares one connection to the database, whose
@@ -282,7 +291,9 @@ class Chats:
             self._start(message)
 
     def _start(self, message: UnansweredMessage) -> None:
-        running = self._running[message.conversation_id] = RunningReply()
+        running = self._running[message.conversation_id] = RunningReply(
+            message.waited
+        )
         task = asyncio.create_task(self._write_reply(message, running))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -310,7 +321,7 @@ class Chats:
     async def _write_reply(
         self, message: UnansweredMessage, running: RunningReply
     ) -> None:
-        """Answer one message, trace it since it starts to wait, and count it.
+        """Answer one message, trace it since it starts to wait, and measure it.
 
         The trace has the ids of the conversation and of the message, to find
         it, and nothing of what the customer wrote.
@@ -322,14 +333,36 @@ class Chats:
                 "helpdeskly.message.id": message.id,
             },
         ) as span:
-            try:
-                answered = await self._answer(message, running)
-            except Exception:
-                logger.exception("The end of a reply was not saved")
-                answered = False
+            with metered() as bill:
+                try:
+                    answered = await self._answer(message, running)
+                except Exception:
+                    logger.exception("The end of a reply was not saved")
+                    answered = False
             self._metrics.reply_ended(answered=answered)
+            self._measure(message, running.stopwatch, bill, answered)
             if not answered:
                 span.set_status(StatusCode.ERROR)
+
+    def _measure(
+        self,
+        message: UnansweredMessage,
+        stopwatch: Stopwatch,
+        bill: Bill,
+        answered: bool,
+    ) -> None:
+        """Keep what a reply cost and how long it took, also when it failed.
+
+        The customer already has the reply, so a problem here goes to the log
+        and changes nothing for them.
+        """
+        count_cost(self._metrics, bill)
+        if answered and stopwatch.to_first_text is not None:
+            self._metrics.first_text_after(stopwatch.to_first_text)
+        try:
+            save_measures(self._conn, message.id, bill.total(), stopwatch)
+        except sqlite3.Error:
+            logger.exception("What a reply cost was not saved")
 
     async def _answer(self, message: UnansweredMessage, running: RunningReply) -> bool:
         """Save the reply to one message, only when it is complete, and tell if it is.
@@ -391,6 +424,16 @@ class Chats:
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
+
+
+def count_cost(metrics: Metrics, bill: Bill) -> None:
+    """Count what is on a bill, and say in the log when a model has no price."""
+    metrics.spent(bill)
+    if bill.unpriced:
+        logger.warning(
+            "No price for %s in helpdeskly/pricing.py: the cost leaves it out.",
+            ", ".join(sorted(bill.unpriced)),
+        )
 
 
 # FastAPI runs a dependency that is not async in a thread of its own. These wait
@@ -578,8 +621,10 @@ def close_conversation(
         )
 
 
-async def file_tickets(conn: sqlite3.Connection, client: anthropic.Anthropic) -> None:
-    """File the ticket of each conversation that ended.
+async def file_tickets(
+    conn: sqlite3.Connection, client: anthropic.Anthropic, metrics: Metrics
+) -> None:
+    """File the ticket of each conversation that ended, and count what it cost.
 
     The ticket only counts what customers ask about: what a person must
     answer was handed off during the conversation. When the API fails, the
@@ -593,7 +638,13 @@ async def file_tickets(conn: sqlite3.Connection, client: anthropic.Anthropic) ->
         try:
             ticket = None
             if ended.turns:
-                ticket = await asyncio.to_thread(write_ticket, client, ended.turns)
+                with metered() as bill:
+                    try:
+                        ticket = await asyncio.to_thread(
+                            write_ticket, client, ended.turns
+                        )
+                    finally:
+                        count_cost(metrics, bill)
             close_conversation(conn, ended, ticket)
         except (
             anthropic.APIStatusError,
@@ -611,11 +662,13 @@ async def file_tickets(conn: sqlite3.Connection, client: anthropic.Anthropic) ->
             close_conversation(conn, ended, None)
 
 
-async def keep_tidy(conn: sqlite3.Connection, client: anthropic.Anthropic) -> None:
+async def keep_tidy(
+    conn: sqlite3.Connection, client: anthropic.Anthropic, metrics: Metrics
+) -> None:
     """File tickets and delete old conversations, now and every TIDY_EVERY_SECONDS."""
     while True:
         try:
-            await file_tickets(conn, client)
+            await file_tickets(conn, client, metrics)
         except Exception:
             logger.exception("The tickets were not filed")
         try:
@@ -669,7 +722,7 @@ def create_app(client: anthropic.Anthropic, payments: Payments) -> FastAPI:
         ):
             app.state.chats = chats = Chats(conn, payments, tracer, metrics)
             chats.answer_waiting()
-            tidying = asyncio.create_task(keep_tidy(conn, client))
+            tidying = asyncio.create_task(keep_tidy(conn, client, metrics))
             try:
                 yield
             finally:

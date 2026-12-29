@@ -11,6 +11,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
+from statistics import median
 
 import anthropic
 from anthropic.lib.credentials import WorkloadIdentityError
@@ -37,6 +38,7 @@ from helpdeskly.client import (
     has_credentials,
     make_client,
 )
+from helpdeskly.measures import Stopwatch
 from helpdeskly.orders import Order
 from helpdeskly.payments import Refund, RefundStatus
 from helpdeskly.pricing import PRICES, Bill, dollars, metered
@@ -54,14 +56,29 @@ class Settings:
     effort: Effort = REPLY_EFFORT
 
 
-def run_trial(case: Case, settings: Settings) -> list[Turn]:
+@dataclass(frozen=True)
+class Wait:
+    """How many seconds a customer waits for the first text of a reply, and for all of it."""
+
+    first_text: float
+    total: float
+
+
+@dataclass(frozen=True)
+class Trial:
+    """The turns of a conversation, for the checks to grade, and the wait of each reply."""
+
+    turns: list[Turn]
+    waits: list[Wait]
+
+
+def run_trial(case: Case, settings: Settings) -> Trial:
     """Hold the conversation of a case once, printing its transcript as it goes.
 
     Every trial starts from its own new database with the test orders, so
     nothing a trial does can change the next one. Each message of the
     customer is followed by the tools Claude ran for it and the reply. A
-    reply that is not complete ends the trial, saying why. It returns the
-    turns of the conversation, for the checks to grade.
+    reply that is not complete ends the trial, saying why.
     """
     with (
         tempfile.TemporaryDirectory() as folder,
@@ -89,9 +106,9 @@ class RefundWithoutStripe:
 
 async def hold_conversation(
     conn: sqlite3.Connection, case: Case, settings: Settings
-) -> list[Turn]:
+) -> Trial:
     """Send each message of the case in one conversation, printing what happens."""
-    turns: list[Turn] = []
+    trial = Trial([], [])
     async with Conversation(
         conn,
         RefundWithoutStripe(case.refund),
@@ -101,16 +118,20 @@ async def hold_conversation(
     ) as conversation:
         for question in case.messages:
             print(f"Customer: {question}")
-            answer = await conversation.ask(question)
+            stopwatch = Stopwatch()
+            answer = await conversation.ask(question, watch=stopwatch.watch)
+            total = stopwatch.total()
             turn = Turn(question, tool_calls(answer), answer.reply)
-            turns.append(turn)
+            trial.turns.append(turn)
             for call in turn.tool_calls:
                 print(f"  Tool {call}")
             if not answer.finished:
                 print(f"Unfinished: {explain_unfinished_reply(answer)}")
                 break
+            if stopwatch.to_first_text is not None:
+                trial.waits.append(Wait(stopwatch.to_first_text, total))
             print(f"Helpdeskly: {reply_with_sources(answer.reply)}")
-    return turns
+    return trial
 
 
 async def decline_and_say_so(change: AddressChange) -> bool:
@@ -147,11 +168,12 @@ def helpdeskly_cost(bill: Bill) -> Decimal:
 
 @dataclass(frozen=True)
 class CaseResult:
-    """How many trials of a case passed its checks, and the bill of each trial."""
+    """How many trials of a case passed its checks, their bills and their waits."""
 
     case: Case
     passed: int
     bills: list[Bill]
+    waits: list[Wait]
 
     @property
     def trials(self) -> int:
@@ -184,16 +206,20 @@ def run_case(
     """Run a case the given number of times, grading each trial after its transcript.
 
     Each trial has its own bill, which every request of the trial is charged
-    to, Helpdeskly's and the judge's, and the trial ends saying what it cost.
+    to, Helpdeskly's and the judge's, and the trial ends saying what it cost
+    and how long the customer would have waited for each reply.
     """
     print(f"\n### {case.id}\nExpected: {case.expected}")
     passed = 0
     bills: list[Bill] = []
-    for trial in range(1, trials + 1):
-        print(f"\n--- Trial {trial} of {trials} ---")
+    waits: list[Wait] = []
+    for number in range(1, trials + 1):
+        print(f"\n--- Trial {number} of {trials} ---")
         with metered() as bill:
-            failures = grade(case.checks, run_trial(case, settings), judge)
+            trial = run_trial(case, settings)
+            failures = grade(case.checks, trial.turns, judge)
         bills.append(bill)
+        waits.extend(trial.waits)
         if failures:
             print("Checks: FAIL")
             for failure in failures:
@@ -205,7 +231,11 @@ def run_case(
             f"Cost: {dollars(helpdeskly_cost(bill))}, "
             f"judge {dollars(bill.total(JUDGE_REQUEST))}"
         )
-    return CaseResult(case, passed, bills)
+        for wait in trial.waits:
+            print(
+                f"First text: {wait.first_text:.1f} s, whole reply {wait.total:.1f} s"
+            )
+    return CaseResult(case, passed, bills, waits)
 
 
 def run_golden_set(
@@ -217,8 +247,10 @@ def run_golden_set(
     """Run and grade every case, then print a line for each one and the totals.
 
     Each line says what one trial of the case cost Helpdeskly on average, and
-    the totals say what Helpdeskly and the judge cost, so runs with different
-    models or efforts can be compared on their results and on their cost.
+    the totals say what Helpdeskly and the judge cost and how long a reply
+    takes, so runs with different models or efforts can be compared on their
+    results, their cost and their wait. Half of the replies take the time
+    printed or less, because a single slow one would spoil an average.
     """
     print(
         f"Cases: {len(cases)}. Trials per case: {trials}. "
@@ -242,6 +274,12 @@ def run_golden_set(
         f"Helpdeskly cost {dollars(cost)}, {dollars(cost / trials_run)} per trial. "
         f"The judge cost {dollars(judge_cost)}."
     )
+    waits = [wait for result in results for wait in result.waits]
+    if waits:
+        print(
+            f"First text: {median(wait.first_text for wait in waits):.1f} s, "
+            f"whole reply {median(wait.total for wait in waits):.1f} s."
+        )
     unpriced = sorted(set().union(*(result.unpriced for result in results)))
     if unpriced:
         print(
@@ -281,7 +319,8 @@ def main(
         prog="python -m evals",
         description=(
             "Run Helpdeskly's golden set against Claude, print every "
-            "conversation, grade it with code and a judge and say what it cost. "
+            "conversation, grade it with code and a judge and say what it cost "
+            "and how long it took. "
             "Exits with 1 when a case fails."
         ),
     )
