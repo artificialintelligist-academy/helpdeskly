@@ -1,0 +1,50 @@
+# An authority to try HTTPS on this computer: Pebble, the test server of Let's
+# Encrypt. No browser trusts it. A shop with a domain of its own takes this file
+# out of kustomization.yaml, as README.md explains.
+#
+# It is in the pod of the entrance, so nobody else can ask it for a certificate.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: entrance
+spec:
+  template:
+    spec:
+      # The domain only exists on this computer, so Pebble learns here where it is.
+      hostAliases:
+        - ip: 127.0.0.1
+          hostnames: [helpdeskly.localhost]
+      initContainers:
+        - name: pebble
+          image: pebble
+          args: [-config, /pebble/pebble.json, -strict]
+          # It starts before nginx and goes on next to it.
+          restartPolicy: Always
+          env:
+            # Pebble waits some seconds on purpose, as a real authority does.
+            - name: PEBBLE_VA_NOSLEEP
+              value: "1"
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          securityContext:
+            runAsUser: 10001
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: pebble
+              mountPath: /pebble
+      containers:
+        - name: nginx
+          volumeMounts:
+            - name: pebble
+              mountPath: /pebble
+      volumes:
+        - name: pebble
+          configMap:
+            name: pebble

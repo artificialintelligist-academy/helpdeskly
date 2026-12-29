@@ -682,7 +682,7 @@ kubectl --namespace helpdeskly rollout status deployment/entrance --timeout=5m
 kubectl --namespace helpdeskly exec web-0 -- helpdeskly seed
 ```
 
-The chat page is at <http://localhost:8010>. Every command of Helpdeskly works after `kubectl --namespace helpdeskly exec --stdin --tty web-0 -- helpdeskly`, such as `handoffs`, `costs` or `chat`, except `pay-test-orders`: the shop's checkout and its key are not in the cluster, so nobody has paid for the test orders there. `kubectl --namespace helpdeskly logs web-0` shows the server's log.
+The chat page is at <https://helpdeskly.localhost>, on the ports 80 and 443 of this computer, a few seconds after the last command: that is what its certificate takes. The browser warns that it does not know who signed it, and [HTTPS](#https) explains why. Go on to the page from the warning's advanced options. Every command of Helpdeskly works after `kubectl --namespace helpdeskly exec --stdin --tty web-0 -- helpdeskly`, such as `handoffs`, `costs` or `chat`, except `pay-test-orders`: the shop's checkout and its key are not in the cluster, so nobody has paid for the test orders there. `kubectl --namespace helpdeskly logs web-0` shows the server's log.
 
 **Check that the walls are there.** Kubernetes takes the network's rules, but the cluster's network is what applies them, and one that does not says nothing. So ask the sandbox to go out to the internet:
 
@@ -700,6 +700,7 @@ It has the same programs as [the sandbox](#running-it-in-a-sandbox), except the 
 | Each service has its walls | [`walls.yaml`](k8s/walls.yaml) puts them in every pod, and the namespace refuses a pod without them |
 | The gateway takes the keys from `.env` | The gateway takes them from a Secret of the cluster, which is made from `.env` |
 | All the visitors can look like one | The entrance sees the address of each one |
+| The page has no HTTPS, because it opens only from this computer | The page has HTTPS, and only HTTPS |
 
 - **Each visitor has their own limit.** Kubernetes normally puts an address of its own in the place of the visitor's. The entrance limits [the messages of each address](#the-chat-page), so one visitor who wrote too much would leave all the others without a reply. `externalTrafficPolicy: Local`, in [`entrance.yaml`](k8s/entrance.yaml), [keeps the real one](https://kubernetes.io/docs/tutorials/services/source-ip/). When something else stands in front of the entrance, such as a cloud's HTTP load balancer, the entrance sees the address of that instead, and nginx has to be told [whom to believe](https://nginx.org/en/docs/http/ngx_http_realip_module.html).
 - **The sandbox does not even have DNS.** A program that goes wrong could send data out in the names it asks for. Kubernetes gives the addresses of the gateway and the relay in variables, and it needs no others.
@@ -725,13 +726,51 @@ kubectl --namespace helpdeskly rollout restart deployment/gateway
 
 What it does not do yet:
 
-- the page has no HTTPS, so do not open it to the internet;
+- HTTPS ends at the entrance. From there to `web`, inside the cluster, nothing is encrypted. With more than one machine, some companies encrypt that part too;
+- nobody tells the team when a certificate cannot be renewed. nginx tries again on its own and writes why in `kubectl --namespace helpdeskly logs deployment/entrance --container nginx`;
 - on Docker Desktop, everybody who comes from this computer has the same address. In a server each visitor has their own;
 - the database is on the disk of one machine. If that machine is lost, so is the database;
 - whoever can read the Secrets of the cluster can read the keys. A company keeps them in a vault, such as its cloud's, and the cluster takes them from there;
 - programs could run from `/tmp`, which the sandbox forbids and the files of Kubernetes cannot;
 - the limit of threads for each pod is in [`kind.yaml`](k8s/kind.yaml), because Kubernetes sets it for the whole machine. On another cluster, whoever manages it has to set [`podPidsLimit`](https://kubernetes.io/docs/concepts/policy/pid-limiting/);
 - the policies let the pods ask the usual DNS of a cluster. One with [NodeLocal DNSCache](https://kubernetes.io/docs/tasks/administer-cluster/nodelocaldns/) has another DNS on each machine, and `network.yaml` has to allow its address too, or the page answers 502.
+
+### HTTPS
+
+Without HTTPS, whoever is on the way between a customer and the shop, such as somebody on the same Wi-Fi, can read the chat. They can also read the cookie, and [the cookie opens the conversation](#the-chat-page). With HTTPS all of it is encrypted, and the browser checks that it talks to the shop and not to somebody who pretends to be it.
+
+For that check the shop needs a certificate: an authority that browsers know signs that the domain is the shop's. nginx gets it with its [ACME module](https://nginx.org/en/docs/http/ngx_http_acme_module.html), in [`https.conf`](k8s/https.conf):
+
+1. nginx asks the authority for a certificate for the domain.
+2. The authority gives it a text and opens `http://<domain>/.well-known/acme-challenge/...`. Only who controls the domain can answer there with that text.
+3. nginx answers, gets the certificate and keeps it on a disk, so it does not ask for another one each time it starts.
+4. Well before it ends, nginx asks for the next one and uses it without a restart. Certificates last less and less: those of Let's Encrypt go [from 90 to 64 days](https://letsencrypt.org/2026/10/07/64-day-certs) in February 2027.
+
+And so that nothing travels without HTTPS:
+
+- whoever comes to the port 80 is sent to HTTPS;
+- the cookie is `Secure`: the browser sends it only with HTTPS;
+- the browser remembers for a year that the shop is only opened with HTTPS ([HSTS](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Strict-Transport-Security)), so it does not even try without it. Once customers have come in, there is no quick way back.
+
+**On this computer the authority is [Pebble](https://github.com/letsencrypt/pebble)**, the test server of [Let's Encrypt](https://letsencrypt.org/how-it-works/). Everything works as with the real one, but no browser knows Pebble, so the browser warns. Do not tell your computer to trust Pebble: its keys are public, for tests. To see a renewal, write 60 seconds in `validityPeriod`, in [`pebble.json`](k8s/pebble.json), delete the disk as below, apply and open the certificate in the browser twice, a minute apart.
+
+**To open a real shop** you need a domain that leads to the cluster, with the ports 80 and 443 reaching the two of the entrance. In a cloud, that is `type: LoadBalancer` in [`entrance.yaml`](k8s/entrance.yaml). Then change [`kustomization.yaml`](kustomization.yaml):
+
+| Where | What |
+| --- | --- |
+| `SHOP_DOMAIN` | your domain |
+| `ACME_URL` | `https://acme-v02.api.letsencrypt.org/directory` |
+| `ACME_CA` | `/etc/ssl/cert.pem`, the authorities that nginx's image knows |
+| `patches` | without the line of `k8s/pebble.yaml` |
+
+By doing this you accept Let's Encrypt's [terms](https://letsencrypt.org/repository/). It gives [few certificates a week](https://letsencrypt.org/docs/rate-limits/) for the same domain, so try first with its [staging server](https://letsencrypt.org/docs/staging-environment/), `https://acme-staging-v02.api.letsencrypt.org/directory`. A certificate that is still good stays on the disk whoever signed it, so when you change the authority, delete the disk too:
+
+```bash
+kubectl --namespace helpdeskly delete deployment/entrance persistentvolumeclaim/certificates
+kubectl apply --kustomize .
+```
+
+Many clusters use [cert-manager](https://cert-manager.io/docs/) instead, which gets the certificates of all their services. To answer the authority as here, it [needs](https://cert-manager.io/docs/configuration/acme/http01/) an Ingress controller or a Gateway API one in the place of this nginx. With one door only, nginx alone is enough.
 
 ## When the API fails
 

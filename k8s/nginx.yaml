@@ -13,7 +13,6 @@ spec:
         runAsGroup: 101
       containers:
         - name: nginx
-          image: nginx
           env:
             # Ask the cluster's DNS for the other services, by their whole name.
             - name: NGINX_ENTRYPOINT_LOCAL_RESOLVERS

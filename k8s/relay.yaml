@@ -26,6 +26,7 @@ spec:
     spec:
       containers:
         - name: nginx
+          image: nginx
           readinessProbe:
             tcpSocket:
               port: 4318

@@ -29,6 +29,7 @@ spec:
     spec:
       containers:
         - name: nginx
+          image: nginx
           env:
             # From the Secret made out of .env (see README.md).
             - name: ANTHROPIC_API_KEY
