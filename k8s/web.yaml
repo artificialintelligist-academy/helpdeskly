@@ -85,6 +85,14 @@ spec:
             # Kubernetes writes the address of each service in a variable.
             - name: HELPDESKLY_DATABASE_URL
               value: postgresql://helpdeskly@$(DATABASE_SERVICE_HOST)/helpdeskly
+            # For `helpdeskly mcp`, which only reads.
+            - name: HELPDESKLY_READER_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: database
+                  key: HELPDESKLY_READER_PASSWORD
+            - name: HELPDESKLY_READER_URL
+              value: postgresql://helpdeskly_reader:$(HELPDESKLY_READER_PASSWORD)@$(DATABASE_SERVICE_HOST)/helpdeskly
             # The gateway puts the real keys in their place.
             - name: ANTHROPIC_API_KEY
               value: kept-in-the-gateway

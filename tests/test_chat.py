@@ -275,9 +275,11 @@ def test_chat_ends_saying_how_to_go_on_with_the_conversation(
 
 
 def test_chat_resume_goes_on_where_the_conversation_was_left(
-    fake_api, customer, capsys
+    fake_api, customer, capsys, tmp_path, monkeypatch
 ):
     conversation_id = chat_once(fake_api, customer, capsys, QUESTION)
+    # The home folder is another one in the sandbox, with the same database.
+    monkeypatch.setattr("helpdeskly.agent.WORK_FOLDER", tmp_path / "sandbox")
     customer(FOLLOW_UP)
     fake_api.reply(reply(ORDER_ANSWER))
 

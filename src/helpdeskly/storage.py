@@ -24,6 +24,15 @@ DEFAULT_READER_URL = f"postgresql://helpdeskly_reader:{LOCAL}"
 MAX_CONNECTIONS = 4
 # When the database does not answer, a customer is told soon.
 TIMEOUT_SECONDS = 5
+# The same when the computer of the database is gone without a word. Without
+# these, the system would wait for minutes, and the whole page with it.
+TIMEOUTS = {
+    "connect_timeout": TIMEOUT_SECONDS,
+    "tcp_user_timeout": TIMEOUT_SECONDS * 1000,
+    "keepalives_idle": TIMEOUT_SECONDS,
+    "keepalives_interval": TIMEOUT_SECONDS,
+    "keepalives_count": 1,
+}
 
 type Connection = psycopg.Connection[DictRow]
 # The connections of a program to the database, which its threads share. Each
@@ -80,10 +89,13 @@ def open_database(url: str | None = None) -> Iterator[Database]:
     with ConnectionPool(
         url,
         connection_class=psycopg.Connection[DictRow],
-        kwargs={"row_factory": dict_row, "connect_timeout": TIMEOUT_SECONDS},
+        kwargs={"row_factory": dict_row, **TIMEOUTS},
         min_size=1,
         max_size=MAX_CONNECTIONS,
         timeout=TIMEOUT_SECONDS,
+        # The longer the database is away, the longer the pool waits between two
+        # tries. Giving up soon makes the next customer's request try at once.
+        reconnect_timeout=TIMEOUT_SECONDS,
         check=ConnectionPool.check_connection,
     ) as db:
         yield db

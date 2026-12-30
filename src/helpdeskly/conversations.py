@@ -14,6 +14,7 @@ KEEP_CONVERSATIONS_DAYS = 30
 # Nobody says goodbye on a web page, so a conversation ends when the customer
 # has written nothing for this long.
 CONVERSATION_ENDS_AFTER_MINUTES = 60
+PROJECT = "helpdeskly"
 
 
 class ConversationStore(SessionStore):
@@ -25,10 +26,16 @@ class ConversationStore(SessionStore):
     Claude Code. The pieces are kept as the SDK gives them, in the same
     order, and a piece the SDK sends twice after a failed attempt is kept
     once.
+
+    The SDK names the project of a conversation after the folder Claude works
+    in, which is another one in the sandbox or on another computer. They all
+    share the shop's database, so here every conversation is of the same
+    project. With None, the store keeps the SDK's name.
     """
 
-    def __init__(self, db: Database) -> None:
+    def __init__(self, db: Database, project: str | None = PROJECT) -> None:
         self._db = db
+        self._project = project
 
     async def append(self, key: SessionKey, entries: list[SessionStoreEntry]) -> None:
         with self._db.connection() as conn, conn.cursor() as cursor:
@@ -38,7 +45,7 @@ class ConversationStore(SessionStore):
                 "VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
                 [
                     (
-                        key["project_key"],
+                        self._project or key["project_key"],
                         key["session_id"],
                         key.get("subpath", ""),
                         entry.get("uuid"),
@@ -54,7 +61,11 @@ class ConversationStore(SessionStore):
                 "SELECT entry FROM conversation_entries "
                 "WHERE project_key = %s AND session_id = %s AND subpath = %s "
                 "ORDER BY id",
-                (key["project_key"], key["session_id"], key.get("subpath", "")),
+                (
+                    self._project or key["project_key"],
+                    key["session_id"],
+                    key.get("subpath", ""),
+                ),
             ).fetchall()
         return [row["entry"] for row in rows] or None
 
@@ -160,8 +171,15 @@ def forget_old_conversations(db: Database) -> int:
     email addresses, what the page shows or a handoff were kept. A
     conversation with a question that waits for the team is kept until a
     person answers it, however old it is.
+
+    Nobody writes in these tables until it ends, or what a customer sends
+    between the search and the deletion would be deleted too. Reading goes on.
     """
     with db.connection() as conn:
+        conn.execute(
+            "LOCK TABLE conversation_entries, conversation_emails, web_messages, "
+            "handoffs IN SHARE ROW EXCLUSIVE MODE"
+        )
         old = conn.execute(
             "SELECT session_id FROM ("
             "SELECT session_id, stored_at FROM conversation_entries "

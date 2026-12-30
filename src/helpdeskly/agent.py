@@ -75,9 +75,7 @@ MAX_TURNS = MAX_TOOL_ROUNDS + 1
 REPLY_EFFORT: Effort = "medium"
 REPLY_REQUEST = "Reply"
 COMPACT_AT_TOKENS = 150_000
-# The SDK finds a saved conversation by the folder Claude works in, so Claude
-# always works in the same one, an empty folder. Its path has to be the same
-# on every computer that goes on with the conversations.
+# Claude always works in the same folder, which is empty.
 WORK_FOLDER = Path.home() / ".helpdeskly" / "claude-work"
 SHOP_NAME = "Tostadero Norte"
 SYSTEM_PROMPT = f"""\
@@ -162,6 +160,7 @@ AGENT_ENVIRONMENT = {
     DATABASE_VARIABLE: "",
     READER_VARIABLE: "",
     "PGPASSWORD": "",
+    "HELPDESKLY_READER_PASSWORD": "",
     CHECKOUT_KEY_VARIABLE: "",
 }
 API_ERRORS = {

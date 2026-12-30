@@ -121,6 +121,7 @@ def test_claude_code_gets_no_stripe_key_and_no_database(tmp_path):
     assert options.env["HELPDESKLY_DATABASE_URL"] == ""
     assert options.env["HELPDESKLY_READER_URL"] == ""
     assert options.env["PGPASSWORD"] == ""
+    assert options.env["HELPDESKLY_READER_PASSWORD"] == ""
 
 
 def hold_two_sittings(fake_api, store):

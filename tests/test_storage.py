@@ -152,6 +152,15 @@ def test_the_database_can_restart_while_a_program_uses_it():
         assert storage.count_orders(db) == 0
 
 
+def test_a_connection_does_not_wait_for_a_computer_that_is_gone():
+    # Without these, the system waits for minutes, and the whole page with it.
+    with storage.open_database() as db, db.connection() as conn:
+        settings = conn.info.get_parameters()
+
+    assert settings["tcp_user_timeout"] == "5000"
+    assert settings["keepalives_idle"] == "5"
+
+
 @pytest.mark.parametrize("status", OrderStatus)
 def test_the_database_takes_every_status_of_an_order(status):
     order = replace(TEST_ORDERS[2], status=status)

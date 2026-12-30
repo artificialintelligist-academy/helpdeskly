@@ -183,7 +183,7 @@ and `chat --resume` with that id goes on where the conversation was left. The id
 
 Claude Code keeps transcripts as files in its own folder, which Helpdeskly deletes when each conversation ends, so the SDK copies every piece of the transcript to a [session store](https://code.claude.com/docs/en/agent-sdk/session-storage) as well: `ConversationStore` keeps them in the shop's database, in the `conversation_entries` table. To resume, the SDK reads the conversation back from there. How it works:
 
-- The SDK finds a stored conversation by the folder Claude works in, so Claude always works in the same one, `~/.helpdeskly/claude-work`. On another computer its path has to be the same.
+- The SDK files each conversation under the folder Claude works in, which is another one in the sandbox or on another computer. They share the database, so `ConversationStore` files all of them under the same name, and a conversation goes on wherever it started.
 - The returns policy is already in a conversation that goes on, so it is not sent again.
 - Conversations hold the customers' personal data, and the SDK never deletes anything from a store, so Helpdeskly does: before each chat starts, and every hour while the chat page runs, it deletes the conversations untouched for 30 days. One with a question that still [waits for the team](#handing-a-question-off-to-the-team) is kept until 30 days after it is answered, so nobody is forgotten.
 - If a piece of the conversation cannot be saved, the chat goes on and the log says so: that conversation cannot go on another day.
@@ -766,7 +766,7 @@ It has the same programs as [the sandbox](#running-it-in-a-sandbox), except the 
 - **There is one copy of the page.** The orders are in the database, but the replies being written are in the memory of the page, so a second copy [refuses to start](#the-chat-page). When its pod ends, Kubernetes starts it again. The page is gone for some seconds, connects again on its own and [answers what was waiting](#the-chat-page).
 - **The image stays on this computer.** It is built here and loaded into the cluster. A real shop keeps it in a private registry, because Claude Code is inside it.
 
-After changing the code, build and load the image again and run `kubectl --namespace helpdeskly rollout restart statefulset/web`. After changing a file of `k8s/` or `sandbox/`, run `kubectl apply --kustomize .` again.
+After changing the code, build and load the image again and run `kubectl --namespace helpdeskly rollout restart statefulset/web`. After changing a file of `k8s/` or `sandbox/`, run `kubectl apply --kustomize .` again. A cluster from before the shop had PostgreSQL has to be deleted and made again, because Kubernetes does not let a StatefulSet change its disks.
 
 Jaeger, Prometheus and the mailbox have no sign-in, so no port of theirs is open. This opens the mailbox's, at <http://localhost:8025>, until Ctrl+C. The others are `service/jaeger 16686` and `service/prometheus 9090`:
 

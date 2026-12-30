@@ -75,6 +75,16 @@ def test_helpdeskly_works_in_the_sandbox():
     assert result.stdout == "Added 5 test orders.\n"
 
 
+def test_the_teams_lookups_read_the_same_database():
+    code = """
+from helpdeskly import storage
+with storage.open_database(storage.reader_url()) as db, db.connection() as conn:
+    print(conn.execute("SELECT current_user AS me").fetchone()["me"])
+"""
+
+    assert in_sandbox(code) == "helpdeskly_reader"
+
+
 def test_it_does_not_run_as_root():
     assert in_sandbox("import os; print(os.getuid())") == "10001"
 

@@ -12,7 +12,7 @@ from helpdeskly import storage
 from helpdeskly.cli import main
 from helpdeskly.guards import MAX_FAILED_LOOKUPS
 from helpdeskly.handoffs import hand_off
-from helpdeskly.mcp_server import HANDOFFS_AT_ONCE, mcp_server
+from helpdeskly.mcp_server import DATABASE_AWAY, HANDOFFS_AT_ONCE, mcp_server
 from helpdeskly.policy import returns_policy
 
 LUCIA_1042 = {"order_number": 1042, "email": "lucia.martin@example.com"}
@@ -119,6 +119,19 @@ def test_the_team_can_look_up_an_order_blocked_for_customers():
     result = call("find_order", LUCIA_1042)
 
     assert json.loads(result.content[0].text)["found"]
+
+
+def test_an_assistant_is_told_that_the_database_does_not_answer(monkeypatch, caplog):
+    monkeypatch.setenv(
+        "HELPDESKLY_READER_URL",
+        "postgresql://helpdeskly_reader@127.0.0.1:1/helpdeskly",
+    )
+
+    result = call("find_order", LUCIA_1042)
+
+    assert result.is_error
+    assert result.content[0].text == DATABASE_AWAY
+    assert "The database does not answer" in caplog.messages
 
 
 def test_the_mcp_command_serves_an_assistant_without_any_key():

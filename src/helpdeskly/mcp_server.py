@@ -1,9 +1,11 @@
 """The shop's lookups, served over MCP to the assistants the shop's team uses."""
 
 import json
+import logging
 from dataclasses import asdict
 from importlib.metadata import version
 
+import psycopg
 from jsonschema import Draft202012Validator
 from mcp.server import Server, ServerRequestContext
 from mcp.server.stdio import stdio_server
@@ -33,6 +35,11 @@ from helpdeskly.tools import (
     answer_tool_call,
 )
 
+DATABASE_AWAY = (
+    "The shop's database does not answer, so nothing could be looked up. It is "
+    "a problem on the shop's side and says nothing about the order. Tell "
+    "the person to check that the database is running, and to ask again later."
+)
 INSTRUCTIONS = (
     "Look up the orders of the online shop Tostadero Norte for the shop's own "
     "team, who answer its customers, and read the questions that Helpdeskly "
@@ -112,6 +119,9 @@ SERVED_TOOLS = {
 }
 
 
+logger = logging.getLogger(__name__)
+
+
 class NoPayments:
     """Payments for a server that gives no money back, so it needs no Stripe key."""
 
@@ -161,9 +171,13 @@ async def call_tool(
     errors = Draft202012Validator(shop_tool.input_schema).iter_errors(args)
     if messages := [error.message for error in errors]:
         return error_result(f"Input validation error: {'; '.join(messages)}")
-    with storage.open_database(storage.reader_url()) as db:
-        shop = Shop(db, NoPayments(), look_up=find_any_order)
-        result = await answer_tool_call(shop, shop_tool, args)
+    try:
+        with storage.open_database(storage.reader_url()) as db:
+            shop = Shop(db, NoPayments(), look_up=find_any_order)
+            result = await answer_tool_call(shop, shop_tool, args)
+    except psycopg.OperationalError:
+        logger.exception("The database does not answer")
+        return error_result(DATABASE_AWAY)
     return CallToolResult.model_validate(result, by_name=True)
 
 

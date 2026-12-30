@@ -1,4 +1,5 @@
 import asyncio
+import threading
 from contextlib import ExitStack
 
 from claude_agent_sdk.testing import run_session_store_conformance
@@ -23,7 +24,7 @@ def test_the_store_keeps_the_agent_sdks_contract():
         def new_store():
             url = contracts.enter_context(new_database())
             db = contracts.enter_context(storage.open_database(url))
-            return ConversationStore(db)
+            return ConversationStore(db, project=None)
 
         asyncio.run(run_session_store_conformance(new_store))
 
@@ -95,6 +96,26 @@ def test_conversations_untouched_for_30_days_are_forgotten():
             for table in kept_in:
                 rows = conn.execute(f"SELECT session_id FROM {table}").fetchall()
                 assert [row["session_id"] for row in rows] == ["recent"], table
+
+
+def test_a_message_that_comes_while_old_conversations_are_deleted_is_kept():
+    with storage.open_database() as db:
+        asyncio.run(ConversationStore(db).append(KEY, [{"type": "user", "uuid": "1"}]))
+        with db.connection() as conn:
+            conn.execute(
+                "UPDATE conversation_entries SET stored_at = now() - interval '31 days'"
+            )
+        forgetting = threading.Thread(target=forget_old_conversations, args=[db])
+        with db.connection() as conn:
+            conn.execute(
+                "INSERT INTO web_messages (session_id, question) "
+                "VALUES ('conversation-1', 'I am back')"
+            )
+            forgetting.start()
+            forgetting.join(timeout=0.5)
+        forgetting.join()
+
+        assert asyncio.run(ConversationStore(db).load(KEY)) is not None
 
 
 def test_a_conversation_a_customer_comes_back_to_is_kept_whole():

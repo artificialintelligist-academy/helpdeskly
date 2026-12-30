@@ -98,6 +98,8 @@ MAX_MESSAGES_PER_HOUR = 20
 # A customer who does not answer keeps the order as it was. The reply that waits
 # for them keeps its place, so it cannot be for long.
 CONFIRM_SECONDS = 120
+# When the database is away, the end of a reply is saved once it is back.
+SAVE_AGAIN_SECONDS = 5
 # The page can run for months, so it files tickets and looks for old
 # conversations all along.
 TIDY_EVERY_SECONDS = 60 * 60
@@ -389,21 +391,34 @@ class Chats:
                         logger.error(explain_agent_error(error))
                         continue
                     if reply is None:
-                        give_up(self._db, message)
+                        await self._save(give_up, message)
                         return False
-                    save_reply(self._db, message, reply)
+                    await self._save(save_reply, message, reply)
                     return True
                 logger.error("Message %d was left without a reply.", message.id)
         except AgentError as error:
             logger.error(explain_agent_error(error))
-            give_up(self._db, message)
+            await self._save(give_up, message)
         except Exception:
             logger.exception("The page could not answer a customer")
-            give_up(self._db, message)
+            await self._save(give_up, message)
         finally:
             del self._running[message.conversation_id]
             running.end()
         return False
+
+    async def _save(self, save: Callable[..., None], *end: Any) -> None:
+        """Save how a reply ended, and try again while the database is away.
+
+        Without it, the message would wait until the server starts again, and
+        be answered then, when the customer has already sent it again.
+        """
+        while True:
+            try:
+                return save(self._db, *end)
+            except psycopg.OperationalError as error:
+                logger.error("The end of a reply is not saved yet. %s", error)
+                await asyncio.sleep(SAVE_AGAIN_SECONDS)
 
     async def _ask(
         self, message: UnansweredMessage, running: RunningReply

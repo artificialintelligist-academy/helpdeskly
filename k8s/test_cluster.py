@@ -352,6 +352,17 @@ def test_a_new_entrance_has_the_same_certificate():
 
 
 @pytest.mark.usefixtures("cluster")
+def test_the_teams_lookups_read_the_same_database():
+    code = """
+from helpdeskly import storage
+with storage.open_database(storage.reader_url()) as db, db.connection() as conn:
+    print(conn.execute("SELECT current_user AS me").fetchone()["me"])
+"""
+
+    assert in_sandbox(code) == "helpdeskly_reader"
+
+
+@pytest.mark.usefixtures("cluster")
 def test_new_pods_find_the_same_orders():
     seed = ("exec", "web-0", "--", "helpdeskly", "seed")
     assert kubectl(*seed) == "Added 5 test orders.\n"

@@ -56,6 +56,8 @@ services:
       # Whoever gets into the sandbox can read this password, so it opens only
       # Helpdeskly's own database, as a user who is not its administrator.
       HELPDESKLY_DATABASE_URL: &database-url postgresql://helpdeskly:only-for-this-computer@database/helpdeskly
+      # For `helpdeskly mcp`, which only reads.
+      HELPDESKLY_READER_URL: postgresql://helpdeskly_reader:only-for-this-computer@database/helpdeskly
     networks: [inside, database]
     depends_on:
       migrate:

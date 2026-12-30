@@ -36,7 +36,7 @@ from fakes import (
 )
 from opentelemetry.proto.trace.v1.trace_pb2 import Status
 
-from helpdeskly import storage
+from helpdeskly import storage, web
 from helpdeskly.agent import COMPACTION_INSTRUCTIONS
 from helpdeskly.cli import main
 from helpdeskly.client import MAX_RETRIES, make_client
@@ -538,6 +538,33 @@ def test_messages_without_a_reply_get_no_ticket(busy_shop, fake_api, browser):
     assert tickets(0) == []
 
 
+@pytest.mark.parametrize(
+    ("save", "answer", "shown"),
+    [
+        ("save_reply", reply(ANSWER), ANSWER),
+        ("give_up", FakeError(400, "invalid_request_error", "Bad request"), None),
+    ],
+)
+def test_no_message_waits_for_ever_when_the_database_is_away_for_a_moment(
+    fake_api, browser, monkeypatch, save, answer, shown
+):
+    saved = getattr(web, save)
+    away = [psycopg.OperationalError("connection refused")] * 2
+
+    def save_when_it_is_back(*args):
+        if away:
+            raise away.pop()
+        saved(*args)
+
+    monkeypatch.setattr(web, "SAVE_AGAIN_SECONDS", 0.01)
+    monkeypatch.setattr(web, save, save_when_it_is_back)
+    fake_api.reply(answer)
+
+    assert chat(browser, QUESTION) == [(QUESTION, shown)]
+    with storage.open_database() as db:
+        assert unanswered_messages(db) == []
+
+
 def wait_for_requests(fake_api, count):
     deadline = time.monotonic() + 30
     while len(fake_api.requests) < count:
@@ -946,15 +973,15 @@ def test_a_tool_that_fails_is_counted_although_the_customer_gets_a_reply(
 def test_customers_are_counted_when_the_database_takes_no_more(
     fake_api, numbers, shop, browser, monkeypatch
 ):
-    def full_disk(*args):
-        raise psycopg.OperationalError("database or disk is full")
+    def refused(*args):
+        raise psycopg.DataError("PostgreSQL does not take this")
 
     fake_api.reply(reply(ANSWER))
-    monkeypatch.setattr("helpdeskly.web.save_reply", full_disk)
-    monkeypatch.setattr("helpdeskly.web.give_up", full_disk)
+    monkeypatch.setattr("helpdeskly.web.save_reply", refused)
+    monkeypatch.setattr("helpdeskly.web.give_up", refused)
     assert chat(browser, QUESTION) == [(QUESTION, None)]
 
-    monkeypatch.setattr("helpdeskly.web.add_message", full_disk)
+    monkeypatch.setattr("helpdeskly.web.add_message", refused)
     assert browser.post("/api/messages", json={"text": QUESTION}).status_code == 500
 
     shop.stop()
