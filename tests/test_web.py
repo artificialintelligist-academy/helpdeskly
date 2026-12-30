@@ -608,6 +608,59 @@ def test_a_message_waits_while_the_database_is_away(
     assert spoken(fake_api.requests[-1]) == [FIRST_CONTENT]
 
 
+def test_a_message_waits_when_its_conversation_cannot_be_read(
+    fake_api, browser, monkeypatch
+):
+    fake_api.reply(reply(ANSWER), reply(ORDER_ANSWER))
+    chat(browser, QUESTION)
+    load = web.ConversationStore.load
+    away = [psycopg.OperationalError("connection refused")]
+
+    async def load_when_it_is_back(*args):
+        if away:
+            raise away.pop()
+        return await load(*args)
+
+    monkeypatch.setattr(web, "TRY_AGAIN_SECONDS", 0.01)
+    monkeypatch.setattr(web.ConversationStore, "load", load_when_it_is_back)
+
+    assert chat(browser, FOLLOW_UP)[-1] == (FOLLOW_UP, ORDER_ANSWER)
+
+
+def test_the_page_goes_on_while_the_messages_wait_for_the_database(
+    fake_api, customers, monkeypatch
+):
+    away = [psycopg.OperationalError("connection refused")] * 3
+    start, asked, back = web.start_attempt, threading.Event(), threading.Event()
+    asking = []
+
+    def start_when_it_is_back(*args):
+        if away:
+            raise away.pop()
+        return start(*args)
+
+    def slow_answer(db):
+        asking.append(1)
+        asked.set()
+        return back.wait(timeout=10)
+
+    monkeypatch.setattr(web, "TRY_AGAIN_SECONDS", 0.01)
+    monkeypatch.setattr(web, "start_attempt", start_when_it_is_back)
+    monkeypatch.setattr(web, "database_answers", slow_answer)
+    fake_api.reply(*[reply(ANSWER)] * 3)
+    for customer in customers:
+        send(customer)
+    assert asked.wait(timeout=10)
+    time.sleep(0.2)
+
+    assert customers[0].get("/", timeout=2).status_code == 200
+    assert len(asking) == 1
+
+    back.set()
+    for customer in customers:
+        assert answered(customer) == [(QUESTION, ANSWER)]
+
+
 def wait_for_requests(fake_api, count):
     deadline = time.monotonic() + 30
     while len(fake_api.requests) < count:

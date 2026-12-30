@@ -244,9 +244,10 @@ class Chats:
     replies that customers got and the ones they did not. What each reply cost
     and how long the customer waited for it is kept next to the message.
 
-    Everything runs in one thread, except the calls to Stripe and the
-    requests for tickets. The database answers in less than a millisecond, so
-    that thread waits for it.
+    Everything runs in one thread, except the calls to Stripe, the requests
+    for tickets, the store of the conversations and the wait for a database
+    that is away. The database answers in less than a millisecond, so that
+    thread waits for it.
     """
 
     def __init__(
@@ -264,6 +265,7 @@ class Chats:
         self._tasks: set[asyncio.Task[None]] = set()
         self._places = asyncio.Semaphore(MAX_REPLIES)
         self._line: list[RunningReply] = []
+        self._asking = asyncio.Lock()
 
     def messages(self, conversation_id: str) -> list[dict[str, Any]]:
         """Each message of the customer with its reply, None when there is none."""
@@ -397,9 +399,11 @@ class Chats:
                     except (AgentStopped, ClaudeSDKError) as error:
                         logger.error(explain_agent_error(error))
                         continue
-                    except psycopg.OperationalError as error:
+                    except Exception as error:
+                        if not database_is_away(error):
+                            raise
                         logger.error("A message waits for the database. %s", error)
-                        await asyncio.sleep(TRY_AGAIN_SECONDS)
+                        await self._wait_for_database()
                         continue
                     if reply is None:
                         await self._save(give_up, message)
@@ -429,6 +433,18 @@ class Chats:
                 return save(self._db, *end)
             except psycopg.OperationalError as error:
                 logger.error("The end of a reply is not saved yet. %s", error)
+                await self._wait_for_database()
+
+    async def _wait_for_database(self) -> None:
+        """Wait until the database answers, without stopping the page.
+
+        One message asks in a thread, for all the ones that wait. If each one
+        asked on its own, the page would stop for so long that Kubernetes would
+        start it again.
+        """
+        await asyncio.sleep(TRY_AGAIN_SECONDS)
+        async with self._asking:
+            while not await asyncio.to_thread(database_answers, self._db):
                 await asyncio.sleep(TRY_AGAIN_SECONDS)
 
     async def _ask(
@@ -457,6 +473,25 @@ class Chats:
         for task in self._tasks:
             task.cancel()
         await asyncio.gather(*self._tasks, return_exceptions=True)
+
+
+def database_is_away(error: Exception) -> bool:
+    """Tell whether an error comes from a database that does not answer.
+
+    The Agent SDK wraps the errors of the store it reads a conversation from.
+    """
+    return isinstance(error, psycopg.OperationalError) or isinstance(
+        error.__cause__, psycopg.OperationalError
+    )
+
+
+def database_answers(db: Database) -> bool:
+    try:
+        with db.connection() as conn:
+            conn.execute("SELECT 1")
+    except psycopg.OperationalError:
+        return False
+    return True
 
 
 def count_cost(metrics: Metrics, bill: Bill) -> None:

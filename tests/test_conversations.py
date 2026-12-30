@@ -51,6 +51,23 @@ def test_the_store_keeps_any_character():
         assert asyncio.run(store.load(KEY)) == [entry]
 
 
+def test_the_page_goes_on_while_a_conversation_is_saved():
+    with storage.open_database() as db:
+        store = ConversationStore(db)
+
+        async def save_behind_a_lock():
+            with db.connection() as conn:
+                conn.execute("LOCK TABLE conversation_entries")
+                saving = asyncio.create_task(store.append(KEY, [{"type": "user"}]))
+                await asyncio.sleep(0.2)
+                assert not saving.done()
+            await saving
+
+        asyncio.run(save_behind_a_lock())
+
+        assert asyncio.run(store.load(KEY)) == [{"type": "user"}]
+
+
 def test_conversations_untouched_for_30_days_are_forgotten():
     kept_in = (
         "conversation_entries",

@@ -1,5 +1,6 @@
 """Where the conversations with customers are kept, so they can go on another day."""
 
+import asyncio
 from dataclasses import dataclass
 from typing import Any
 
@@ -31,6 +32,9 @@ class ConversationStore(SessionStore):
     in, which is another one in the sandbox or on another computer. They all
     share the shop's database, so here every conversation is of the same
     project. With None, the store keeps the SDK's name.
+
+    It works in threads of its own. When the database is away, the SDK tries
+    several times to save each piece, and the chat page must not stop for it.
     """
 
     def __init__(self, db: Database, project: str | None = PROJECT) -> None:
@@ -38,6 +42,12 @@ class ConversationStore(SessionStore):
         self._project = project
 
     async def append(self, key: SessionKey, entries: list[SessionStoreEntry]) -> None:
+        await asyncio.to_thread(self._append, key, entries)
+
+    async def load(self, key: SessionKey) -> list[SessionStoreEntry] | None:
+        return await asyncio.to_thread(self._load, key)
+
+    def _append(self, key: SessionKey, entries: list[SessionStoreEntry]) -> None:
         with self._db.connection() as conn, conn.cursor() as cursor:
             cursor.executemany(
                 "INSERT INTO conversation_entries "
@@ -55,7 +65,7 @@ class ConversationStore(SessionStore):
                 ],
             )
 
-    async def load(self, key: SessionKey) -> list[SessionStoreEntry] | None:
+    def _load(self, key: SessionKey) -> list[SessionStoreEntry] | None:
         with self._db.connection() as conn:
             rows = conn.execute(
                 "SELECT entry FROM conversation_entries "
