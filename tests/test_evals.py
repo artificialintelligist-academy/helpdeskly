@@ -26,6 +26,7 @@ from evals import golden_set
 from evals.golden_set import load_cases
 from evals.harness import main
 from evals.jsonl import InvalidEvalFile
+from helpdeskly import storage
 from helpdeskly.pricing import PRICES
 
 SHIPPED = "Your order 1042 is on its way with Northline Express."
@@ -339,7 +340,7 @@ def test_a_trial_holds_every_message_of_a_case_in_one_conversation(fake_api):
 
 
 def test_each_trial_starts_from_its_own_database_with_the_test_orders(
-    fake_api, database
+    fake_api,
 ):
     replies = [tool_reply(find_order_call("toolu_01", 1042)), text_reply(SHIPPED)]
     fake_api.reply(*replies * 2)
@@ -351,7 +352,8 @@ def test_each_trial_starts_from_its_own_database_with_the_test_orders(
 
     results = [conversation(fake_api.requests[i])[-1]["content"][0] for i in (1, 3)]
     assert all(json.loads(result["content"][0]["text"])["found"] for result in results)
-    assert not database.exists()
+    with storage.open_database() as db:
+        assert storage.count_orders(db) == 0
 
 
 def test_trials_runs_each_case_that_many_times(fake_api, capsys):

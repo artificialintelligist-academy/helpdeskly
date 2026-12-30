@@ -1,11 +1,15 @@
 import os
 
+import psycopg
 import pytest
 from fake_api import FakeApi
 from fake_collector import FakeCollector
 from fake_stripe import STRIPE_TEST_KEY
+from psycopg.conninfo import make_conninfo
 
+from evals.databases import new_database
 from helpdeskly.metrics import METRICS_ENDPOINT_VARIABLE
+from helpdeskly.storage import open_database, reader_url
 
 TEST_KEY = "sk-ant-a••••••••••••••••••••••"
 # Claude Code sends the key in a header, which takes only ASCII characters.
@@ -24,12 +28,36 @@ CREDENTIAL_VARIABLES = (
 )
 
 
+@pytest.fixture(scope="session")
+def test_database():
+    """Make one database for all the tests, never the shop's."""
+    with new_database() as url:
+        yield url
+
+
 @pytest.fixture(autouse=True)
-def database(tmp_path, monkeypatch):
-    """Give every test its own empty database, never the one in the home folder."""
-    path = tmp_path / "helpdeskly.db"
-    monkeypatch.setenv("HELPDESKLY_DB", str(path))
-    return path
+def database(test_database, monkeypatch):
+    """Give every test the database of the tests, with its tables empty."""
+    with psycopg.connect(test_database) as conn:
+        tables = conn.execute(
+            "SELECT string_agg(quote_ident(tablename), ', ') FROM pg_tables "
+            "WHERE schemaname = 'public' AND tablename != 'alembic_version'"
+        ).fetchone()[0]
+        conn.execute(f"TRUNCATE {tables} RESTART IDENTITY")
+        name = conn.info.dbname
+    monkeypatch.setenv("HELPDESKLY_DATABASE_URL", test_database)
+    monkeypatch.setenv(
+        "HELPDESKLY_READER_URL", make_conninfo(reader_url(), dbname=name)
+    )
+    return test_database
+
+
+@pytest.fixture(autouse=True)
+def work_folder(tmp_path, monkeypatch):
+    """Make Claude work in a folder of the test, and not in the home folder."""
+    folder = tmp_path / "claude-work"
+    monkeypatch.setattr("helpdeskly.agent.WORK_FOLDER", folder)
+    return folder
 
 
 @pytest.fixture
@@ -93,3 +121,12 @@ def numbers(monkeypatch):
     collector.start()
     yield collector
     collector.stop()
+
+
+@pytest.fixture
+def crowd():
+    """The database, with room for many customers at the same moment."""
+    with open_database() as db:
+        db.resize(20, 20)
+        db.wait()
+        yield db

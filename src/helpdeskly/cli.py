@@ -4,14 +4,13 @@ import argparse
 import asyncio
 import logging
 import os
-import sqlite3
 import sys
 from collections.abc import Sequence
-from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
 
 import anthropic
+import psycopg
 import stripe
 import uvicorn
 from claude_agent_sdk import ClaudeSDKError
@@ -47,6 +46,7 @@ from helpdeskly.conversations import (
 from helpdeskly.handoffs import mark_answered, open_handoffs
 from helpdeskly.mcp_server import serve
 from helpdeskly.measures import WORST, report, spread_of
+from helpdeskly.migrate import migrate
 from helpdeskly.orders import format_price
 from helpdeskly.payments import (
     CHECKOUT_KEY_VARIABLE,
@@ -106,14 +106,21 @@ def doctor() -> int:
     return 0
 
 
+def migrate_database() -> int:
+    """Create the tables of the database, or change the ones an older version left."""
+    migrate()
+    print("The database is up to date.")
+    return 0
+
+
 def seed() -> int:
     """Load the test shop's orders into an empty database."""
-    with closing(storage.connect()) as conn:
-        added = add_test_orders(conn)
+    with storage.open_database() as db:
+        added = add_test_orders(db)
     if added:
-        print(f"Added {added} test orders to {storage.db_path()}.")
+        print(f"Added {added} test orders.")
     else:
-        print(f"{storage.db_path()} already has orders, nothing to add.")
+        print("The database already has orders, nothing to add.")
     return 0
 
 
@@ -128,8 +135,8 @@ def pay_test_orders(checkout: stripe.StripeClient | None) -> int:
         if not keys_are_set(CHECKOUT_KEY_VARIABLE):
             return 1
         checkout = make_stripe_client(os.environ[CHECKOUT_KEY_VARIABLE])
-    with closing(storage.connect()) as conn:
-        orders = storage.orders_without_payment(conn)
+    with storage.open_database() as db:
+        orders = storage.orders_without_payment(db)
         if not orders:
             print("Every order already has a payment, nothing to pay.")
         for order in orders:
@@ -141,7 +148,7 @@ def pay_test_orders(checkout: stripe.StripeClient | None) -> int:
                     file=sys.stderr,
                 )
                 return 1
-            storage.set_payment(conn, order.number, payment_id)
+            storage.set_payment(db, order.number, payment_id)
             print(
                 f"Paid order {order.number}: "
                 f"{format_price(order.total_cents)} with {payment_id}."
@@ -180,10 +187,10 @@ def ask(
         return 1
     client = client or make_client()
     payments = payments_of(stripe_client)
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db:
         try:
             with uploaded_attachments(client, attachments) as files:
-                answer = asyncio.run(answer_once(conn, payments, question, files))
+                answer = asyncio.run(answer_once(db, payments, question, files))
         except (anthropic.APIStatusError, anthropic.APIConnectionError) as error:
             print(explain_api_error(error), file=sys.stderr)
             return 1
@@ -192,19 +199,17 @@ def ask(
             return 1
         if not show_reply(answer):
             return 1
-        return file_ticket(client, conn, [Turn(question, reply_text(answer.reply))])
+        return file_ticket(client, db, [Turn(question, reply_text(answer.reply))])
 
 
 async def answer_once(
-    conn: sqlite3.Connection,
+    db: storage.Database,
     payments: Payments,
     question: str,
     attachments: Sequence[AttachmentBlock],
 ) -> Answer:
     """Answer a conversation of a single message, with the files attached to it."""
-    async with Conversation(
-        conn, payments, confirm=confirm_in_terminal
-    ) as conversation:
+    async with Conversation(db, payments, confirm=confirm_in_terminal) as conversation:
         return await conversation.ask(question, attachments)
 
 
@@ -231,9 +236,9 @@ def chat(
     client = client or make_client()
     payments = payments_of(stripe_client)
     turns: list[Turn] = []
-    with closing(storage.connect()) as conn:
-        forget_old_conversations(conn)
-        if resume is not None and not conversation_exists(conn, resume):
+    with storage.open_database() as db:
+        forget_old_conversations(db)
+        if resume is not None and not conversation_exists(db, resume):
             print(
                 f"There is no conversation {resume}. Conversations are kept "
                 f"for {KEEP_CONVERSATIONS_DAYS} days after their last message.",
@@ -242,17 +247,17 @@ def chat(
             return 1
         print(f"Write {EXIT_WORD} or press Ctrl+D to end the chat.", file=sys.stderr)
         try:
-            exit_code = asyncio.run(hold_chat(conn, payments, turns, resume))
+            exit_code = asyncio.run(hold_chat(db, payments, turns, resume))
         except (AgentError, ClaudeSDKError) as error:
             print(explain_agent_error(error), file=sys.stderr)
             exit_code = 1
         if not turns:
             return exit_code
-        return file_ticket(client, conn, turns) or exit_code
+        return file_ticket(client, db, turns) or exit_code
 
 
 async def hold_chat(
-    conn: sqlite3.Connection,
+    db: storage.Database,
     payments: Payments,
     turns: list[Turn],
     resume: str | None,
@@ -267,16 +272,16 @@ async def hold_chat(
     if question is None:
         return 0
     async with Conversation(
-        conn,
+        db,
         payments,
         confirm=confirm_in_terminal,
-        store=ConversationStore(conn),
+        store=ConversationStore(db),
         resume=resume,
     ) as conversation:
         try:
             return await answer_each_message(conversation, question, turns)
         finally:
-            if conversation_exists(conn, conversation.id):
+            if conversation_exists(db, conversation.id):
                 print(
                     "To go on with this conversation later, run: "
                     f"helpdeskly chat --resume {conversation.id}",
@@ -350,7 +355,7 @@ def show_reply(answer: Answer) -> bool:
 
 
 def file_ticket(
-    client: anthropic.Anthropic, conn: sqlite3.Connection, turns: Sequence[Turn]
+    client: anthropic.Anthropic, db: storage.Database, turns: Sequence[Turn]
 ) -> int:
     """File one ticket for the conversation and return the exit code.
 
@@ -366,7 +371,7 @@ def file_ticket(
     except TicketNotFiled as error:
         print(f"No ticket filed. {error}", file=sys.stderr)
         return 1
-    storage.add_ticket(conn, *questions_and_replies(turns), ticket)
+    storage.add_ticket(db, *questions_and_replies(turns), ticket)
     return 0
 
 
@@ -396,9 +401,9 @@ def web(
 
 def tickets() -> int:
     """Count the tickets filed so far, by category."""
-    with closing(storage.connect()) as conn:
-        counts = storage.count_tickets(conn)
-        needing_person = storage.count_tickets_needing_person(conn)
+    with storage.open_database() as db:
+        counts = storage.count_tickets(db)
+        needing_person = storage.count_tickets_needing_person(db)
     print(f"Tickets: {sum(counts.values())}")
     for category, count in counts.items():
         print(f"  {category}: {count}")
@@ -408,14 +413,14 @@ def tickets() -> int:
 
 def handoffs(answered: int | None) -> int:
     """List the questions that wait for the team, or take one off the list."""
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db:
         if answered is not None:
-            if not mark_answered(conn, answered):
+            if not mark_answered(db, answered):
                 print(f"No open handoff has the id {answered}.", file=sys.stderr)
                 return 1
             print(f"Handoff {answered} is answered.")
             return 0
-        waiting = open_handoffs(conn)
+        waiting = open_handoffs(db)
     print(f"Waiting for the team: {len(waiting)}")
     for handoff in waiting:
         print(f"\n#{handoff.id}, {handoff.created_at} UTC, reply to {handoff.reply_to}")
@@ -437,8 +442,8 @@ def costs(hours: int | None) -> int:
         hours, period = KEEP_CONVERSATIONS_DAYS * 24, f"{KEEP_CONVERSATIONS_DAYS} days"
     else:
         period = "hour" if hours == 1 else f"{hours} hours"
-    with closing(storage.connect()) as conn:
-        measured = report(conn, hours)
+    with storage.open_database() as db:
+        measured = report(db, hours)
     print(
         f"Conversations of the last {period}: "
         f"{len(measured.conversations)}, {dollars(measured.cost)} in total"
@@ -552,6 +557,9 @@ def main(
         type=int,
         help="the port to listen on (default: %(default)s)",
     )
+    commands.add_parser(
+        "migrate", help="create the tables of the database, or bring them up to date"
+    )
     commands.add_parser("seed", help="load the test shop's orders")
     commands.add_parser(
         "pay-test-orders",
@@ -584,12 +592,36 @@ def main(
     )
     args = parser.parse_args(argv)
     configure_logging(args.verbose)
+    try:
+        return run(args, client, stripe_client)
+    except psycopg.OperationalError as error:
+        print(
+            f"The database does not answer: {error}\n"
+            "To start the one of this computer, run: "
+            "docker compose up --detach --wait database",
+            file=sys.stderr,
+        )
+    except psycopg.errors.UndefinedTable:
+        print(
+            "The database has no tables yet. Run: helpdeskly migrate", file=sys.stderr
+        )
+    return 1
+
+
+def run(
+    args: argparse.Namespace,
+    client: anthropic.Anthropic | None,
+    stripe_client: stripe.StripeClient | None,
+) -> int:
+    """Run the command that was asked for, and return its exit code."""
     if args.command == "ask":
         return ask(args.question, args.attach, client, stripe_client)
     if args.command == "chat":
         return chat(client, stripe_client, args.resume)
     if args.command == "web":
         return web(client, stripe_client, args.host, args.port)
+    if args.command == "migrate":
+        return migrate_database()
     if args.command == "seed":
         return seed()
     if args.command == "pay-test-orders":

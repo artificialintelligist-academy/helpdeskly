@@ -4,7 +4,6 @@ import asyncio
 import inspect
 import json
 import logging
-import sqlite3
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date
@@ -29,6 +28,7 @@ from helpdeskly.guards import (
 from helpdeskly.handoffs import TooManyOpenHandoffs, hand_off
 from helpdeskly.orders import RETURN_WINDOW_DAYS, Order, format_price, shop_today
 from helpdeskly.payments import Payments, RefundStatus
+from helpdeskly.storage import Database
 
 ORDER_INPUT_SCHEMA = {
     "type": "object",
@@ -205,7 +205,7 @@ TOO_MANY_OPEN_HANDOFFS = (
 
 
 # Finds an order by its number and the email used to place it.
-type FindOrder = Callable[[sqlite3.Connection, int, str], Order | None]
+type FindOrder = Callable[[Database, int, str], Order | None]
 # Gets the name of a tool that failed, to count it.
 type ToolFailed = Callable[[str], None]
 
@@ -225,7 +225,7 @@ class Shop:
     tool_failed gets its name.
     """
 
-    conn: sqlite3.Connection
+    db: Database
     payments: Payments
     conversation: str | None = None
     look_up: FindOrder = find_customer_order
@@ -234,7 +234,7 @@ class Shop:
 
 def find_order(shop: Shop, order_number: int, email: str) -> str:
     """Describe the order for Claude as JSON, or say that none matches."""
-    order = shop.look_up(shop.conn, order_number, email)
+    order = shop.look_up(shop.db, order_number, email)
     if order is None:
         return NOT_FOUND
     return json.dumps(
@@ -261,7 +261,7 @@ def find_order(shop: Shop, order_number: int, email: str) -> str:
 
 def track_shipment(shop: Shop, order_number: int, email: str) -> str:
     """Describe where the order's parcel is as JSON, or say that none matches."""
-    order = shop.look_up(shop.conn, order_number, email)
+    order = shop.look_up(shop.db, order_number, email)
     if order is None:
         return NOT_FOUND
     shipment = order.shipment
@@ -294,7 +294,7 @@ def check_return(
     `today` is only for tests: Claude cannot send it, because the input schema
     does not allow extra properties.
     """
-    order = shop.look_up(shop.conn, order_number, email)
+    order = shop.look_up(shop.db, order_number, email)
     if order is None:
         return NOT_FOUND
     return_by = order.return_by
@@ -332,9 +332,7 @@ def address_change(shop: Shop, tool_input: dict[str, Any]) -> AddressChange | No
     if not Draft202012Validator(CHANGE_ADDRESS_INPUT_SCHEMA).is_valid(tool_input):
         return None
     try:
-        order = shop.look_up(
-            shop.conn, tool_input["order_number"], tool_input["email"]
-        )
+        order = shop.look_up(shop.db, tool_input["order_number"], tool_input["email"])
     except TooManyFailedLookups:
         return None
     if order is None or not order.can_change_delivery_address:
@@ -348,14 +346,14 @@ def change_delivery_address(
     shop: Shop, order_number: int, email: str, address: str
 ) -> str:
     """Send the order to the new address and say as JSON whether it was changed."""
-    order = shop.look_up(shop.conn, order_number, email)
+    order = shop.look_up(shop.db, order_number, email)
     if order is None:
         return NOT_FOUND
     if not order.can_change_delivery_address:
         return json.dumps(
             {"found": True, "changed": False, "order_status": order.status}
         )
-    storage.change_delivery_address(shop.conn, order.number, address)
+    storage.change_delivery_address(shop.db, order.number, address)
     return json.dumps({"found": True, "changed": True, "delivery_address": address})
 
 
@@ -366,7 +364,7 @@ async def refund_order(shop: Shop, order_number: int, email: str) -> str:
     next: Claude reads it right before it writes the reply. Stripe is asked in
     a thread of its own, so the other customers do not wait for its answer.
     """
-    order = shop.look_up(shop.conn, order_number, email)
+    order = shop.look_up(shop.db, order_number, email)
     if order is None:
         return NOT_FOUND
     if not order.can_be_refunded:
@@ -380,9 +378,7 @@ async def refund_order(shop: Shop, order_number: int, email: str) -> str:
         )
     refund = await asyncio.to_thread(shop.payments.refund, order)
     if refund.approval_request_id is not None:
-        storage.set_approval_request(
-            shop.conn, order.number, refund.approval_request_id
-        )
+        storage.set_approval_request(shop.db, order.number, refund.approval_request_id)
     answer: dict[str, Any] = {
         "found": True,
         "order_status": order.status,
@@ -406,7 +402,7 @@ def hand_off_to_team(
     """
     if shop.conversation is None:
         raise ValueError("Only a customer's conversation can be handed off.")
-    hand_off(shop.conn, shop.conversation, reply_to, order_number, summary)
+    hand_off(shop.db, shop.conversation, reply_to, order_number, summary)
     return HANDED_OFF
 
 
@@ -517,7 +513,7 @@ def shop_server(shop: Shop) -> McpSdkServerConfig:
     """The shop's tools, served to Claude from inside Helpdeskly's own process.
 
     The Agent SDK offers tools to Claude through MCP servers. This one runs
-    in-process, so its tools read the same database connection as the rest
+    in-process, so its tools use the same connections to the database as the rest
     of Helpdeskly, and Claude calls each one as mcp__shop__<name>.
     """
     return create_sdk_mcp_server(

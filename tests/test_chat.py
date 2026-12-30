@@ -1,7 +1,6 @@
 import io
 import json
 import re
-from contextlib import closing
 
 import pytest
 from fake_api import FakeError
@@ -129,9 +128,9 @@ def test_chat_files_one_ticket_for_the_whole_conversation(
     assert message["content"] == conversation_for_ticket(
         ticket_key, (QUESTION, ANSWER), (FOLLOW_UP, ORDER_ANSWER)
     )
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db, db.connection() as conn:
         rows = conn.execute("SELECT question, reply, summary FROM tickets").fetchall()
-    assert [tuple(row) for row in rows] == [
+    assert [tuple(row.values()) for row in rows] == [
         (
             f"{QUESTION}\n\n{FOLLOW_UP}",
             f"{ANSWER}\n\n{ORDER_ANSWER}",
@@ -159,7 +158,7 @@ def test_chat_asks_the_customer_to_confirm_between_their_messages(
     assert capsys.readouterr().out.endswith(
         f"  To:   {NEW_ADDRESS}\nConfirm? [y/N] Done.\n> {ANSWER}\n> \n"
     )
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db, db.connection() as conn:
         assert storage.get_order(conn, 1044).delivery_address == NEW_ADDRESS
 
 
@@ -317,9 +316,9 @@ def test_chat_forgets_the_conversations_untouched_for_30_days(
     fake_api, customer, capsys
 ):
     conversation_id = chat_once(fake_api, customer, capsys, QUESTION)
-    with closing(storage.connect()) as conn, conn:
+    with storage.open_database() as db, db.connection() as conn:
         conn.execute(
-            "UPDATE conversation_entries SET stored_at = datetime('now', '-31 days')"
+            "UPDATE conversation_entries SET stored_at = now() - interval '31 days'"
         )
     customer(FOLLOW_UP)
 

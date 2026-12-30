@@ -5,6 +5,45 @@
 name: helpdeskly
 
 services:
+  # The shop's database. The terminal, the tests and the evals use it too, and
+  # they need nothing else: `docker compose up --detach --wait database`.
+  database:
+    image: postgres:18.7-trixie@sha256:6ffe8a1f493d046f17c6ba72238347d9b9c63bf90d1dd385ecee394942eaf8bc
+    environment:
+      # It opens only from this computer and its orders are made up, so these are
+      # not secrets. In Kubernetes they are (see k8s/keys.sh).
+      POSTGRES_PASSWORD: only-for-this-computer
+      HELPDESKLY_PASSWORD: only-for-this-computer
+      HELPDESKLY_READER_PASSWORD: only-for-this-computer
+    volumes:
+      - database:/var/lib/postgresql
+      - ./sandbox/database:/docker-entrypoint-initdb.d:ro
+    networks: [database, this-computer]
+    ports:
+      # The usual port of PostgreSQL. README.md says how to use another one.
+      - "127.0.0.1:${HELPDESKLY_DATABASE_PORT:-5432}:5432"
+    restart: unless-stopped
+    healthcheck:
+      # Enters the shop's database: PostgreSQL alone would say that it is ready
+      # even when the files of sandbox/database had failed.
+      test:
+        - CMD
+        - psql
+        - --host=127.0.0.1
+        - --username=helpdeskly_reader
+        - --dbname=helpdeskly
+        - --command=SELECT 1
+      interval: 1s
+      retries: 60
+    user: postgres
+    read_only: true
+    tmpfs:
+      - /var/run/postgresql:mode=1777
+      - /tmp:mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 512m
+
   helpdeskly: &helpdeskly
     build: .
     image: helpdeskly
@@ -14,10 +53,13 @@ services:
       STRIPE_API_KEY: kept-in-the-gateway
       ANTHROPIC_BASE_URL: http://gateway:8080
       HELPDESKLY_STRIPE_URL: http://gateway:8081
-    volumes:
-      - data:/data
-    networks: [inside]
+      # Whoever gets into the sandbox can read this password, so it opens only
+      # Helpdeskly's own database, as a user who is not its administrator.
+      HELPDESKLY_DATABASE_URL: &database-url postgresql://helpdeskly:only-for-this-computer@database/helpdeskly
+    networks: [inside, database]
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       gateway:
         condition: service_healthy
     read_only: true
@@ -30,6 +72,17 @@ services:
     # is room for computers with more processors, where each reply takes more.
     pids_limit: 512
     mem_limit: 2g
+
+  # Brings the tables up to date and ends. Whatever uses the database waits for it.
+  migrate:
+    <<: *helpdeskly
+    command: [migrate]
+    environment:
+      HELPDESKLY_DATABASE_URL: *database-url
+    networks: [database]
+    depends_on:
+      database:
+        condition: service_healthy
 
   gateway: &nginx
     image: nginx:1.30.9-alpine-slim@sha256:2192246648c6f5e77d39051cc572201eca0eb006a4bad0347eeab4768415b682
@@ -210,10 +263,18 @@ services:
     command: [pay-test-orders]
     environment:
       STRIPE_CHECKOUT_KEY:
-    networks: [outside]
-    depends_on: []
+      HELPDESKLY_DATABASE_URL: *database-url
+    networks: [outside, database]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
 
 networks:
+  # Whoever uses the database is here. It has no way out.
+  database:
+    internal: true
+  # Docker opens a port to this computer only from a network with a way out.
+  this-computer:
   # Internal: nothing in it has a way out, except the gateway.
   inside:
     internal: true
@@ -222,5 +283,5 @@ networks:
   monitoring:
 
 volumes:
-  data:
+  database:
   metrics:

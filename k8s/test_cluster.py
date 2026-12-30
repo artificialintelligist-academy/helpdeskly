@@ -224,7 +224,24 @@ def test_the_namespace_refuses_a_pod_without_walls():
 
 
 @pytest.mark.usefixtures("cluster")
-def test_the_sandbox_reaches_only_the_gateway_and_the_relay():
+def test_the_database_has_its_own_passwords_and_they_never_change(tmp_path):
+    def passwords():
+        secret = json.loads(kubectl("get", "secret", "database", "--output", "json"))
+        return secret["data"]
+
+    before = passwords()
+    env_file = "".join(f"{name}={key}\n" for name, key in KEYS.items())
+    (tmp_path / ".env").write_text(env_file)
+
+    run("sh", str(ROOT / "k8s/keys.sh"), cwd=tmp_path)
+
+    assert passwords() == before
+    assert len(set(before.values())) == 3
+    assert {len(base64.b64decode(password)) for password in before.values()} == {64}
+
+
+@pytest.mark.usefixtures("cluster")
+def test_the_sandbox_reaches_only_the_gateway_the_relay_and_the_database():
     code = """
 import json, os, socket
 from concurrent.futures import ThreadPoolExecutor
@@ -246,6 +263,7 @@ with ThreadPoolExecutor() as pool:
 
     assert json.loads(in_sandbox(code)) == {
         "alertmanager": False,
+        "database": True,
         "dns": False,
         "entrance": False,
         "gateway": True,
@@ -334,11 +352,11 @@ def test_a_new_entrance_has_the_same_certificate():
 
 
 @pytest.mark.usefixtures("cluster")
-def test_a_new_pod_finds_the_same_database():
+def test_new_pods_find_the_same_orders():
     seed = ("exec", "web-0", "--", "helpdeskly", "seed")
-    assert kubectl(*seed) == "Added 5 test orders to /data/helpdeskly.db.\n"
+    assert kubectl(*seed) == "Added 5 test orders.\n"
 
-    kubectl("delete", "pod", "web-0")
+    kubectl("delete", "pod", "web-0", "database-0")
     wait_until_ready()
 
     assert "already has orders" in kubectl(*seed)
@@ -347,14 +365,13 @@ def test_a_new_pod_finds_the_same_database():
 @pytest.mark.usefixtures("cluster")
 def test_the_team_sees_the_traces_and_gets_the_emails():
     code = """
-from contextlib import closing
 from helpdeskly import storage
 from helpdeskly.handoffs import hand_off
 from helpdeskly.tracing import open_tracer
 with open_tracer() as tracer, tracer.start_as_current_span("reply"):
     pass
-with closing(storage.connect()) as conn:
-    hand_off(conn, "test", "lucia.martin@example.com", None, "Wants a gift box.")
+with storage.open_database() as db:
+    hand_off(db, "test", "lucia.martin@example.com", None, "Wants a gift box.")
 """
     in_sandbox(code)
 

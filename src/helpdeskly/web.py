@@ -4,7 +4,6 @@ import asyncio
 import hashlib
 import logging
 import secrets
-import sqlite3
 import time
 import uuid
 from collections.abc import (
@@ -14,12 +13,13 @@ from collections.abc import (
     Callable,
     Iterator,
 )
-from contextlib import asynccontextmanager, closing, contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Annotated, Any
 
 import anthropic
+import psycopg
 from anthropic.lib.credentials import WorkloadIdentityError
 from claude_agent_sdk import ClaudeSDKError
 from fastapi import (
@@ -60,6 +60,7 @@ from helpdeskly.measures import Stopwatch, save_measures
 from helpdeskly.metrics import Metrics, open_metrics
 from helpdeskly.payments import Payments
 from helpdeskly.pricing import Bill, metered
+from helpdeskly.storage import Database, Lock
 from helpdeskly.ticket_writer import (
     TicketNotFiled,
     Turn,
@@ -79,7 +80,6 @@ from helpdeskly.unanswered import (
 )
 
 PAGE = Path(__file__).parent / "page"
-LOCK_FILE = "web.lock"
 COOKIE = "helpdeskly_conversation"
 MAX_MESSAGE_CHARACTERS = 4000
 # Each reply runs a Claude Code of its own, which takes memory and a thread or
@@ -118,9 +118,18 @@ logger = logging.getLogger(__name__)
 
 
 class CustomerMessage(BaseModel):
-    """What the customer writes in the page, which cannot be only blanks."""
+    """What the customer writes in the page, which cannot be only blanks.
 
-    text: Annotated[str, Field(max_length=MAX_MESSAGE_CHARACTERS, pattern=r"\S")]
+    PostgreSQL keeps no text with the character NUL, which nobody writes.
+    """
+
+    text: Annotated[
+        str,
+        Field(
+            max_length=MAX_MESSAGE_CHARACTERS,
+            pattern=r"^[^\x00]*[^\s\x00][^\x00]*$",
+        ),
+    ]
 
 
 class Decision(BaseModel):
@@ -234,18 +243,18 @@ class Chats:
     and how long the customer waited for it is kept next to the message.
 
     Everything runs in one thread, except the calls to Stripe and the
-    requests for tickets, and shares one connection to the database, whose
-    transactions never wait for anything halfway.
+    requests for tickets. The database answers in less than a millisecond, so
+    that thread waits for it.
     """
 
     def __init__(
         self,
-        conn: sqlite3.Connection,
+        db: Database,
         payments: Payments,
         tracer: Tracer,
         metrics: Metrics,
     ) -> None:
-        self._conn = conn
+        self._db = db
         self._payments = payments
         self._tracer = tracer
         self._metrics = metrics
@@ -256,7 +265,7 @@ class Chats:
 
     def messages(self, conversation_id: str) -> list[dict[str, Any]]:
         """Each message of the customer with its reply, None when there is none."""
-        return web_conversation(self._conn, conversation_id)
+        return web_conversation(self._db, conversation_id)
 
     def running(self, conversation_id: str) -> RunningReply | None:
         """The reply Claude is writing in this conversation, if there is one."""
@@ -268,15 +277,13 @@ class Chats:
 
     def wrote_too_much(self, conversation_id: str) -> bool:
         """Tell whether the customer must wait before they write again."""
-        return (
-            messages_in_last_hour(self._conn, conversation_id) >= MAX_MESSAGES_PER_HOUR
-        )
+        return messages_in_last_hour(self._db, conversation_id) >= MAX_MESSAGES_PER_HOUR
 
     def answer(self, conversation_id: str, question: str) -> None:
         """Start to answer the customer, without waiting for the reply."""
         try:
-            message = add_message(self._conn, conversation_id, question)
-        except sqlite3.Error:
+            message = add_message(self._db, conversation_id, question)
+        except psycopg.Error:
             self.turn_away()
             raise
         self._start(message)
@@ -287,7 +294,7 @@ class Chats:
 
     def answer_waiting(self) -> None:
         """Start to answer the messages that waited when the server stopped."""
-        for message in unanswered_messages(self._conn):
+        for message in unanswered_messages(self._db):
             self._start(message)
 
     def _start(self, message: UnansweredMessage) -> None:
@@ -360,8 +367,8 @@ class Chats:
         if answered and stopwatch.to_first_text is not None:
             self._metrics.first_text_after(stopwatch.to_first_text)
         try:
-            save_measures(self._conn, message.id, bill.total(), stopwatch)
-        except sqlite3.Error:
+            save_measures(self._db, message.id, bill.total(), stopwatch)
+        except psycopg.Error:
             logger.exception("What a reply cost was not saved")
 
     async def _answer(self, message: UnansweredMessage, running: RunningReply) -> bool:
@@ -375,24 +382,24 @@ class Chats:
         """
         try:
             async with self._place(running):
-                while start_attempt(self._conn, message):
+                while start_attempt(self._db, message):
                     try:
                         reply = await self._ask(message, running)
                     except (AgentStopped, ClaudeSDKError) as error:
                         logger.error(explain_agent_error(error))
                         continue
                     if reply is None:
-                        give_up(self._conn, message)
+                        give_up(self._db, message)
                         return False
-                    save_reply(self._conn, message, reply)
+                    save_reply(self._db, message, reply)
                     return True
                 logger.error("Message %d was left without a reply.", message.id)
         except AgentError as error:
             logger.error(explain_agent_error(error))
-            give_up(self._conn, message)
+            give_up(self._db, message)
         except Exception:
             logger.exception("The page could not answer a customer")
-            give_up(self._conn, message)
+            give_up(self._db, message)
         finally:
             del self._running[message.conversation_id]
             running.end()
@@ -402,12 +409,12 @@ class Chats:
         self, message: UnansweredMessage, running: RunningReply
     ) -> str | None:
         """Ask Claude to answer the message. None means that it did not finish."""
-        kept = conversation_exists(self._conn, message.conversation_id)
+        kept = conversation_exists(self._db, message.conversation_id)
         async with Conversation(
-            self._conn,
+            self._db,
             self._payments,
             confirm=running.confirm,
-            store=ConversationStore(self._conn),
+            store=ConversationStore(self._db),
             resume=message.conversation_id if kept else None,
             new_id=None if kept else message.conversation_id,
             max_retries=API_RETRIES,
@@ -570,20 +577,22 @@ class EndedConversation:
     turns: list[Turn]
 
 
-def ended_conversations(conn: sqlite3.Connection) -> list[EndedConversation]:
+def ended_conversations(db: Database) -> list[EndedConversation]:
     """The conversations that ended and still have messages without a ticket.
 
     A customer who comes back after a ticket was filed gets another one, with
     the new messages only, as in a chat that goes on another day.
     """
-    with conn:
+    with db.connection() as conn:
         ended = conn.execute(
             "SELECT session_id, MAX(id) AS last_message_id, "
             "COALESCE(last_message_id, 0) AS in_a_ticket "
             "FROM web_messages LEFT JOIN web_tickets USING (session_id) "
             "WHERE id > COALESCE(last_message_id, 0) "
-            "GROUP BY session_id HAVING MAX(stored_at) < datetime('now', ?)",
-            (f"-{CONVERSATION_ENDS_AFTER_MINUTES} minutes",),
+            "GROUP BY session_id, in_a_ticket "
+            "HAVING MAX(stored_at) < now() - make_interval(mins => %s) "
+            "ORDER BY last_message_id",
+            (CONVERSATION_ENDS_AFTER_MINUTES,),
         ).fetchall()
         return [
             EndedConversation(
@@ -593,7 +602,7 @@ def ended_conversations(conn: sqlite3.Connection) -> list[EndedConversation]:
                     Turn(message["question"], message["reply"])
                     for message in conn.execute(
                         "SELECT question, reply FROM web_messages "
-                        "WHERE session_id = ? AND id > ? AND id <= ? "
+                        "WHERE session_id = %s AND id > %s AND id <= %s "
                         "AND reply IS NOT NULL ORDER BY id",
                         (
                             row["session_id"],
@@ -608,21 +617,22 @@ def ended_conversations(conn: sqlite3.Connection) -> list[EndedConversation]:
 
 
 def close_conversation(
-    conn: sqlite3.Connection, ended: EndedConversation, ticket: Ticket | None
+    db: Database, ended: EndedConversation, ticket: Ticket | None
 ) -> None:
     """Save the ticket, if there is one, and ask Claude for no other."""
-    with conn:
+    with db.connection() as conn:
         if ticket is not None:
             storage.insert_ticket(conn, *questions_and_replies(ended.turns), ticket)
         conn.execute(
-            "INSERT OR REPLACE INTO web_tickets (session_id, last_message_id) "
-            "VALUES (?, ?)",
+            "INSERT INTO web_tickets (session_id, last_message_id) "
+            "VALUES (%s, %s) ON CONFLICT (session_id) DO UPDATE SET "
+            "last_message_id = excluded.last_message_id",
             (ended.id, ended.last_message_id),
         )
 
 
 async def file_tickets(
-    conn: sqlite3.Connection, client: anthropic.Anthropic, metrics: Metrics
+    db: Database, client: anthropic.Anthropic, metrics: Metrics
 ) -> None:
     """File the ticket of each conversation that ended, and count what it cost.
 
@@ -634,7 +644,7 @@ async def file_tickets(
     get their ticket all the same. The request runs in a thread of its own,
     so the customers do not wait for it.
     """
-    for ended in ended_conversations(conn):
+    for ended in ended_conversations(db):
         try:
             ticket = None
             if ended.turns:
@@ -645,7 +655,7 @@ async def file_tickets(
                         )
                     finally:
                         count_cost(metrics, bill)
-            close_conversation(conn, ended, ticket)
+            close_conversation(db, ended, ticket)
         except (
             anthropic.APIStatusError,
             anthropic.APIConnectionError,
@@ -656,24 +666,24 @@ async def file_tickets(
             )
         except TicketNotFiled as error:
             logger.error("No ticket filed. %s", error)
-            close_conversation(conn, ended, None)
+            close_conversation(db, ended, None)
         except Exception:
             logger.exception("No ticket filed")
-            close_conversation(conn, ended, None)
+            close_conversation(db, ended, None)
 
 
 async def keep_tidy(
-    conn: sqlite3.Connection, client: anthropic.Anthropic, metrics: Metrics
+    db: Database, client: anthropic.Anthropic, metrics: Metrics
 ) -> None:
     """File tickets and delete old conversations, now and every TIDY_EVERY_SECONDS."""
     while True:
         try:
-            await file_tickets(conn, client, metrics)
+            await file_tickets(db, client, metrics)
         except Exception:
             logger.exception("The tickets were not filed")
         try:
-            forget_old_conversations(conn)
-        except sqlite3.Error:
+            forget_old_conversations(db)
+        except psycopg.Error:
             logger.exception("The old conversations were not deleted")
         await asyncio.sleep(TIDY_EVERY_SECONDS)
 
@@ -688,20 +698,25 @@ def only_page() -> Iterator[None]:
 
     A server answers the messages it finds waiting when it starts, and with
     two of them that would include the ones the other is answering. So the
-    server holds a lock on a file next to the database. The computer frees it
-    when the server ends, however it ends.
+    server holds a lock in the database, over a connection that does nothing
+    else. PostgreSQL frees it when the server ends, however it ends. When the
+    computer of the server is gone without a word, PostgreSQL finds out in a
+    minute, and not in the 2 hours it would take by default.
     """
-    folder = storage.db_path().parent
-    folder.mkdir(parents=True, exist_ok=True)
-    with closing(
-        sqlite3.connect(folder / LOCK_FILE, timeout=0, autocommit=True)
-    ) as lock:
-        try:
-            lock.execute("BEGIN EXCLUSIVE")
-        except sqlite3.OperationalError as error:
+    with psycopg.connect(
+        storage.database_url(),
+        autocommit=True,
+        connect_timeout=storage.TIMEOUT_SECONDS,
+        options="-c tcp_keepalives_idle=30 -c tcp_keepalives_interval=10 "
+        "-c tcp_keepalives_count=3",
+    ) as conn:
+        [free] = conn.execute(
+            "SELECT pg_try_advisory_lock(%s)", (Lock.PAGE,)
+        ).fetchone()
+        if not free:
             raise PageAlreadyOpen(
                 "Another `helpdeskly web` already serves the page of this database."
-            ) from error
+            )
         yield
 
 
@@ -716,13 +731,13 @@ def create_app(client: anthropic.Anthropic, payments: Payments) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         with (
-            closing(storage.connect()) as conn,
+            storage.open_database() as db,
             open_tracer() as tracer,
-            open_metrics() as metrics,
+            open_metrics(db) as metrics,
         ):
-            app.state.chats = chats = Chats(conn, payments, tracer, metrics)
+            app.state.chats = chats = Chats(db, payments, tracer, metrics)
             chats.answer_waiting()
-            tidying = asyncio.create_task(keep_tidy(conn, client, metrics))
+            tidying = asyncio.create_task(keep_tidy(db, client, metrics))
             try:
                 yield
             finally:

@@ -30,6 +30,13 @@ jobs:
       - name: Install
         run: uv sync --locked
 
+      - name: Start the database
+        run: docker compose up --detach --wait database
+        env:
+          # Compose asks for the keys of the gateway, which does not start here.
+          ANTHROPIC_API_KEY: not-used-here
+          STRIPE_API_KEY: not-used-here
+
       - name: Test
         run: uv run pytest -q
 

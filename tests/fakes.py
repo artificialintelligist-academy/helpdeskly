@@ -2,7 +2,8 @@
 
 import json
 import re
-from contextlib import closing
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import anthropic
 import httpx2
@@ -290,8 +291,8 @@ def fake_shop(conn, stripe=None):
 
 def order_1042():
     """What find_order returns for order 1042 of the test shop."""
-    with closing(storage.connect()) as conn:
-        return find_order(fake_shop(conn), 1042, "lucia.martin@example.com")
+    with storage.open_database() as db:
+        return find_order(fake_shop(db), 1042, "lucia.martin@example.com")
 
 
 def without_cache_control(blocks):
@@ -393,3 +394,15 @@ def batch_results(*results):
         text="".join(json.dumps(result) + "\n" for result in results),
         headers={"content-type": "application/binary", "request-id": REQUEST_ID},
     )
+
+
+def all_at_once(calls):
+    """Run each call in its own thread, all at the same moment, and give the results."""
+    start = threading.Barrier(len(calls))
+
+    def run(call):
+        start.wait()
+        return call()
+
+    with ThreadPoolExecutor(len(calls)) as threads:
+        return list(threads.map(run, calls))

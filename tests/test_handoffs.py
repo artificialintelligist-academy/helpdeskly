@@ -1,7 +1,7 @@
 """What Helpdeskly hands off to the shop's team, from the tool to the team's list."""
 
 import json
-from contextlib import closing
+from functools import partial
 
 import pytest
 from fake_api import FakeError
@@ -9,6 +9,7 @@ from fakes import (
     ANSWER,
     HANDOFF_SUMMARY,
     QUESTION,
+    all_at_once,
     claude_response,
     fake_client,
     find_order_call,
@@ -40,8 +41,8 @@ def ask(client=None):
 
 
 def waiting():
-    with closing(storage.connect()) as conn:
-        return open_handoffs(conn)
+    with storage.open_database() as db:
+        return open_handoffs(db)
 
 
 def last_tool_result(fake_api):
@@ -109,7 +110,7 @@ def test_a_customer_out_of_emails_can_still_be_handed_off(fake_api):
 
 
 def test_the_team_gets_a_question_once_with_its_last_summary():
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db:
         for conversation, order_number, summary in [
             ("one", 1044, "Wants a refund."),
             ("one", 1044, "Wants a refund and is in a hurry."),
@@ -117,7 +118,7 @@ def test_the_team_gets_a_question_once_with_its_last_summary():
             ("one", None, "Asks about decaf in big bags."),
             ("another", 1044, "Wants a refund."),
         ]:
-            hand_off(conn, conversation, MARCO, order_number, summary)
+            hand_off(db, conversation, MARCO, order_number, summary)
 
     assert [handoff.summary for handoff in waiting()] == [
         "Wants a refund and is in a hurry.",
@@ -135,11 +136,11 @@ def test_the_team_gets_a_question_once_with_its_last_summary():
     ids=["conversation", "address"],
 )
 def test_one_customer_cannot_fill_the_list_of_the_team(limit, conversation, email):
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db:
 
         def ask_the_team(number, summary="Wants a refund."):
             hand_off(
-                conn, conversation.format(number), email.format(number), number, summary
+                db, conversation.format(number), email.format(number), number, summary
             )
 
         for number in range(limit):
@@ -155,23 +156,36 @@ def test_one_customer_cannot_fill_the_list_of_the_team(limit, conversation, emai
     assert len(waiting()) == limit
 
 
+def test_questions_that_arrive_at_once_do_not_get_past_the_limit(crowd):
+    def ask_the_team(number):
+        try:
+            hand_off(crowd, f"conversation {number}", MARCO, None, "Decaf?")
+        except TooManyOpenHandoffs:
+            return False
+        return True
+
+    saved = all_at_once([partial(ask_the_team, number) for number in range(20)])
+
+    assert saved.count(True) == len(waiting()) == MAX_OPEN_PER_ADDRESS
+
+
 def test_an_open_question_cannot_move_to_an_address_with_too_many():
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db:
         for number in range(MAX_OPEN_PER_ADDRESS):
-            hand_off(conn, f"conversation {number}", MARCO, None, "Decaf?")
-        hand_off(conn, "one", "lucia.martin@example.com", None, "Decaf?")
+            hand_off(db, f"conversation {number}", MARCO, None, "Decaf?")
+        hand_off(db, "one", "lucia.martin@example.com", None, "Decaf?")
 
         with pytest.raises(TooManyOpenHandoffs):
-            hand_off(conn, "one", MARCO, None, "Big bags?")
+            hand_off(db, "one", MARCO, None, "Big bags?")
 
     last = waiting()[-1]
     assert (last.reply_to, last.summary) == ("lucia.martin@example.com", "Decaf?")
 
 
 def test_claude_is_told_when_a_question_does_not_reach_the_team(fake_api):
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db:
         for number in range(MAX_OPEN_PER_ADDRESS):
-            hand_off(conn, f"conversation {number}", MARCO.upper(), None, "Decaf?")
+            hand_off(db, f"conversation {number}", MARCO.upper(), None, "Decaf?")
     fake_api.reply(
         tool_call(hand_off_call("toolu_01A", 1044)),
         claude_response([{"type": "text", "text": ANSWER}]),
@@ -185,21 +199,21 @@ def test_claude_is_told_when_a_question_does_not_reach_the_team(fake_api):
 
 
 def test_a_question_asked_again_after_the_answer_waits_again():
-    with closing(storage.connect()) as conn:
-        hand_off(conn, "one", MARCO, 1044, "Wants a refund.")
+    with storage.open_database() as db:
+        hand_off(db, "one", MARCO, 1044, "Wants a refund.")
         main(["handoffs", "--answered", "1"])
-        hand_off(conn, "one", MARCO, 1044, "Did not get the refund.")
+        hand_off(db, "one", MARCO, 1044, "Did not get the refund.")
 
     assert [handoff.id for handoff in waiting()] == [2]
 
 
 def test_handoffs_lists_them_and_whether_each_order_matches_its_email(capsys):
     main(["seed"])
-    with closing(storage.connect()) as conn:
-        hand_off(conn, "one", "Marco.Rossi@example.com", 1044, "Wants a refund.")
-        hand_off(conn, "two", MARCO, 1042, "Lost the tracking number.")
-        hand_off(conn, "three", MARCO, None, "Asks about decaf.")
-        with conn:
+    with storage.open_database() as db:
+        hand_off(db, "one", "Marco.Rossi@example.com", 1044, "Wants a refund.")
+        hand_off(db, "two", MARCO, 1042, "Lost the tracking number.")
+        hand_off(db, "three", MARCO, None, "Asks about decaf.")
+        with db.connection() as conn:
             conn.execute("UPDATE handoffs SET created_at = '2026-12-27 20:15:00'")
     capsys.readouterr()
 
@@ -224,8 +238,8 @@ def test_handoffs_lists_them_and_whether_each_order_matches_its_email(capsys):
 
 @pytest.mark.parametrize("handoff_id", ["1", "9"], ids=["already answered", "unknown"])
 def test_only_an_open_handoff_can_be_answered(capsys, handoff_id):
-    with closing(storage.connect()) as conn:
-        hand_off(conn, "one", MARCO, 1044, "Wants a refund.")
+    with storage.open_database() as db:
+        hand_off(db, "one", MARCO, 1044, "Wants a refund.")
     assert main(["handoffs", "--answered", "1"]) == 0
 
     exit_code = main(["handoffs", "--answered", handoff_id])

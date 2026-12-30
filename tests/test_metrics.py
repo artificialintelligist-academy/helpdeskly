@@ -2,7 +2,6 @@
 
 import re
 import time
-from contextlib import closing
 from decimal import Decimal
 from pathlib import Path
 
@@ -33,18 +32,18 @@ NOTHING_HAPPENED = {
 
 
 @pytest.fixture
-def conn():
-    with closing(storage.connect()) as conn:
-        yield conn
+def db():
+    with storage.open_database() as db:
+        yield db
 
 
-def test_every_number_is_sent_before_anything_happens(numbers, conn):
-    with open_metrics():
+def test_every_number_is_sent_before_anything_happens(numbers, db):
+    with open_metrics(db):
         assert numbers.metrics == NOTHING_HAPPENED
 
 
-def test_the_metrics_count_replies_and_tools_that_fail(numbers, conn):
-    with open_metrics() as metrics:
+def test_the_metrics_count_replies_and_tools_that_fail(numbers, db):
+    with open_metrics(db) as metrics:
         metrics.reply_ended(answered=True)
         metrics.reply_ended(answered=True)
         metrics.reply_ended(answered=False)
@@ -58,8 +57,8 @@ def test_the_metrics_count_replies_and_tools_that_fail(numbers, conn):
     }
 
 
-def test_the_metrics_add_up_the_cost_and_the_slow_replies(numbers, conn):
-    with open_metrics() as metrics:
+def test_the_metrics_add_up_the_cost_and_the_slow_replies(numbers, db):
+    with open_metrics(db) as metrics:
         for seconds in (2.5, 40):
             metrics.first_text_after(seconds)
         metrics.spent(Bill({"Reply": Decimal("0.25"), "Ticket": Decimal("0.125")}))
@@ -73,19 +72,19 @@ def test_the_metrics_add_up_the_cost_and_the_slow_replies(numbers, conn):
     }
 
 
-def test_the_metrics_say_what_waits_for_claude_and_for_a_person(numbers, conn):
+def test_the_metrics_say_what_waits_for_claude_and_for_a_person(numbers, db):
     for seconds in (90, 400):
-        message = add_message(conn, f"conversation-{seconds}", "Where is my order?")
-        with conn:
+        message = add_message(db, f"conversation-{seconds}", "Where is my order?")
+        with db.connection() as conn:
             conn.execute(
-                "UPDATE web_messages SET stored_at = datetime('now', ?) WHERE id = ?",
+                "UPDATE web_messages SET stored_at = now() + %s::interval WHERE id = %s",
                 (f"-{seconds} seconds", message.id),
             )
     for order_number in (1042, 1043, 1044):
-        hand_off(conn, "conversation-1", "a@example.com", order_number, "Late.")
-    mark_answered(conn, 1)
+        hand_off(db, "conversation-1", "a@example.com", order_number, "Late.")
+    mark_answered(db, 1)
 
-    with open_metrics():
+    with open_metrics(db):
         pass
 
     waited = numbers.metrics[("helpdeskly.messages.longest_wait",)]
@@ -93,31 +92,31 @@ def test_the_metrics_say_what_waits_for_claude_and_for_a_person(numbers, conn):
     assert numbers.metrics[("helpdeskly.handoffs.open",)] == 2
 
 
-def test_the_metrics_are_sent_again_and_again(numbers, conn, monkeypatch):
+def test_the_metrics_are_sent_again_and_again(numbers, db, monkeypatch):
     monkeypatch.setattr("helpdeskly.metrics.EXPORT_EVERY_SECONDS", 0.05)
-    with open_metrics():
+    with open_metrics(db):
         deadline = time.monotonic() + 10
         while len(numbers.metrics_received) < 3:
             assert time.monotonic() < deadline, "The metrics were not sent"
             time.sleep(0.01)
 
 
-def test_the_metrics_never_stop_the_shop(numbers, conn):
+def test_the_metrics_never_stop_the_shop(numbers, db):
     numbers.stop()
 
-    with open_metrics() as metrics:
+    with open_metrics(db) as metrics:
         metrics.reply_ended(answered=True)
 
 
-def test_nothing_is_sent_until_someone_says_where(conn, monkeypatch):
+def test_nothing_is_sent_until_someone_says_where(db, monkeypatch):
     monkeypatch.delenv(METRICS_ENDPOINT_VARIABLE, raising=False)
 
-    with open_metrics() as metrics:
+    with open_metrics(db) as metrics:
         metrics.reply_ended(answered=True)
 
 
-def test_each_metric_has_an_alert_that_watches_it(numbers, conn):
-    with open_metrics():
+def test_each_metric_has_an_alert_that_watches_it(numbers, db):
+    with open_metrics(db):
         pass
 
     # Prometheus names them in its own way: the unit and the kind go at the end.

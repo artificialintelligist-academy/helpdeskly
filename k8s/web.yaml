@@ -9,16 +9,15 @@ spec:
   ports:
     - port: 8000
 ---
-# A StatefulSet keeps the same disk for its pod, and never starts the new pod
-# before the old one ends.
+# A StatefulSet never starts the new pod before the old one ends.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
   name: web
 spec:
   serviceName: web
-  # Only one. The database is a file on its disk, so a second copy would have
-  # another one: an empty shop.
+  # Only one. The orders are in the database, but the replies being written are
+  # in the memory of the page, so a second copy refuses to start.
   replicas: 1
   selector:
     matchLabels:
@@ -27,16 +26,47 @@ spec:
     metadata:
       labels:
         app: web
+      annotations:
+        # `kubectl exec` and `kubectl logs` mean this one when nobody says which.
+        kubectl.kubernetes.io/default-container: web
     spec:
       securityContext:
         runAsUser: 10001
         runAsGroup: 10001
-        fsGroup: 10001
       # No DNS: a program that goes wrong could send data out in the names it
       # asks for. The addresses it needs are in the variables below.
       dnsPolicy: None
       dnsConfig:
         nameservers: ["127.0.0.1"]
+      # Before the page starts, it waits for the database, and then the tables are
+      # brought up to date.
+      initContainers:
+        - name: wait
+          image: postgres
+          command:
+            - sh
+            - -c
+            - >-
+              until pg_isready --host="$DATABASE_SERVICE_HOST" --username=helpdeskly;
+              do sleep 1; done
+          resources:
+            limits:
+              memory: 64Mi
+        - name: migrate
+          image: helpdeskly
+          imagePullPolicy: Never
+          args: [migrate]
+          env:
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: database
+                  key: HELPDESKLY_PASSWORD
+            - name: HELPDESKLY_DATABASE_URL
+              value: postgresql://helpdeskly@$(DATABASE_SERVICE_HOST)/helpdeskly
+          resources:
+            limits:
+              memory: 512Mi
       containers:
         - name: web
           image: helpdeskly
@@ -44,12 +74,22 @@ spec:
           imagePullPolicy: Never
           args: [web, --host, 0.0.0.0]
           env:
+            # Whoever gets into the sandbox can read this password, so it opens
+            # only Helpdeskly's own database, as a user who is not its
+            # administrator.
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: database
+                  key: HELPDESKLY_PASSWORD
+            # Kubernetes writes the address of each service in a variable.
+            - name: HELPDESKLY_DATABASE_URL
+              value: postgresql://helpdeskly@$(DATABASE_SERVICE_HOST)/helpdeskly
             # The gateway puts the real keys in their place.
             - name: ANTHROPIC_API_KEY
               value: kept-in-the-gateway
             - name: STRIPE_API_KEY
               value: kept-in-the-gateway
-            # Kubernetes writes the address of each service in a variable.
             - name: ANTHROPIC_BASE_URL
               value: http://$(GATEWAY_SERVICE_HOST):8080
             - name: HELPDESKLY_STRIPE_URL
@@ -80,8 +120,6 @@ spec:
             limits:
               memory: 2Gi
           volumeMounts:
-            - name: data
-              mountPath: /data
             - name: tmp
               mountPath: /tmp
       volumes:
@@ -89,12 +127,3 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 256Mi
-  volumeClaimTemplates:
-    - metadata:
-        name: data
-      spec:
-        # One pod at a time, because it is one SQLite file.
-        accessModes: [ReadWriteOncePod]
-        resources:
-          requests:
-            storage: 1Gi

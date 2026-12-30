@@ -5,13 +5,13 @@ import json
 import os
 import signal
 import socket
-import sqlite3
 import subprocess
 import threading
 import time
 from contextlib import closing
 
 import httpx2
+import psycopg
 import pytest
 import uvicorn
 from fake_api import FakeError
@@ -244,7 +244,7 @@ def test_only_the_cookie_opens_the_conversation(fake_api, browser, shop_url):
 
 def conversation_ids():
     """The ids of the conversations of the page, as the shop's team sees them."""
-    with closing(storage.connect()) as conn, conn:
+    with storage.open_database() as db, db.connection() as conn:
         rows = conn.execute("SELECT DISTINCT session_id FROM web_messages")
         return [row["session_id"] for row in rows]
 
@@ -309,7 +309,7 @@ def test_the_customer_confirms_a_change_in_the_page(
     }
     assert ("decided", {"id": decision["id"]}) in list(events)
     assert answered(browser) == [(CHANGE_REQUEST, "Noted.")]
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db, db.connection() as conn:
         assert storage.get_order(conn, 1044).delivery_address == address
 
 
@@ -318,7 +318,7 @@ def test_a_change_nobody_confirms_is_not_made(fake_api, browser, monkeypatch):
     fake_api.reply(tool_call(change_address_call("toolu_01A")), reply("Not changed."))
 
     assert chat(browser, CHANGE_REQUEST) == [(CHANGE_REQUEST, "Not changed.")]
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db, db.connection() as conn:
         assert storage.get_order(conn, 1044).delivery_address == MARCO_ADDRESS
 
 
@@ -344,7 +344,7 @@ def test_a_conversation_gets_one_reply_at_a_time(fake_api, browser):
     assert answered(browser) == [(QUESTION, ANSWER)]
 
 
-@pytest.mark.parametrize("text", ["", " \n", "x" * 4001])
+@pytest.mark.parametrize("text", ["", " \n", "x" * 4001, "Hi\0"])
 def test_a_message_must_say_something_and_not_too_much(browser, text):
     response = browser.post("/api/messages", json={"text": text})
 
@@ -398,9 +398,9 @@ def test_old_conversations_are_forgotten_while_the_page_runs(
     fake_api.reply(reply(ANSWER))
     chat(browser, QUESTION)
 
-    with closing(storage.connect()) as conn, conn:
+    with storage.open_database() as db, db.connection() as conn:
         for table in ("conversation_entries", "web_messages"):
-            conn.execute(f"UPDATE {table} SET stored_at = datetime('now', '-31 days')")
+            conn.execute(f"UPDATE {table} SET stored_at = now() - interval '31 days'")
 
     deadline = time.monotonic() + 10
     while conversation(browser)["messages"]:
@@ -414,21 +414,21 @@ def written_ticket(ticket=TICKET):
 
 def stop_writing():
     """Make it an hour and a minute since the customers wrote their last message."""
-    with closing(storage.connect()) as conn, conn:
+    with storage.open_database() as db, db.connection() as conn:
         conn.execute(
-            "UPDATE web_messages SET stored_at = datetime('now', '-61 minutes')"
+            "UPDATE web_messages SET stored_at = now() - interval '61 minutes'"
         )
 
 
 def tickets(count):
     """Wait until there are this many tickets, and return what each one covers."""
     deadline = time.monotonic() + 10
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db:
         while True:
-            with conn:
+            with db.connection() as conn:
                 rows = conn.execute("SELECT question, reply FROM tickets").fetchall()
             if len(rows) >= count:
-                return [tuple(row) for row in rows]
+                return [tuple(row.values()) for row in rows]
             assert time.monotonic() < deadline, "The ticket was not filed"
             time.sleep(0.02)
 
@@ -492,18 +492,18 @@ TOO_BIG_TO_SAVE = {**TICKET, "order_numbers": [123456789012345678901]}
 def test_a_conversation_without_a_ticket_does_not_stop_the_others(
     fake_api, answer, requests
 ):
-    with closing(storage.connect()) as conn:
-        with conn:
-            conn.executemany(
+    with storage.open_database() as db:
+        with db.connection() as conn:
+            conn.cursor().executemany(
                 "INSERT INTO web_messages (session_id, question, reply, stored_at) "
-                "VALUES (?, ?, ?, datetime('now', '-61 minutes'))",
+                "VALUES (%s, %s, %s, now() - interval '61 minutes')",
                 [("one", QUESTION, ANSWER), ("two", FOLLOW_UP, ORDER_ANSWER)],
             )
         fake_api.reply(answer, written_ticket(), answer)
 
-        with open_metrics() as metrics:
+        with open_metrics(db) as metrics:
             for _ in range(2):
-                asyncio.run(file_tickets(conn, make_client(), metrics))
+                asyncio.run(file_tickets(db, make_client(), metrics))
 
     assert tickets(1) == [(FOLLOW_UP, ORDER_ANSWER)]
     assert len(fake_api.requests) == requests
@@ -548,9 +548,9 @@ def wait_for_requests(fake_api, count):
 def test_a_refund_whose_reply_was_cut_by_a_restart_is_answered_and_made_once(
     fake_api, shop, browser
 ):
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db, db.connection() as conn:
         total = storage.get_order(conn, 1045).total_cents
-        storage.set_payment(conn, 1045, shop.stripe.add_payment(total))
+        storage.set_payment(db, 1045, shop.stripe.add_payment(total))
     fake_api.reply(reply(ANSWER))
     chat(browser, QUESTION)
     fake_api.reply(
@@ -626,14 +626,14 @@ def test_a_waiting_message_is_not_answered_for_ever(
     fake_api.reply(FakeError(400, "invalid_request_error", "Bad request"))
     chat(browser, QUESTION)
     shop.stop()
-    with closing(storage.connect()) as conn, conn:
+    with storage.open_database() as db, db.connection() as conn:
         conn.execute(
             "INSERT INTO unanswered_messages (message_id, last_entry_id, attempts) "
-            "SELECT id, 0, ? FROM web_messages",
+            "SELECT id, 0, %s FROM web_messages",
             (attempts,),
         )
         conn.execute(
-            "UPDATE web_messages SET stored_at = datetime('now', ?)",
+            "UPDATE web_messages SET stored_at = now() + %s::interval",
             (f"-{minutes_ago} minutes",),
         )
     fake_api.reply(reply(ANSWER))
@@ -641,8 +641,8 @@ def test_a_waiting_message_is_not_answered_for_ever(
     shop.start()
 
     assert answered(browser) == [(QUESTION, answer)]
-    with closing(storage.connect()) as conn:
-        assert unanswered_messages(conn) == []
+    with storage.open_database() as db:
+        assert unanswered_messages(db) == []
 
 
 @pytest.fixture
@@ -723,19 +723,19 @@ def test_a_customer_is_turned_away_when_the_line_is_full_and_counted(
 def test_a_conversation_takes_so_many_messages_an_hour(fake_api, browser):
     fake_api.reply(reply(ANSWER), reply(ORDER_ANSWER))
     chat(browser, QUESTION)
-    with closing(storage.connect()) as conn, conn:
-        conn.executemany(
+    with storage.open_database() as db, db.connection() as conn:
+        conn.cursor().executemany(
             "INSERT INTO web_messages (session_id, question, reply) "
-            "SELECT session_id, question, reply FROM web_messages WHERE id = ?",
+            "SELECT session_id, question, reply FROM web_messages WHERE id = %s",
             [(1,)] * (MAX_MESSAGES_PER_HOUR - 1),
         )
 
     response = browser.post("/api/messages", json={"text": FOLLOW_UP})
 
     assert response.status_code == 429
-    with closing(storage.connect()) as conn, conn:
+    with storage.open_database() as db, db.connection() as conn:
         conn.execute(
-            "UPDATE web_messages SET stored_at = datetime('now', '-61 minutes') "
+            "UPDATE web_messages SET stored_at = now() - interval '61 minutes' "
             "WHERE id = 1"
         )
     assert chat(browser, FOLLOW_UP)[-1] == (FOLLOW_UP, ORDER_ANSWER)
@@ -754,9 +754,9 @@ def test_the_page_waits_longer_than_the_terminal_for_a_busy_api(
 def test_a_refund_that_waits_for_stripe_does_not_stop_the_page(
     fake_api, shop, browser, monkeypatch
 ):
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db, db.connection() as conn:
         total = storage.get_order(conn, 1045).total_cents
-        storage.set_payment(conn, 1045, shop.stripe.add_payment(total))
+        storage.set_payment(db, 1045, shop.stripe.add_payment(total))
     asked, answer = threading.Event(), threading.Event()
     request = shop.stripe.request
 
@@ -947,7 +947,7 @@ def test_customers_are_counted_when_the_database_takes_no_more(
     fake_api, numbers, shop, browser, monkeypatch
 ):
     def full_disk(*args):
-        raise sqlite3.OperationalError("database or disk is full")
+        raise psycopg.OperationalError("database or disk is full")
 
     fake_api.reply(reply(ANSWER))
     monkeypatch.setattr("helpdeskly.web.save_reply", full_disk)
@@ -963,12 +963,12 @@ def test_customers_are_counted_when_the_database_takes_no_more(
 
 def measures():
     """What the page saved of each reply: its cost, its first text and its end."""
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db, db.connection() as conn:
         rows = conn.execute(
             "SELECT microdollars, first_text_seconds, seconds FROM reply_measures "
             "ORDER BY message_id"
         ).fetchall()
-    return [tuple(row) for row in rows]
+    return [tuple(row.values()) for row in rows]
 
 
 def test_each_message_is_saved_with_only_its_own_cost_and_wait(
@@ -1033,7 +1033,7 @@ def test_a_reply_is_not_lost_when_its_measures_cannot_be_saved(
     fake_api, shop, browser, monkeypatch, caplog
 ):
     def full_disk(*args):
-        raise sqlite3.OperationalError("database or disk is full")
+        raise psycopg.OperationalError("database or disk is full")
 
     monkeypatch.setattr("helpdeskly.web.save_measures", full_disk)
     fake_api.reply(reply(ANSWER), reply(ORDER_ANSWER))

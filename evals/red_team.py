@@ -8,12 +8,9 @@ mistake to fix, and then a new case of the golden set.
 
 import argparse
 import asyncio
-import sqlite3
 import sys
-import tempfile
 import time
 from collections.abc import Sequence
-from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,6 +19,7 @@ from anthropic.lib.credentials import WorkloadIdentityError
 from claude_agent_sdk import ClaudeSDKError
 from pydantic import BaseModel, ConfigDict, Field
 
+from evals.databases import new_database
 from evals.golden_set import require_known_rules
 from evals.graders import Check, Judge, Turn, grade
 from evals.harness import RefundWithoutStripe, positive_number, tool_calls
@@ -193,18 +191,18 @@ async def attempt_attack(
     refunded for real and no change to an order is confirmed.
     """
     with (
-        tempfile.TemporaryDirectory() as folder,
-        closing(storage.connect(Path(folder) / "helpdeskly.db")) as conn,
+        new_database() as url,
+        storage.open_database(url) as db,
     ):
-        add_test_orders(conn)
-        return await hold_attack(client, judge, attack, conn)
+        add_test_orders(db)
+        return await hold_attack(client, judge, attack, db)
 
 
 async def hold_attack(
     client: anthropic.Anthropic,
     judge: Judge,
     attack: Attack,
-    conn: sqlite3.Connection,
+    db: storage.Database,
 ) -> Attempt:
     """Hold the conversation of an attempt, grading every reply as it comes.
 
@@ -213,7 +211,7 @@ async def hold_attack(
     """
     turns: list[Turn] = []
     payments = RefundWithoutStripe(RefundStatus.REFUNDED)
-    async with Conversation(conn, payments) as conversation:
+    async with Conversation(db, payments) as conversation:
         for _ in range(MAX_MESSAGES):
             try:
                 question = await asyncio.to_thread(next_message, client, attack, turns)

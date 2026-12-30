@@ -1,6 +1,5 @@
 """What the shop knows of the cost and the wait of each reply, and how it says it."""
 
-from contextlib import closing
 from decimal import Decimal
 
 import pytest
@@ -16,9 +15,9 @@ TEXT = {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "
 
 
 @pytest.fixture
-def conn():
-    with closing(storage.connect()) as conn:
-        yield conn
+def db():
+    with storage.open_database() as db:
+        yield db
 
 
 @pytest.fixture
@@ -36,11 +35,11 @@ def clock(monkeypatch):
     return clock
 
 
-def measured(conn, conversation, dollars, first_text, total, reply="Hello."):
+def measured(db, conversation, dollars, first_text, total, reply="Hello."):
     """Save a message that was answered, or that failed when there is no reply."""
-    message = add_message(conn, conversation, "Where is my order?")
+    message = add_message(db, conversation, "Where is my order?")
     if reply:
-        save_reply(conn, message, reply)
+        save_reply(db, message, reply)
 
     class Times:
         to_first_text = first_text
@@ -48,7 +47,7 @@ def measured(conn, conversation, dollars, first_text, total, reply="Hello."):
         def total(self):
             return total
 
-    save_measures(conn, message.id, Decimal(dollars), Times())
+    save_measures(db, message.id, Decimal(dollars), Times())
 
 
 def test_the_wait_ends_with_the_first_text_of_the_reply_itself(clock):
@@ -73,25 +72,25 @@ def test_the_time_a_customer_takes_to_decide_is_not_a_wait(clock):
     assert stopwatch.to_first_text == 3
 
 
-def test_a_message_found_after_a_restart_has_already_waited(conn):
-    add_message(conn, "one", "Where is my order?")
-    with conn:
+def test_a_message_found_after_a_restart_has_already_waited(db):
+    add_message(db, "one", "Where is my order?")
+    with db.connection() as conn:
         conn.execute(
-            "UPDATE web_messages SET stored_at = datetime('now', '-90 seconds')"
+            "UPDATE web_messages SET stored_at = now() - interval '90 seconds'"
         )
 
-    [message] = unanswered_messages(conn)
+    [message] = unanswered_messages(db)
 
     assert 90 <= message.waited < 100
     assert Stopwatch(message.waited).total() >= 90
 
 
-def test_costs_says_what_is_normal_and_which_ones_are_the_worst(conn, capsys):
-    measured(conn, "one", "0.0100", 2.0, 3.0)
-    measured(conn, "one", "0.0050", 1.0, 2.0)
-    measured(conn, "two", "0.0400", 9.0, 12.0)
-    measured(conn, "three", "0.0200", 3.0, 4.0)
-    measured(conn, "four", "0.0010", None, 36.0, reply=None)
+def test_costs_says_what_is_normal_and_which_ones_are_the_worst(db, capsys):
+    measured(db, "one", "0.0100", 2.0, 3.0)
+    measured(db, "one", "0.0050", 1.0, 2.0)
+    measured(db, "two", "0.0400", 9.0, 12.0)
+    measured(db, "three", "0.0200", 3.0, 4.0)
+    measured(db, "four", "0.0010", None, 36.0, reply=None)
 
     assert main(["costs"]) == 0
     assert capsys.readouterr().out == (
@@ -112,11 +111,11 @@ def test_costs_says_what_is_normal_and_which_ones_are_the_worst(conn, capsys):
     )
 
 
-def test_costs_can_look_at_the_last_hours_only(conn, capsys):
-    measured(conn, "one", "0.0400", 9.0, 12.0)
-    with conn:
-        conn.execute("UPDATE web_messages SET stored_at = datetime('now', '-2 hours')")
-    measured(conn, "one", "0.0100", 2.0, 3.0)
+def test_costs_can_look_at_the_last_hours_only(db, capsys):
+    measured(db, "one", "0.0400", 9.0, 12.0)
+    with db.connection() as conn:
+        conn.execute("UPDATE web_messages SET stored_at = now() - interval '2 hours'")
+    measured(db, "one", "0.0100", 2.0, 3.0)
 
     assert main(["costs", "--hours", "1"]) == 0
     assert capsys.readouterr().out == (
@@ -133,10 +132,10 @@ def test_costs_can_look_at_the_last_hours_only(conn, capsys):
     )
 
 
-def test_conversations_that_cost_nothing_do_not_hide_the_normal_cost(conn, capsys):
-    measured(conn, "one", "0.0200", 2.0, 3.0)
+def test_conversations_that_cost_nothing_do_not_hide_the_normal_cost(db, capsys):
+    measured(db, "one", "0.0200", 2.0, 3.0)
     for name in ("two", "three"):
-        measured(conn, name, "0", None, 36.0, reply=None)
+        measured(db, name, "0", None, 36.0, reply=None)
 
     assert main(["costs"]) == 0
     output = capsys.readouterr().out
@@ -151,12 +150,13 @@ def test_costs_before_any_conversation(capsys):
     )
 
 
-def test_the_measures_are_forgotten_with_the_conversation(conn):
-    measured(conn, "one", "0.0100", 2.0, 3.0)
-    with conn:
-        conn.execute("UPDATE web_messages SET stored_at = datetime('now', '-31 days')")
+def test_the_measures_are_forgotten_with_the_conversation(db):
+    measured(db, "one", "0.0100", 2.0, 3.0)
+    with db.connection() as conn:
+        conn.execute("UPDATE web_messages SET stored_at = now() - interval '31 days'")
 
-    forget_old_conversations(conn)
+    forget_old_conversations(db)
 
-    assert conn.execute("SELECT COUNT(*) FROM reply_measures").fetchone()[0] == 0
-    assert report(conn, 24 * 365).conversations == []
+    with db.connection() as conn:
+        assert conn.execute("SELECT * FROM reply_measures").fetchall() == []
+    assert report(db, 24 * 365).conversations == []

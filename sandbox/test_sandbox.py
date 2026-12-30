@@ -23,7 +23,7 @@ KEYS = {
     "STRIPE_CHECKOUT_KEY": "made-up-checkout-key",
 }
 # Docker picks free ports for the pages, so they never clash with the shop's.
-PORTS = ("WEB", "TRACES", "METRICS", "MAIL")
+PORTS = ("DATABASE", "WEB", "TRACES", "METRICS", "MAIL")
 SETTINGS = {**KEYS, **{f"HELPDESKLY_{page}_PORT": "0" for page in PORTS}}
 CALL = """
 import sys, urllib.error, urllib.request
@@ -72,20 +72,20 @@ def in_sandbox(code, *args):
 def test_helpdeskly_works_in_the_sandbox():
     result = compose("run", "--rm", "-T", "helpdeskly", "seed")
 
-    assert result.stdout == "Added 5 test orders to /data/helpdeskly.db.\n"
+    assert result.stdout == "Added 5 test orders.\n"
 
 
 def test_it_does_not_run_as_root():
     assert in_sandbox("import os; print(os.getuid())") == "10001"
 
 
-def test_it_writes_only_its_data_and_temporary_files():
+def test_it_writes_only_temporary_files():
     code = (
         "import os; print(*[path for path in "
-        "('/', '/app', '/etc', '/home', '/data', '/tmp') if os.access(path, os.W_OK)])"
+        "('/', '/app', '/etc', '/home', '/tmp') if os.access(path, os.W_OK)])"
     )
 
-    assert in_sandbox(code) == "/data /tmp"
+    assert in_sandbox(code) == "/tmp"
 
 
 def test_no_program_in_it_can_read_a_key():

@@ -1,9 +1,12 @@
 """The questions Helpdeskly hands off to the shop's team, until a person answers."""
 
-import sqlite3
 from dataclasses import dataclass
+from datetime import UTC
+
+from psycopg.rows import DictRow
 
 from helpdeskly import storage
+from helpdeskly.storage import Connection, Database, Lock, one_at_a_time
 
 # One customer rarely has more questions open than these. Without a limit,
 # someone could bury the team's list under made-up ones. The address counts
@@ -36,7 +39,7 @@ class Handoff:
 
 
 def hand_off(
-    conn: sqlite3.Connection,
+    db: Database,
     conversation: str,
     reply_to: str,
     order_number: int | None,
@@ -49,46 +52,50 @@ def hand_off(
     each order, and one for everything that is about no order. When it would
     leave more than MAX_OPEN_PER_CONVERSATION open in the conversation, or
     more than MAX_OPEN_PER_ADDRESS with the address, it raises
-    TooManyOpenHandoffs and saves nothing.
+    TooManyOpenHandoffs and saves nothing. It takes one question at a time, so
+    two of them cannot both use the last place.
     """
-    with conn:
+    with db.connection() as conn:
+        one_at_a_time(conn, Lock.HANDOFFS)
         updated = conn.execute(
-            "UPDATE handoffs SET reply_to = ?, summary = ? "
-            "WHERE session_id = ? AND order_number IS ? AND answered_at IS NULL",
+            "UPDATE handoffs SET reply_to = %s, summary = %s "
+            "WHERE session_id = %s AND order_number IS NOT DISTINCT FROM %s "
+            "AND answered_at IS NULL",
             (reply_to, summary, conversation, order_number),
         )
         if updated.rowcount == 0:
             conn.execute(
                 "INSERT INTO handoffs (session_id, reply_to, order_number, summary) "
-                "VALUES (?, ?, ?, ?)",
+                "VALUES (%s, %s, %s, %s)",
                 (conversation, reply_to, order_number, summary),
             )
-        [of_conversation, of_address] = conn.execute(
-            "SELECT COUNT(*) FILTER (WHERE session_id = ?), "
-            "COUNT(*) FILTER (WHERE LOWER(reply_to) = LOWER(?)) "
+        waiting = conn.execute(
+            "SELECT COUNT(*) FILTER (WHERE session_id = %s) AS of_conversation, "
+            "COUNT(*) FILTER (WHERE LOWER(reply_to) = LOWER(%s)) AS of_address "
             "FROM handoffs WHERE answered_at IS NULL",
             (conversation, reply_to),
         ).fetchone()
         if (
-            of_conversation > MAX_OPEN_PER_CONVERSATION
-            or of_address > MAX_OPEN_PER_ADDRESS
+            waiting["of_conversation"] > MAX_OPEN_PER_CONVERSATION
+            or waiting["of_address"] > MAX_OPEN_PER_ADDRESS
         ):
             raise TooManyOpenHandoffs
 
 
-def open_handoffs(conn: sqlite3.Connection) -> list[Handoff]:
+def open_handoffs(db: Database) -> list[Handoff]:
     """The questions nobody has answered yet, the one that waits longest first."""
-    rows = conn.execute(
-        "SELECT * FROM handoffs WHERE answered_at IS NULL ORDER BY id"
-    ).fetchall()
-    return [_handoff_from_row(conn, row) for row in rows]
+    with db.connection() as conn:
+        rows = conn.execute(
+            "SELECT * FROM handoffs WHERE answered_at IS NULL ORDER BY id"
+        ).fetchall()
+        return [_handoff_from_row(conn, row) for row in rows]
 
 
-def _handoff_from_row(conn: sqlite3.Connection, row: sqlite3.Row) -> Handoff:
+def _handoff_from_row(conn: Connection, row: DictRow) -> Handoff:
     number = row["order_number"]
     return Handoff(
         id=row["id"],
-        created_at=row["created_at"],
+        created_at=f"{row['created_at'].astimezone(UTC):%Y-%m-%d %H:%M:%S}",
         reply_to=row["reply_to"],
         order_number=number,
         placed_with_reply_to=(
@@ -101,12 +108,12 @@ def _handoff_from_row(conn: sqlite3.Connection, row: sqlite3.Row) -> Handoff:
     )
 
 
-def mark_answered(conn: sqlite3.Connection, handoff_id: int) -> bool:
+def mark_answered(db: Database, handoff_id: int) -> bool:
     """Take a question off the list, and tell if it was there."""
-    with conn:
+    with db.connection() as conn:
         answered = conn.execute(
-            "UPDATE handoffs SET answered_at = CURRENT_TIMESTAMP "
-            "WHERE id = ? AND answered_at IS NULL",
+            "UPDATE handoffs SET answered_at = now() "
+            "WHERE id = %s AND answered_at IS NULL",
             (handoff_id,),
         )
     return answered.rowcount == 1

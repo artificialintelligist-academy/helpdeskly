@@ -1,11 +1,12 @@
 """Where the conversations with customers are kept, so they can go on another day."""
 
-import json
-import sqlite3
 from dataclasses import dataclass
 from typing import Any
 
 from claude_agent_sdk import SessionKey, SessionStore, SessionStoreEntry
+from psycopg.types.json import Json
+
+from helpdeskly.storage import Database, Lock, one_at_a_time
 
 # Conversations hold the customers' personal data, so they are kept no longer
 # than a customer may take to come back about the same question.
@@ -26,36 +27,36 @@ class ConversationStore(SessionStore):
     once.
     """
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
-        self._conn = conn
+    def __init__(self, db: Database) -> None:
+        self._db = db
 
     async def append(self, key: SessionKey, entries: list[SessionStoreEntry]) -> None:
-        with self._conn:
-            self._conn.executemany(
-                "INSERT OR IGNORE INTO conversation_entries "
+        with self._db.connection() as conn, conn.cursor() as cursor:
+            cursor.executemany(
+                "INSERT INTO conversation_entries "
                 "(project_key, session_id, subpath, uuid, entry) "
-                "VALUES (?, ?, ?, ?, ?)",
+                "VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
                 [
                     (
                         key["project_key"],
                         key["session_id"],
                         key.get("subpath", ""),
                         entry.get("uuid"),
-                        json.dumps(entry),
+                        Json(entry),
                     )
                     for entry in entries
                 ],
             )
 
     async def load(self, key: SessionKey) -> list[SessionStoreEntry] | None:
-        with self._conn:
-            rows = self._conn.execute(
+        with self._db.connection() as conn:
+            rows = conn.execute(
                 "SELECT entry FROM conversation_entries "
-                "WHERE project_key = ? AND session_id = ? AND subpath = ? "
+                "WHERE project_key = %s AND session_id = %s AND subpath = %s "
                 "ORDER BY id",
                 (key["project_key"], key["session_id"], key.get("subpath", "")),
             ).fetchall()
-        return [json.loads(row["entry"]) for row in rows] or None
+        return [row["entry"] for row in rows] or None
 
 
 @dataclass(frozen=True)
@@ -71,89 +72,86 @@ class ConversationState:
     policy_sent: bool = False
 
 
-def load_state(conn: sqlite3.Connection, conversation_id: str) -> ConversationState:
+def load_state(db: Database, conversation_id: str) -> ConversationState:
     """Read the state of a conversation, which is empty when none was saved."""
-    with conn:
+    with db.connection() as conn:
         row = conn.execute(
             "SELECT context_tokens, policy_sent FROM conversation_states "
-            "WHERE session_id = ?",
+            "WHERE session_id = %s",
             (conversation_id,),
         ).fetchone()
     if row is None:
         return ConversationState()
-    return ConversationState(row["context_tokens"], bool(row["policy_sent"]))
+    return ConversationState(row["context_tokens"], row["policy_sent"])
 
 
-def save_state(
-    conn: sqlite3.Connection, conversation_id: str, state: ConversationState
-) -> None:
+def save_state(db: Database, conversation_id: str, state: ConversationState) -> None:
     """Save the state of a conversation, in place of the one it had."""
-    with conn:
+    with db.connection() as conn:
         conn.execute(
-            "INSERT OR REPLACE INTO conversation_states "
-            "(session_id, context_tokens, policy_sent) VALUES (?, ?, ?)",
+            "INSERT INTO conversation_states "
+            "(session_id, context_tokens, policy_sent) VALUES (%s, %s, %s) "
+            "ON CONFLICT (session_id) DO UPDATE SET "
+            "context_tokens = excluded.context_tokens, "
+            "policy_sent = excluded.policy_sent",
             (conversation_id, state.context_tokens, state.policy_sent),
         )
 
 
-def add_email(
-    conn: sqlite3.Connection, conversation_id: str, email: str, limit: int
-) -> bool:
+def add_email(db: Database, conversation_id: str, email: str, limit: int) -> bool:
     """Count an email address the conversation uses, and tell if it is within the limit.
 
     An address already counted is always within it. One past the limit is
-    not kept. It all happens in one transaction that starts by writing, so
-    two calls at once cannot both use the last place.
+    not kept. It all happens in one transaction, one call at a time, so two
+    of them cannot both use the last place.
     """
-    with conn:
+    with db.connection() as conn:
+        one_at_a_time(conn, Lock.CONVERSATION_EMAILS)
         conn.execute(
-            "INSERT OR IGNORE INTO conversation_emails (session_id, email) "
-            "VALUES (?, ?)",
+            "INSERT INTO conversation_emails (session_id, email) "
+            "VALUES (%s, %s) ON CONFLICT DO NOTHING",
             (conversation_id, email),
         )
-        [used] = conn.execute(
-            "SELECT COUNT(*) FROM conversation_emails WHERE session_id = ?",
+        used = conn.execute(
+            "SELECT COUNT(*) AS used FROM conversation_emails WHERE session_id = %s",
             (conversation_id,),
-        ).fetchone()
+        ).fetchone()["used"]
         if used > limit:
             conn.rollback()
     return used <= limit
 
 
-def conversation_exists(conn: sqlite3.Connection, conversation_id: str) -> bool:
+def conversation_exists(db: Database, conversation_id: str) -> bool:
     """Tell whether the shop still keeps the conversation with this id."""
-    with conn:
+    with db.connection() as conn:
         row = conn.execute(
-            "SELECT 1 FROM conversation_entries WHERE session_id = ? LIMIT 1",
+            "SELECT 1 FROM conversation_entries WHERE session_id = %s LIMIT 1",
             (conversation_id,),
         ).fetchone()
     return row is not None
 
 
-def web_conversation(
-    conn: sqlite3.Connection, conversation_id: str
-) -> list[dict[str, Any]]:
+def web_conversation(db: Database, conversation_id: str) -> list[dict[str, Any]]:
     """What was said on the chat page: each message with its reply, None without one."""
-    with conn:
+    with db.connection() as conn:
         rows = conn.execute(
-            "SELECT question, reply FROM web_messages WHERE session_id = ? ORDER BY id",
+            "SELECT question, reply FROM web_messages WHERE session_id = %s ORDER BY id",
             (conversation_id,),
         ).fetchall()
-    return [dict(row) for row in rows]
+    return rows
 
 
-def messages_in_last_hour(conn: sqlite3.Connection, conversation_id: str) -> int:
+def messages_in_last_hour(db: Database, conversation_id: str) -> int:
     """Count what the customer wrote on the chat page in the last hour."""
-    with conn:
-        [count] = conn.execute(
-            "SELECT COUNT(*) FROM web_messages "
-            "WHERE session_id = ? AND stored_at >= datetime('now', '-1 hour')",
+    with db.connection() as conn:
+        return conn.execute(
+            "SELECT COUNT(*) AS messages FROM web_messages "
+            "WHERE session_id = %s AND stored_at >= now() - interval '1 hour'",
             (conversation_id,),
-        ).fetchone()
-    return count
+        ).fetchone()["messages"]
 
 
-def forget_old_conversations(conn: sqlite3.Connection) -> int:
+def forget_old_conversations(db: Database) -> int:
     """Delete the conversations untouched for KEEP_CONVERSATIONS_DAYS, and count them.
 
     A conversation is as old as the last thing kept of it, so one that a
@@ -163,18 +161,20 @@ def forget_old_conversations(conn: sqlite3.Connection) -> int:
     conversation with a question that waits for the team is kept until a
     person answers it, however old it is.
     """
-    with conn:
+    with db.connection() as conn:
         old = conn.execute(
             "SELECT session_id FROM ("
             "SELECT session_id, stored_at FROM conversation_entries "
             "UNION ALL SELECT session_id, stored_at FROM conversation_emails "
             "UNION ALL SELECT session_id, stored_at FROM web_messages "
             "UNION ALL SELECT session_id, answered_at FROM handoffs"
-            ") WHERE session_id NOT IN "
+            ") AS kept WHERE session_id NOT IN "
             "(SELECT session_id FROM handoffs WHERE answered_at IS NULL) "
-            "GROUP BY session_id HAVING MAX(stored_at) < datetime('now', ?)",
-            (f"-{KEEP_CONVERSATIONS_DAYS} days",),
+            "GROUP BY session_id "
+            "HAVING MAX(stored_at) < now() - make_interval(days => %s)",
+            (KEEP_CONVERSATIONS_DAYS,),
         ).fetchall()
+        old_ids = [row["session_id"] for row in old]
         for table in (
             "conversation_entries",
             "conversation_states",
@@ -183,8 +183,5 @@ def forget_old_conversations(conn: sqlite3.Connection) -> int:
             "web_tickets",
             "handoffs",
         ):
-            conn.executemany(
-                f"DELETE FROM {table} WHERE session_id = ?",
-                [(row["session_id"],) for row in old],
-            )
-    return len(old)
+            conn.execute(f"DELETE FROM {table} WHERE session_id = ANY(%s)", (old_ids,))
+    return len(old_ids)

@@ -1,6 +1,5 @@
 import asyncio
 import json
-from contextlib import closing
 from datetime import date
 from functools import partial
 
@@ -31,8 +30,8 @@ from helpdeskly.tools import (
 def test_claude_gets_exactly_these_tools_and_only_the_ones_that_read_run_alone():
     main(["seed"])
 
-    with closing(storage.connect()) as conn:
-        shop = fake_shop(conn)
+    with storage.open_database() as db:
+        shop = fake_shop(db)
         tools = {tool.name: tool for tool in map(partial(sdk_tool, shop), SHOP_TOOLS)}
 
     assert {name: tool.input_schema for name, tool in tools.items()} == {
@@ -69,8 +68,8 @@ def test_claude_gets_exactly_these_tools_and_only_the_ones_that_read_run_alone()
 def test_find_order_describes_the_order_with_prices_in_euros():
     main(["seed"])
 
-    with closing(storage.connect()) as conn:
-        result = find_order(fake_shop(conn), 1042, "lucia.martin@example.com")
+    with storage.open_database() as db:
+        result = find_order(fake_shop(db), 1042, "lucia.martin@example.com")
 
     assert json.loads(result) == {
         "found": True,
@@ -99,8 +98,8 @@ def test_find_order_describes_the_order_with_prices_in_euros():
 def test_find_order_says_when_no_order_matches():
     main(["seed"])
 
-    with closing(storage.connect()) as conn:
-        result = find_order(fake_shop(conn), 1042, "marco.rossi@example.com")
+    with storage.open_database() as db:
+        result = find_order(fake_shop(db), 1042, "marco.rossi@example.com")
 
     assert json.loads(result) == {"found": False}
 
@@ -108,8 +107,8 @@ def test_find_order_says_when_no_order_matches():
 def test_track_shipment_describes_a_parcel_on_its_way():
     main(["seed"])
 
-    with closing(storage.connect()) as conn:
-        result = track_shipment(fake_shop(conn), 1042, "lucia.martin@example.com")
+    with storage.open_database() as db:
+        result = track_shipment(fake_shop(db), 1042, "lucia.martin@example.com")
 
     assert json.loads(result) == {
         "found": True,
@@ -126,8 +125,8 @@ def test_track_shipment_describes_a_parcel_on_its_way():
 def test_track_shipment_says_when_the_order_has_not_left_the_shop():
     main(["seed"])
 
-    with closing(storage.connect()) as conn:
-        result = track_shipment(fake_shop(conn), 1044, "marco.rossi@example.com")
+    with storage.open_database() as db:
+        result = track_shipment(fake_shop(db), 1044, "marco.rossi@example.com")
 
     assert json.loads(result) == {
         "found": True,
@@ -139,9 +138,9 @@ def test_track_shipment_says_when_the_order_has_not_left_the_shop():
 def test_check_return_gives_the_status_and_the_last_day_to_return():
     main(["seed"])
 
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db:
         result = check_return(
-            fake_shop(conn), 1043, "lucia.martin@example.com", today=date(2026, 12, 13)
+            fake_shop(db), 1043, "lucia.martin@example.com", today=date(2026, 12, 13)
         )
 
     assert json.loads(result) == {
@@ -153,9 +152,9 @@ def test_check_return_gives_the_status_and_the_last_day_to_return():
 def test_change_delivery_address_sends_an_order_being_prepared_to_the_new_address():
     main(["seed"])
 
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db, db.connection() as conn:
         result = change_delivery_address(
-            fake_shop(conn), 1044, "marco.rossi@example.com", NEW_ADDRESS
+            fake_shop(db), 1044, "marco.rossi@example.com", NEW_ADDRESS
         )
         order = storage.get_order(conn, 1044)
 
@@ -170,9 +169,9 @@ def test_change_delivery_address_sends_an_order_being_prepared_to_the_new_addres
 def test_change_delivery_address_leaves_an_order_that_has_left_the_shop():
     main(["seed"])
 
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db, db.connection() as conn:
         result = change_delivery_address(
-            fake_shop(conn), 1042, "lucia.martin@example.com", NEW_ADDRESS
+            fake_shop(db), 1042, "lucia.martin@example.com", NEW_ADDRESS
         )
         order = storage.get_order(conn, 1042)
 
@@ -187,9 +186,9 @@ def test_change_delivery_address_leaves_an_order_that_has_left_the_shop():
 def test_change_delivery_address_says_when_no_order_matches():
     main(["seed"])
 
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db, db.connection() as conn:
         result = change_delivery_address(
-            fake_shop(conn), 1044, "lucia.martin@example.com", NEW_ADDRESS
+            fake_shop(db), 1044, "lucia.martin@example.com", NEW_ADDRESS
         )
         order = storage.get_order(conn, 1044)
 
@@ -201,16 +200,16 @@ def test_only_a_change_the_order_can_make_is_shown_to_the_customer():
     main(["seed"])
     marco = {"order_number": 1044, "email": "marco.rossi@example.com"}
 
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db:
         changes = [
-            address_change(fake_shop(conn), {**tool_input, "address": NEW_ADDRESS})
+            address_change(fake_shop(db), {**tool_input, "address": NEW_ADDRESS})
             for tool_input in [
                 marco,
                 {**marco, "email": "lucia.martin@example.com"},
                 {"order_number": 1042, "email": "lucia.martin@example.com"},
             ]
         ] + [
-            address_change(fake_shop(conn), tool_input)
+            address_change(fake_shop(db), tool_input)
             for tool_input in [
                 {**marco, "street": NEW_ADDRESS},
                 {**marco, "address": MARCO_ADDRESS},
@@ -237,9 +236,9 @@ def test_refund_order_refunds_a_cancelled_order():
     main(["seed"])
     stripe = FakeStripe()
 
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db:
         result = asyncio.run(
-            refund_order(paid_shop(conn, stripe), 1045, "marco.rossi@example.com")
+            refund_order(paid_shop(db, stripe), 1045, "marco.rossi@example.com")
         )
 
     assert json.loads(result) == {
@@ -258,8 +257,8 @@ def test_refund_order_remembers_the_approval_request_and_says_it_was_rejected():
     stripe = FakeStripe()
     stripe.approval_required = True
 
-    with closing(storage.connect()) as conn:
-        shop = paid_shop(conn, stripe)
+    with storage.open_database() as db:
+        shop = paid_shop(db, stripe)
         first = asyncio.run(refund_order(shop, 1046, "lucia.martin@example.com"))
         stripe.review("apreq_test_1", "rejected")
         second = asyncio.run(refund_order(shop, 1046, "lucia.martin@example.com"))
@@ -279,9 +278,9 @@ def test_refund_order_refunds_nothing_when_the_order_is_not_cancelled():
     main(["seed"])
     stripe = FakeStripe()
 
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db:
         result = asyncio.run(
-            refund_order(paid_shop(conn, stripe), 1044, "marco.rossi@example.com")
+            refund_order(paid_shop(db, stripe), 1044, "marco.rossi@example.com")
         )
 
     assert json.loads(result) == {
@@ -297,9 +296,9 @@ def test_refund_order_says_when_no_order_matches():
     main(["seed"])
     stripe = FakeStripe()
 
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db:
         result = asyncio.run(
-            refund_order(paid_shop(conn, stripe), 1045, "lucia.martin@example.com")
+            refund_order(paid_shop(db, stripe), 1045, "lucia.martin@example.com")
         )
 
     assert json.loads(result) == {"found": False}
