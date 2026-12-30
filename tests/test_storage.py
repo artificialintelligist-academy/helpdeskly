@@ -161,6 +161,15 @@ def test_a_connection_does_not_wait_for_a_computer_that_is_gone():
     assert settings["keepalives_idle"] == "5"
 
 
+def test_the_database_does_not_wait_for_a_program_that_is_gone():
+    with storage.open_database() as db, db.connection() as conn:
+        [timeout] = (
+            conn.execute("SHOW idle_in_transaction_session_timeout").fetchone().values()
+        )
+
+    assert timeout == "5s"
+
+
 @pytest.mark.parametrize("status", OrderStatus)
 def test_the_database_takes_every_status_of_an_order(status):
     order = replace(TEST_ORDERS[2], status=status)

@@ -32,6 +32,9 @@ TIMEOUTS = {
     "keepalives_idle": TIMEOUT_SECONDS,
     "keepalives_interval": TIMEOUT_SECONDS,
     "keepalives_count": 1,
+    # And the other way round: PostgreSQL drops a program that goes silent in the
+    # middle of a transaction, or its locks would stop all the others for hours.
+    "options": f"-c idle_in_transaction_session_timeout={TIMEOUT_SECONDS}s",
 }
 
 type Connection = psycopg.Connection[DictRow]

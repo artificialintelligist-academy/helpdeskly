@@ -491,7 +491,7 @@ To stop it, run `docker compose stop database`. The data stays. `docker compose 
 
 **Each program has a user with only the powers it needs.** The user that PostgreSQL makes at the start can do anything, even run programs on the database's computer, and Helpdeskly never uses it. [`1-users.sql`](sandbox/database/1-users.sql) makes two more: `helpdeskly`, who owns this database and no other, and `helpdeskly_reader`, who cannot change anything. On this computer `helpdeskly` can also make other databases, because every run of the tests and every trial of [the golden set](#evals) has its own.
 
-**The SQL is written by hand**, with [psycopg](https://www.psycopg.org/psycopg3/docs/). It opens up to 4 connections and shares them out, and it replaces one that died, so Helpdeskly goes on when the database restarts. When the database does not answer in 5 seconds, it says so.
+**The SQL is written by hand**, with [psycopg](https://www.psycopg.org/psycopg3/docs/). It opens up to 4 connections and shares them out, and it replaces one that died, so Helpdeskly goes on when the database restarts. When the database does not answer in 5 seconds, it says so. On the chat page, a message that was already taken waits and is answered when the database is back.
 
 ### Changing the tables
 
@@ -520,6 +520,8 @@ What it does not do:
 - there is one PostgreSQL, so when it stops, the shop stops. A real shop rents one from its cloud, such as [Amazon RDS](https://aws.amazon.com/rds/postgresql/) or [Cloud SQL](https://cloud.google.com/sql/postgresql), which keeps a second one ready and makes the backups, and only the two addresses change. Whoever wants to run it inside Kubernetes has [CloudNativePG](https://cloudnative-pg.io/);
 - nothing makes backups here;
 - if the database restarts, the page loses its lock and goes on. A second `helpdeskly web` started after that would not be stopped;
+- while the database does not answer, the whole chat page waits for it, up to 5 seconds each time, because one thread does everything. Nobody could be answered in that time anyway;
+- PostgreSQL makes the users only when its disk is empty. If it is stopped in the middle of its first start, they are missing and the database never becomes healthy. There is nothing in it yet, so delete its disk with `docker compose down --volumes` and start again. In Kubernetes, delete the cluster and make it again;
 - the orders of the SQLite file that Helpdeskly used before, `~/.helpdeskly/helpdeskly.db`, are not moved. They were made up, so `seed` makes them again and the file can be deleted.
 
 ## Returns

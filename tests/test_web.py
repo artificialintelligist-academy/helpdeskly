@@ -36,7 +36,7 @@ from fakes import (
 )
 from opentelemetry.proto.trace.v1.trace_pb2 import Status
 
-from helpdeskly import storage, web
+from helpdeskly import agent, storage, web
 from helpdeskly.agent import COMPACTION_INSTRUCTIONS
 from helpdeskly.cli import main
 from helpdeskly.client import MAX_RETRIES, make_client
@@ -526,6 +526,26 @@ def test_a_conversation_claude_writes_no_ticket_for_is_paid_for_once(
     assert tickets(0) == []
 
 
+def test_a_ticket_the_database_could_not_take_is_filed_next_time(
+    busy_shop, fake_api, browser, monkeypatch
+):
+    insert = storage.insert_ticket
+    away = [psycopg.OperationalError("connection refused")]
+
+    def insert_when_it_is_back(*args):
+        if away:
+            raise away.pop()
+        return insert(*args)
+
+    monkeypatch.setattr(storage, "insert_ticket", insert_when_it_is_back)
+    fake_api.reply(reply(ANSWER), written_ticket(), written_ticket())
+    chat(browser, QUESTION)
+
+    stop_writing()
+
+    assert tickets(1) == [(QUESTION, ANSWER)]
+
+
 def test_messages_without_a_reply_get_no_ticket(busy_shop, fake_api, browser):
     fake_api.reply(*[FakeError(401, "authentication_error", "invalid x-api-key")] * 3)
     chat(browser, QUESTION)
@@ -556,13 +576,36 @@ def test_no_message_waits_for_ever_when_the_database_is_away_for_a_moment(
             raise away.pop()
         saved(*args)
 
-    monkeypatch.setattr(web, "SAVE_AGAIN_SECONDS", 0.01)
+    monkeypatch.setattr(web, "TRY_AGAIN_SECONDS", 0.01)
     monkeypatch.setattr(web, save, save_when_it_is_back)
     fake_api.reply(answer)
 
     assert chat(browser, QUESTION) == [(QUESTION, shown)]
     with storage.open_database() as db:
         assert unanswered_messages(db) == []
+
+
+@pytest.mark.parametrize("step", ["web.start_attempt", "agent.save_state"])
+def test_a_message_waits_while_the_database_is_away(
+    fake_api, browser, monkeypatch, step
+):
+    module, name = step.split(".")
+    module = {"web": web, "agent": agent}[module]
+    working = getattr(module, name)
+    away = [psycopg.OperationalError("connection refused")]
+
+    def work_when_it_is_back(*args):
+        if away:
+            raise away.pop()
+        return working(*args)
+
+    monkeypatch.setattr(web, "TRY_AGAIN_SECONDS", 0.01)
+    monkeypatch.setattr(module, name, work_when_it_is_back)
+    fake_api.reply(*[reply(ANSWER)] * 2)
+
+    assert chat(browser, QUESTION) == [(QUESTION, ANSWER)]
+    # Claude reads the question once, with nothing of the reply that was lost.
+    assert spoken(fake_api.requests[-1]) == [FIRST_CONTENT]
 
 
 def wait_for_requests(fake_api, count):
@@ -981,11 +1024,16 @@ def test_customers_are_counted_when_the_database_takes_no_more(
     monkeypatch.setattr("helpdeskly.web.give_up", refused)
     assert chat(browser, QUESTION) == [(QUESTION, None)]
 
-    monkeypatch.setattr("helpdeskly.web.add_message", refused)
-    assert browser.post("/api/messages", json={"text": QUESTION}).status_code == 500
+    for step in ("add_message", "messages_in_last_hour", "web_conversation"):
+        monkeypatch.setattr(web, step, refused)
+        # The server hangs up after an error, so each message calls again.
+        response = browser.post(
+            "/api/messages", json={"text": QUESTION}, headers={"Connection": "close"}
+        )
+        assert response.status_code == 500
 
     shop.stop()
-    assert numbers.metrics["helpdeskly.replies", "failed"] == 2
+    assert numbers.metrics["helpdeskly.replies", "failed"] == 4
 
 
 def measures():

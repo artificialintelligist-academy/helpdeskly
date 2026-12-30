@@ -98,8 +98,8 @@ MAX_MESSAGES_PER_HOUR = 20
 # A customer who does not answer keeps the order as it was. The reply that waits
 # for them keeps its place, so it cannot be for long.
 CONFIRM_SECONDS = 120
-# When the database is away, the end of a reply is saved once it is back.
-SAVE_AGAIN_SECONDS = 5
+# When the database is away, a message waits this long before it is tried again.
+TRY_AGAIN_SECONDS = 5
 # The page can run for months, so it files tickets and looks for old
 # conversations all along.
 TIDY_EVERY_SECONDS = 60 * 60
@@ -283,16 +283,20 @@ class Chats:
 
     def answer(self, conversation_id: str, question: str) -> None:
         """Start to answer the customer, without waiting for the reply."""
-        try:
-            message = add_message(self._db, conversation_id, question)
-        except psycopg.Error:
-            self.turn_away()
-            raise
-        self._start(message)
+        self._start(add_message(self._db, conversation_id, question))
 
     def turn_away(self) -> None:
         """Count a customer whose message was not taken, so it gets no reply."""
         self._metrics.reply_ended(answered=False)
+
+    @contextmanager
+    def counting_the_lost(self) -> Iterator[None]:
+        """Count the customer too when the database fails before it has the message."""
+        try:
+            yield
+        except psycopg.Error:
+            self.turn_away()
+            raise
 
     def answer_waiting(self) -> None:
         """Start to answer the messages that waited when the server stopped."""
@@ -380,15 +384,22 @@ class Chats:
         only sees that there is no reply. The message waits no more either:
         the API was already tried several times. But when something stops
         Claude Code, or this server, the message still waits. Ctrl+C stops
-        both, and Claude Code may be the first to go.
+        both, and Claude Code may be the first to go. It also waits while the
+        database is away, and then it is answered again from the start.
         """
         try:
             async with self._place(running):
-                while start_attempt(self._db, message):
+                while True:
                     try:
+                        if not start_attempt(self._db, message):
+                            break
                         reply = await self._ask(message, running)
                     except (AgentStopped, ClaudeSDKError) as error:
                         logger.error(explain_agent_error(error))
+                        continue
+                    except psycopg.OperationalError as error:
+                        logger.error("A message waits for the database. %s", error)
+                        await asyncio.sleep(TRY_AGAIN_SECONDS)
                         continue
                     if reply is None:
                         await self._save(give_up, message)
@@ -418,7 +429,7 @@ class Chats:
                 return save(self._db, *end)
             except psycopg.OperationalError as error:
                 logger.error("The end of a reply is not saved yet. %s", error)
-                await asyncio.sleep(SAVE_AGAIN_SECONDS)
+                await asyncio.sleep(TRY_AGAIN_SECONDS)
 
     async def _ask(
         self, message: UnansweredMessage, running: RunningReply
@@ -538,26 +549,27 @@ async def send_message(
     A conversation can send MAX_MESSAGES_PER_HOUR. Starting another one is
     easy, so the server in front of this one must also limit each address.
     """
-    if cookie is None or not chats.messages(conversation_of(cookie)):
-        cookie = secrets.token_urlsafe()
-    conversation_id = conversation_of(cookie)
-    if chats.running(conversation_id) is not None:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT, "Claude is still answering the last message."
-        )
-    if chats.wrote_too_much(conversation_id):
-        raise HTTPException(
-            status.HTTP_429_TOO_MANY_REQUESTS,
-            f"A conversation takes {MAX_MESSAGES_PER_HOUR} messages an hour.",
-        )
-    if chats.full():
-        chats.turn_away()
-        raise HTTPException(
-            status.HTTP_503_SERVICE_UNAVAILABLE,
-            "Too many customers are waiting.",
-            headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
-        )
-    chats.answer(conversation_id, message.text)
+    with chats.counting_the_lost():
+        if cookie is None or not chats.messages(conversation_of(cookie)):
+            cookie = secrets.token_urlsafe()
+        conversation_id = conversation_of(cookie)
+        if chats.running(conversation_id) is not None:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, "Claude is still answering the last message."
+            )
+        if chats.wrote_too_much(conversation_id):
+            raise HTTPException(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                f"A conversation takes {MAX_MESSAGES_PER_HOUR} messages an hour.",
+            )
+        if chats.full():
+            chats.turn_away()
+            raise HTTPException(
+                status.HTTP_503_SERVICE_UNAVAILABLE,
+                "Too many customers are waiting.",
+                headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
+            )
+        chats.answer(conversation_id, message.text)
     response.set_cookie(
         COOKIE,
         cookie,
@@ -656,8 +668,9 @@ async def file_tickets(
     conversation is tried again next time. When Claude's answer is not a
     ticket, or it cannot be saved, there is none, or the same conversation
     could be paid for again every hour. Whatever happens to one, the others
-    get their ticket all the same. The request runs in a thread of its own,
-    so the customers do not wait for it.
+    get their ticket all the same, except when the database is away: then no
+    other is paid for, and all of them are tried again next time. The request
+    runs in a thread of its own, so the customers do not wait for it.
     """
     for ended in ended_conversations(db):
         try:
@@ -682,6 +695,8 @@ async def file_tickets(
         except TicketNotFiled as error:
             logger.error("No ticket filed. %s", error)
             close_conversation(db, ended, None)
+        except psycopg.OperationalError:
+            raise
         except Exception:
             logger.exception("No ticket filed")
             close_conversation(db, ended, None)
