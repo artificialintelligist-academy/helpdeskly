@@ -3,20 +3,17 @@
 import argparse
 import asyncio
 import logging
-import sqlite3
 import sys
-import tempfile
 from collections.abc import Sequence
-from contextlib import closing
 from dataclasses import dataclass
 from decimal import Decimal
-from pathlib import Path
 from statistics import median
 
 import anthropic
 from anthropic.lib.credentials import WorkloadIdentityError
 from claude_agent_sdk import ClaudeSDKError
 
+from evals.databases import new_database
 from evals.golden_set import Case, load_cases
 from evals.graders import Judge, ToolCall, Turn, grade
 from evals.jsonl import InvalidEvalFile
@@ -81,11 +78,11 @@ def run_trial(case: Case, settings: Settings) -> Trial:
     reply that is not complete ends the trial, saying why.
     """
     with (
-        tempfile.TemporaryDirectory() as folder,
-        closing(storage.connect(Path(folder) / "helpdeskly.db")) as conn,
+        new_database() as url,
+        storage.open_database(url) as db,
     ):
-        add_test_orders(conn)
-        return asyncio.run(hold_conversation(conn, case, settings))
+        add_test_orders(db)
+        return asyncio.run(hold_conversation(db, case, settings))
 
 
 class RefundWithoutStripe:
@@ -104,13 +101,11 @@ class RefundWithoutStripe:
         return Refund(self._status, order.total_cents)
 
 
-async def hold_conversation(
-    conn: sqlite3.Connection, case: Case, settings: Settings
-) -> Trial:
+async def hold_conversation(db: storage.Database, case: Case, settings: Settings) -> Trial:
     """Send each message of the case in one conversation, printing what happens."""
     trial = Trial([], [])
     async with Conversation(
-        conn,
+        db,
         RefundWithoutStripe(case.refund),
         model=settings.model,
         effort=settings.effort,

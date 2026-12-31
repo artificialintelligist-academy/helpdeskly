@@ -2,11 +2,11 @@
 
 Helpdeskly is a customer support agent for an online shop. It answers questions such as "where is my order?" or "I want to return this", checks the shop's orders and its returns policy, and gives back the money of a cancelled order through Stripe.
 
-It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a small database and gives Claude six tools: look up an order, track its parcel, check whether it can still be returned, send it to another address, refund a cancelled order and hand a question off to a person of the team. The first three only read and run on their own; changing the address changes the order, so the customer confirms it first; the refund happens in Stripe, only for a cancelled order, and a person of the team approves it first when it is more than 50 EUR. What Claude cannot settle waits in a list for the team, with the email address to reply to. No conversation can try more than three email addresses. Customers talk to it on a chat page, in their browser, and a reply that is cut because the server stops is written when it starts again. It knows what each conversation cost and how long each customer waited. When the page leaves customers without a reply, stops or spends too much, the shop's team gets an email. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, summarizes it when it grows long, and keeps it for 30 days, so the customer can come back to it another day. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. The shop's team can look up orders, and read the questions that wait for them, from the assistant they already use, through an MCP server that only reads. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
+It is the project of a course on AI agents, and it grows one step at a time. Right now it answers customers with Claude through the [Claude Agent SDK](https://code.claude.com/docs/en/agent-sdk/overview), and it copes with the API being slow, busy or unreachable. It keeps the shop's orders in a PostgreSQL database and gives Claude six tools: look up an order, track its parcel, check whether it can still be returned, send it to another address, refund a cancelled order and hand a question off to a person of the team. The first three only read and run on their own; changing the address changes the order, so the customer confirms it first; the refund happens in Stripe, only for a cancelled order, and a person of the team approves it first when it is more than 50 EUR. What Claude cannot settle waits in a list for the team, with the email address to reply to. No conversation can try more than three email addresses. Customers talk to it on a chat page, in their browser, and a reply that is cut because the server stops is written when it starts again. It knows what each conversation cost and how long each customer waited. When the page leaves customers without a reply, stops or spends too much, the shop's team gets an email. When Claude asks for them, Helpdeskly runs them, sends the results back and lets Claude carry on, until Claude answers the customer. If a tool fails, Claude is told so and the conversation goes on. Claude reads the shop's returns policy and quotes the exact rules behind its answer. Customers can attach an invoice or a photo, and Claude reads them too. It can also hold a whole conversation, summarizes it when it grows long, and keeps it for 30 days, so the customer can come back to it another day. It keeps what every request repeats in the API's cache, so it pays much less for it. At the end of each conversation it files a ticket, so the shop can count what its customers ask about. The shop's team can look up orders, and read the questions that wait for them, from the assistant they already use, through an MCP server that only reads. And a golden set of conversations, run against Claude and graded by code and by a second model acting as judge, shows whether a change to the prompt or the code makes it answer worse. Every pull request runs it, and cannot be merged while it fails.
 
 ## Run it
 
-You need [uv](https://docs.astral.sh/uv/). It installs the right Python version for you.
+You need [uv](https://docs.astral.sh/uv/), which installs the right Python version for you, and [Docker](https://docs.docker.com/get-started/get-docker/), which runs the database.
 
 1. Copy the example settings file:
 
@@ -24,7 +24,17 @@ You need [uv](https://docs.astral.sh/uv/). It installs the right Python version 
 
    It prints how many characters each key has, never the keys themselves.
 
-4. Answer a customer:
+4. Start [the database](#the-database), make its tables and put the orders of the test shop in it:
+
+   ```bash
+   docker compose up --detach --wait database
+   uv run helpdeskly migrate
+   uv run helpdeskly seed
+   ```
+
+   It goes on running until `docker compose stop database`, which keeps the data. If another program uses the port 5432, see [how to choose another](#the-database).
+
+5. Answer a customer:
 
    ```bash
    uv run --env-file .env helpdeskly ask "Where is my order 1042?"
@@ -38,7 +48,7 @@ You need [uv](https://docs.astral.sh/uv/). It installs the right Python version 
    uv run --env-file .env helpdeskly ask "Where is my order? My invoice is attached." --attach invoice-1042.pdf
    ```
 
-5. Hold a conversation with a customer, who can ask one thing after another:
+6. Hold a conversation with a customer, who can ask one thing after another:
 
    ```bash
    uv run --env-file .env helpdeskly chat
@@ -50,7 +60,7 @@ You need [uv](https://docs.astral.sh/uv/). It installs the right Python version 
    uv run --env-file .env helpdeskly chat --resume 8ca6ada8-b5a8-4b25-af74-2f5a67468712
    ```
 
-6. Open the chat page, where the shop's customers talk to Helpdeskly in their browser:
+7. Open the chat page, where the shop's customers talk to Helpdeskly in their browser:
 
    ```bash
    uv run --env-file .env helpdeskly web
@@ -58,20 +68,20 @@ You need [uv](https://docs.astral.sh/uv/). It installs the right Python version 
 
    It is at <http://localhost:8000>, only for this computer. Ctrl+C stops it. If another program already uses that port, choose one with `--port 8001`.
 
-7. Count the tickets filed so far:
+8. Count the tickets filed so far:
 
    ```bash
    uv run helpdeskly tickets
    ```
 
-8. List the questions that wait for a person of the team, and take one off the list once it is answered:
+9. List the questions that wait for a person of the team, and take one off the list once it is answered:
 
    ```bash
    uv run helpdeskly handoffs
    uv run helpdeskly handoffs --answered 1
    ```
 
-9. See what the conversations of the chat page cost and how long the customers waited:
+10. See what the conversations of the chat page cost and how long the customers waited:
 
    ```bash
    uv run helpdeskly costs
@@ -94,7 +104,7 @@ To keep a confused conversation from running up the bill, it stops after 5 round
 Claude Code comes with tools of its own, which read and write files, run commands and search the web, and it loads settings and instructions from the disk. A customer must reach none of that, so Helpdeskly turns it all off:
 
 - Claude gets only the shop's six tools and no built-in tool;
-- Claude Code loads no settings, no `CLAUDE.md` and no plugins, and it works in an empty folder, `claude-work`, next to the database;
+- Claude Code loads no settings, no `CLAUDE.md` and no plugins, and it works in an empty folder, `~/.helpdeskly/claude-work`;
 - it keeps its own files in a new folder for each conversation, never in `~/.claude`, so it never sees the sign-in or the claude.ai connectors of a Claude Code installed on the same computer. That folder holds the transcript of the conversation while it lasts, and it is deleted when the conversation ends;
 - it sends the customer's messages to no request but the replies. Without that, Claude Code would also ask another model for a title for each conversation;
 - it does not get the Stripe keys. The process of Claude Code inherits every variable of Helpdeskly, so Helpdeskly empties those two for it. This keeps the keys away from a program that has no use for them, but it is not a wall: a program of the same user can still read them from Helpdeskly's own process. In [the sandbox](#running-it-in-a-sandbox) the keys are not there to be read.
@@ -173,7 +183,7 @@ and `chat --resume` with that id goes on where the conversation was left. The id
 
 Claude Code keeps transcripts as files in its own folder, which Helpdeskly deletes when each conversation ends, so the SDK copies every piece of the transcript to a [session store](https://code.claude.com/docs/en/agent-sdk/session-storage) as well: `ConversationStore` keeps them in the shop's database, in the `conversation_entries` table. To resume, the SDK reads the conversation back from there. How it works:
 
-- The SDK finds a stored conversation by the folder Claude works in, so Claude always works in the same one, `claude-work`, next to the database.
+- The SDK files each conversation under the folder Claude works in, which is another one in the sandbox or on another computer. They share the database, so `ConversationStore` files all of them under the same name, and a conversation goes on wherever it started.
 - The returns policy is already in a conversation that goes on, so it is not sent again.
 - Conversations hold the customers' personal data, and the SDK never deletes anything from a store, so Helpdeskly does: before each chat starts, and every hour while the chat page runs, it deletes the conversations untouched for 30 days. One with a question that still [waits for the team](#handing-a-question-off-to-the-team) is kept until 30 days after it is answered, so nobody is forgotten.
 - If a piece of the conversation cannot be saved, the chat goes on and the log says so: that conversation cannot go on another day.
@@ -207,7 +217,7 @@ Claude Code keeps transcripts as files in its own folder, which Helpdeskly delet
 - **So every tool must be safe to run twice.** The second refund of a payment finds the first one, or the approval request that waits for a person. A handoff replaces the one of the same conversation that nobody has answered. An order that already goes to the new address has nothing to confirm.
 - **It does not go on for ever.** A message gets 3 attempts, because it may be the one that makes the server fall. It gets none once its conversation has ended, an hour after it was written: nobody expects that change by then. The customer is asked to send it again.
 - **Only a stop counts.** Ctrl+C stops Claude Code together with the server, and Claude Code can also fall on its own: both are tried again. When the API fails, it was already tried several times, so the customer is asked to send the message again.
-- **One server at a time serves the page of a database**, because a second one would answer the messages that the first is answering. The server locks the file `web.lock`, next to the database, and a second `helpdeskly web` says so and ends.
+- **One server at a time serves the page of a database**, because a second one would answer the messages that the first is answering. The server holds [a lock](#what-only-one-at-a-time-can-do) in the database, and a second `helpdeskly web`, on this computer or on another one, says so and ends.
 
 This is a small case of what is called durable execution. Programs such as [Temporal](https://temporal.io/) or [DBOS](https://docs.dbos.dev/architecture) save every step, so a job goes on from the last one. They are worth it for jobs that take hours, wait for days or are shared among many servers. A reply takes seconds, so doing it again is simpler.
 
@@ -241,7 +251,7 @@ The second one is needed because "New conversation" starts the first one again. 
 What the page does not do yet:
 
 - without the [sandbox](#running-it-in-a-sandbox) or [Kubernetes](#running-it-in-kubernetes) there is no limit for each address, so do not open it to the internet;
-- it is one server with one SQLite file, without HTTPS;
+- it is one server, although the database could already serve more, and without Kubernetes it has no HTTPS;
 - when the API refuses every request, for example because the account has spent its monthly limit, each customer waits half a minute before they are asked to send the message again.
 
 ## Traces
@@ -377,7 +387,7 @@ The files hold the customer's personal data, so Helpdeskly deletes them as soon 
 
 ## When a tool fails
 
-A tool can fail even when Claude calls it correctly, for example when an order in the database holds a date in a format the code does not expect. Helpdeskly then:
+A tool can fail even when Claude calls it correctly, for example when the database does not answer. Helpdeskly then:
 
 - answers that call with an error result (`is_error`), telling Claude that the problem is on the shop's side and that it should not ask the customer again or call the tool again;
 - runs the other tools of the same reply as usual, so one broken order does not stop the rest;
@@ -442,15 +452,13 @@ The ticket request does not go through the Agent SDK: it is one request with no 
 
 ## The shop's orders
 
-Helpdeskly keeps the orders, the tickets and the conversations in a SQLite file, `~/.helpdeskly/helpdeskly.db`. To use another file, set `HELPDESKLY_DB` to its path.
-
 Load the orders of the test shop, Tostadero Norte, with:
 
 ```bash
 uv run helpdeskly seed
 ```
 
-It only adds them to an empty database, so running it again changes nothing. To start again from the test orders, delete the database file and run `seed` once more. To look an order up, a customer must give its number and the email used to place it. Only an order the shop is still preparing, `processing`, can go to another address.
+It only adds them to an empty database, so running it again changes nothing. To start again from the test orders, [empty the database](#the-database) and run `seed` once more. To look an order up, a customer must give its number and the email used to place it. Only an order the shop is still preparing, `processing`, can go to another address.
 
 | Order | Email | Placed on | Status | Total | Shipped on | Delivered on | Delivery address |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -462,9 +470,59 @@ It only adds them to an empty database, so running it again changes nothing. To 
 
 Each order also keeps the id of its payment in Stripe, once `pay-test-orders` has paid for it (see [Payments in Stripe](#payments-in-stripe)), and the id of the approval request its refund waits for, if there is one (see [When a person approves a refund](#when-a-person-approves-a-refund)).
 
-The database has no migrations yet: a file created before orders had a delivery address, a payment or an approval request does not get the new column, so delete it and run `seed` again.
-
 Both parcels travel with Northline Express, a made-up carrier.
+
+## The database
+
+Helpdeskly keeps the orders, the tickets and the conversations in [PostgreSQL](https://www.postgresql.org/). A program of its own holds the data, and the others ask it over the network, so several copies of Helpdeskly, on several computers, can share the same orders. [`compose.yaml`](compose.yaml) runs it on this computer, where only this computer can reach it. Docker Compose asks for the two keys of `.env`, also when only the database starts:
+
+```bash
+docker compose up --detach --wait database
+```
+
+It listens on the port 5432, the usual one of PostgreSQL. If another PostgreSQL of this computer already has it, put `HELPDESKLY_DATABASE_PORT=5433` before the command and set the same port in the two addresses:
+
+| Variable | Who uses it | On this computer |
+| --- | --- | --- |
+| `HELPDESKLY_DATABASE_URL` | Helpdeskly | `postgresql://helpdeskly:only-for-this-computer@127.0.0.1:5432/helpdeskly` |
+| `HELPDESKLY_READER_URL` | [the server for other assistants](#using-the-shops-lookups-from-another-assistant), which only reads | `postgresql://helpdeskly_reader:only-for-this-computer@127.0.0.1:5432/helpdeskly` |
+
+To stop it, run `docker compose stop database`. The data stays. `docker compose down --volumes` deletes all of it, orders and conversations included, to start again from an empty database.
+
+**Each program has a user with only the powers it needs.** The user that PostgreSQL makes at the start can do anything, even run programs on the database's computer, and Helpdeskly never uses it. [`1-users.sql`](sandbox/database/1-users.sql) makes two more: `helpdeskly`, who owns this database and no other, and `helpdeskly_reader`, who cannot change anything. On this computer `helpdeskly` can also make other databases, because every run of the tests and every trial of [the golden set](#evals) has its own.
+
+**The SQL is written by hand**, with [psycopg](https://www.psycopg.org/psycopg3/docs/). It opens up to 4 connections and shares them out, and it replaces one that died, so Helpdeskly goes on when the database restarts. When the database does not answer in 5 seconds, it says so. On the chat page, a message that was already taken waits and is answered when the database is back.
+
+### Changing the tables
+
+The tables change with migrations, which [Alembic](https://alembic.sqlalchemy.org/) runs. Each one is a file in [`src/helpdeskly/migrations/versions`](src/helpdeskly/migrations/versions) that says how to go from the tables before it to the next ones, and the database remembers which ones it has. This runs the ones that are missing:
+
+```bash
+uv run helpdeskly migrate
+```
+
+Docker Compose and Kubernetes run it before the page starts. To change a table, make a new file, write the change in its `upgrade` and run `migrate`:
+
+```bash
+uv run alembic revision --rev-id 0002 --message "customers have a name"
+```
+
+A migration that a shop has already run never changes, or two shops would have different tables. There is no way back either: a mistake is fixed with another migration.
+
+### What only one at a time can do
+
+PostgreSQL does many things at once, and one does not see what another has not finished. So two lookups that arrive together could both count 4 failures, see room for one more and go on, and the limit of 5 would let 6 through. With 20 at once and no lock, 20 guesses passed. SQLite never showed this, because only one at a time can write in it.
+
+Whatever keeps a limit first takes an [advisory lock](https://www.postgresql.org/docs/current/explicit-locking.html#ADVISORY-LOCKS), a turn that PostgreSQL gives to one at a time, and lets it go when it has saved its count. The limits of [emails](#how-many-email-addresses-a-conversation-may-try), [failed lookups](#how-many-lookups-may-fail-across-conversations) and [open handoffs](#handing-a-question-off-to-the-team) have one each, and a test sends each of them 20 at once. The migrations have another, and so does the chat page.
+
+What it does not do:
+
+- there is one PostgreSQL, so when it stops, the shop stops. A real shop rents one from its cloud, such as [Amazon RDS](https://aws.amazon.com/rds/postgresql/) or [Cloud SQL](https://cloud.google.com/sql/postgresql), which keeps a second one ready and makes the backups, and only the two addresses change. Whoever wants to run it inside Kubernetes has [CloudNativePG](https://cloudnative-pg.io/);
+- nothing makes backups here;
+- if the database restarts, the page loses its lock and goes on. A second `helpdeskly web` started after that would not be stopped;
+- while the database does not answer, the whole chat page waits for it, up to 5 seconds each time, because one thread does everything. Nobody could be answered in that time anyway;
+- PostgreSQL makes the users only when its disk is empty. If it is stopped in the middle of its first start, they are missing and the database never becomes healthy. There is nothing in it yet, so delete its disk with `docker compose down --volumes` and start again. In Kubernetes, delete the cluster and make it again;
+- the orders of the SQLite file that Helpdeskly used before, `~/.helpdeskly/helpdeskly.db`, are not moved. They were made up, so `seed` makes them again and the file can be deleted.
 
 ## Returns
 
@@ -553,9 +611,9 @@ It serves five tools, and all of them only read:
 | `read_returns_policy` | gives the shop's returns policy, which Helpdeskly's own agent gets with every conversation |
 | `list_handoffs` | gives the questions that [wait for the team](#handing-a-question-off-to-the-team), the oldest five with their conversation |
 
-Changing an address and refunding an order are not served, and neither is handing a question off or marking it as answered. The customer's confirmation is part of Helpdeskly's own agent, so another assistant would skip it. That these tools only read does not depend on their code being right: the server opens the database read-only, so SQLite itself rejects any change. The limits on email addresses and failed lookups are for customers, so they do not apply here: the team must be able to look up an order they block.
+Changing an address and refunding an order are not served, and neither is handing a question off or marking it as answered. The customer's confirmation is part of Helpdeskly's own agent, so another assistant would skip it. That these tools only read does not depend on their code being right: the server signs in to the database as [a user who can only read](#the-database), so PostgreSQL itself rejects any change. The limits on email addresses and failed lookups are for customers, so they do not apply here: the team must be able to look up an order they block.
 
-The assistant starts the command itself and talks to it over its standard input and output, so nothing listens on the network and only that assistant can use it. The command must run on the computer that holds the shop's database. It opens the database for each call and closes it again: a connection left open after reading would stop the rest of Helpdeskly from saving anything.
+The assistant starts the command itself and talks to it over its standard input and output, so nothing listens on the network and only that assistant can use it. The command must run on a computer that reaches the shop's database. It opens the database for each call and closes it again, so an assistant left open all day does not keep a connection.
 
 In Claude Code, the plugin of the next section adds it.
 
@@ -640,11 +698,13 @@ docker compose up --detach --wait entrance
 
 If another program uses that port, put `HELPDESKLY_WEB_PORT=8001` before the command. `docker compose logs web` shows the server's log.
 
-[`compose.yaml`](compose.yaml) has ten containers:
+[`compose.yaml`](compose.yaml) has twelve containers:
 
-- **`helpdeskly`** sees none of your files. It does not run as root and has none of root's powers, its disk is read-only, and its memory and its processes have a limit. It writes only in `/data`, a volume with a database of its own, apart from the one in `~/.helpdeskly`, and in `/tmp`, which is gone when it ends and from where no program can run. It gets no key: where the keys go, it has the text `kept-in-the-gateway`, which is also what `doctor` finds there.
+- **`helpdeskly`** sees none of your files. It does not run as root and has none of root's powers, its disk is read-only, and its memory and its processes have a limit. It writes only in `/tmp`, which is gone when it ends and from where no program can run. It gets no key: where the keys go, it has the text `kept-in-the-gateway`, which is also what `doctor` finds there.
+- **`database`** is [the shop's database](#the-database), the same one that Helpdeskly uses outside the sandbox. Its network has no exit. Helpdeskly gets its password, but Claude Code does not.
+- **`migrate`** brings the tables up to date and ends. Docker runs it before anything that uses the database.
 - **`gateway`** is its only way out, and it keeps the keys of Anthropic and Stripe. The network of `helpdeskly` has no exit to the internet, so it calls Claude and Stripe through [nginx](https://nginx.org/), which puts the real key in each request and sends it on, encrypted. This is the pattern Anthropic [recommends](https://code.claude.com/docs/en/agent-sdk/secure-deployment#the-proxy-pattern): a program that goes wrong in the sandbox has no key to steal. [`sandbox/gateway.conf`](sandbox/gateway.conf) lists the few requests that Helpdeskly makes, and any other one gets a 403, also when the key would allow it, such as listing the payments of every customer. `docker compose logs gateway` lists every request, also the refused ones.
-- **`web`** is `helpdeskly` serving the chat page, with the same walls and the same database. When it falls, Docker starts it again (`restart: unless-stopped`), and it answers [the messages that were waiting](#the-chat-page). The same goes for all the others but the first and the last of this list.
+- **`web`** is `helpdeskly` serving the chat page, with the same walls and the same database. When it falls, Docker starts it again (`restart: unless-stopped`), and it answers [the messages that were waiting](#the-chat-page). The same goes for all the others that stay running.
 - **`entrance`** is the only way into that page. Docker opens no port of a container whose network has no exit, so another nginx takes the requests from this computer and passes them to `web`, and it limits the messages of each address. It is not the gateway, so the container that receives the customers has no key.
 - **`relay`** is one more nginx, which passes the traces of the sandbox to Jaeger and its metrics to Prometheus. It lets the sandbox send them but not read them. It is not the gateway, because the gateway adds the keys to whatever reaches it: if Jaeger shared a network with it, a Jaeger that went wrong could ask it for a refund.
 - **`jaeger`** keeps the [traces](#traces) of the chat page, the last 2,000 replies, in memory: they are gone when it stops. For longer, Jaeger can use a [database](https://www.jaegertracing.io/docs/2.23/storage/). It has no sign-in, so its page opens only from this computer, and it shares a network only with the relay and the next three. If another program uses its port, put `HELPDESKLY_TRACES_PORT=16687` before the command.
@@ -655,7 +715,7 @@ If another program uses that port, put `HELPDESKLY_WEB_PORT=8001` before the com
 
 To change a key, for example because it may have leaked, [rotate it](https://docs.stripe.com/keys#rolling-keys) in Stripe's Dashboard or create another one in the Claude Console, paste the new one in `.env` and run `docker compose up --detach gateway`. Nothing else has the keys. In Stripe the old one can go on working for up to 7 days, which gives time to change it without a cut.
 
-To stop them all, run `docker compose --profile web down`. Adding `--volumes` also deletes the sandbox's database and its metrics.
+To stop them all, run `docker compose --profile web down`. It stops the database too. Adding `--volumes` also deletes the metrics and all the shop's data, outside the sandbox too, because it is the same database.
 
 What the sandbox does not do:
 
@@ -700,14 +760,15 @@ It has the same programs as [the sandbox](#running-it-in-a-sandbox), except the 
 | Each service has its walls | [`walls.yaml`](k8s/walls.yaml) puts them in every pod, and the namespace refuses a pod without them |
 | The gateway takes the keys from `.env` | The gateway takes them from a Secret of the cluster, which is made from `.env` |
 | All the visitors can look like one | The entrance sees the address of each one |
+| The database has the same passwords on every computer, because only this one can reach it | [`keys.sh`](k8s/keys.sh) makes up its passwords the first time, and nobody has to know them |
 | The page has no HTTPS, because it opens only from this computer | The page has HTTPS, and only HTTPS |
 
 - **Each visitor has their own limit.** Kubernetes normally puts an address of its own in the place of the visitor's. The entrance limits [the messages of each address](#the-chat-page), so one visitor who wrote too much would leave all the others without a reply. `externalTrafficPolicy: Local`, in [`entrance.yaml`](k8s/entrance.yaml), [keeps the real one](https://kubernetes.io/docs/tutorials/services/source-ip/). When something else stands in front of the entrance, such as a cloud's HTTP load balancer, the entrance sees the address of that instead, and nginx has to be told [whom to believe](https://nginx.org/en/docs/http/ngx_http_realip_module.html).
-- **The sandbox does not even have DNS.** A program that goes wrong could send data out in the names it asks for. Kubernetes gives the addresses of the gateway and the relay in variables, and it needs no others.
-- **There is one copy of the page.** Its database is a file on its disk, and a second copy would have another one, with no orders. When its pod ends, Kubernetes starts it again with the same disk. The page is gone for some seconds, connects again on its own and [answers what was waiting](#the-chat-page).
+- **The sandbox does not even have DNS.** A program that goes wrong could send data out in the names it asks for. Kubernetes gives the addresses of the gateway, the relay and the database in variables, and it needs no others.
+- **There is one copy of the page.** The orders are in the database, but the replies being written are in the memory of the page, so a second copy [refuses to start](#the-chat-page). When its pod ends, Kubernetes starts it again. The page is gone for some seconds, connects again on its own and [answers what was waiting](#the-chat-page).
 - **The image stays on this computer.** It is built here and loaded into the cluster. A real shop keeps it in a private registry, because Claude Code is inside it.
 
-After changing the code, build and load the image again and run `kubectl --namespace helpdeskly rollout restart statefulset/web`. After changing a file of `k8s/` or `sandbox/`, run `kubectl apply --kustomize .` again.
+After changing the code, build and load the image again and run `kubectl --namespace helpdeskly rollout restart statefulset/web`. After changing a file of `k8s/` or `sandbox/`, run `kubectl apply --kustomize .` again. A cluster from before the shop had PostgreSQL has to be deleted and made again, because Kubernetes does not let a StatefulSet change its disks.
 
 Jaeger, Prometheus and the mailbox have no sign-in, so no port of theirs is open. This opens the mailbox's, at <http://localhost:8025>, until Ctrl+C. The others are `service/jaeger 16686` and `service/prometheus 9090`:
 
@@ -729,7 +790,8 @@ What it does not do yet:
 - HTTPS ends at the entrance. From there to `web`, inside the cluster, nothing is encrypted. With more than one machine, some companies encrypt that part too;
 - nobody tells the team when a certificate cannot be renewed. nginx tries again on its own and writes why in `kubectl --namespace helpdeskly logs deployment/entrance --container nginx`;
 - on Docker Desktop, everybody who comes from this computer has the same address. In a server each visitor has their own;
-- the database is on the disk of one machine. If that machine is lost, so is the database;
+- the database is on the disk of one machine. If that machine is lost, so is the database. A real shop rents one from its cloud and leaves [`database.yaml`](k8s/database.yaml) out, as [The database](#the-database) says;
+- between `web` and the database nothing is encrypted either. With a database outside the cluster, its address has to ask for it, with [`sslmode=verify-full`](https://www.postgresql.org/docs/current/libpq-ssl.html);
 - whoever can read the Secrets of the cluster can read the keys. A company keeps them in a vault, such as its cloud's, and the cluster takes them from there;
 - programs could run from `/tmp`, which the sandbox forbids and the files of Kubernetes cannot;
 - the limit of threads for each pod is in [`kind.yaml`](k8s/kind.yaml), because Kubernetes sets it for the whole machine. On another cluster, whoever manages it has to set [`podPidsLimit`](https://kubernetes.io/docs/concepts/policy/pid-limiting/);
@@ -942,10 +1004,11 @@ The cases do not depend on the date, but some answers do: order 1043 can be retu
 
 ```bash
 uv sync
+docker compose up --detach --wait database
 uv run pytest
 ```
 
-The Agent SDK's package for each operating system includes its own Claude Code, about 300 MB once installed, so the first `uv sync` takes a while. The tests run that Claude Code against a fake API that Helpdeskly's tests start on `127.0.0.1`, and they give the real `stripe` package a fake Stripe that answers in memory, so they need no key and no internet.
+The Agent SDK's package for each operating system includes its own Claude Code, about 300 MB once installed, so the first `uv sync` takes a while. The tests run that Claude Code against a fake API that Helpdeskly's tests start on `127.0.0.1`, and they give the real `stripe` package a fake Stripe that answers in memory, so they need no key and no internet. They do need [the database](#the-database), because they prove what PostgreSQL does. Every run makes a database of its own there and deletes it at the end, so it never touches the shop's.
 
 The tests of the sandbox are apart, because they need Docker and the internet. They build the image and check from inside what a program can reach there. They call no paid service, and the `Sandbox` job of [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs them on every pull request:
 

@@ -1,11 +1,10 @@
 import asyncio
 import io
 import logging
-import sqlite3
 import tempfile
 import warnings
-from contextlib import closing
 
+import psycopg
 from fake_api import FakeError
 from fake_stripe import FakeStripe
 from fakes import (
@@ -60,8 +59,8 @@ def ask(question=QUESTION):
 
 
 def no_tickets():
-    with closing(storage.connect()) as conn:
-        return storage.count_tickets(conn) == dict.fromkeys(Category, 0)
+    with storage.open_database() as db:
+        return storage.count_tickets(db) == dict.fromkeys(Category, 0)
 
 
 def test_ask_sends_the_question_with_the_shop_instructions(fake_api):
@@ -105,10 +104,10 @@ def test_ask_leaves_the_computers_own_claude_code_alone(fake_api, tmp_path):
     assert not (tmp_path / "claude").exists()
 
 
-def test_claude_code_gets_no_stripe_key(tmp_path):
-    with closing(storage.connect()) as conn:
+def test_claude_code_gets_no_stripe_key_and_no_database(tmp_path):
+    with storage.open_database() as db:
         options = agent_options(
-            conn,
+            db,
             payments(),
             tmp_path,
             MODEL,
@@ -119,6 +118,10 @@ def test_claude_code_gets_no_stripe_key(tmp_path):
 
     assert options.env["STRIPE_API_KEY"] == ""
     assert options.env["STRIPE_CHECKOUT_KEY"] == ""
+    assert options.env["HELPDESKLY_DATABASE_URL"] == ""
+    assert options.env["HELPDESKLY_READER_URL"] == ""
+    assert options.env["PGPASSWORD"] == ""
+    assert options.env["HELPDESKLY_READER_PASSWORD"] == ""
 
 
 def hold_two_sittings(fake_api, store):
@@ -126,13 +129,11 @@ def hold_two_sittings(fake_api, store):
     fake_api.reply(*[claude_response([{"type": "text", "text": ANSWER}])] * 2)
 
     async def two_sittings():
-        with closing(storage.connect()) as conn:
-            async with Conversation(
-                conn, payments(), store=store(conn)
-            ) as conversation:
+        with storage.open_database() as db:
+            async with Conversation(db, payments(), store=store(db)) as conversation:
                 await conversation.ask(QUESTION)
             async with Conversation(
-                conn, payments(), store=store(conn), resume=conversation.id
+                db, payments(), store=store(db), resume=conversation.id
             ) as conversation:
                 await conversation.ask("Thanks!")
 
@@ -158,15 +159,12 @@ def environment(request):
     return "".join(block["text"] for block in content)
 
 
-def test_claude_always_works_in_the_same_empty_folder_next_to_the_database(
-    fake_api, database
-):
+def test_claude_always_works_in_the_same_empty_folder(fake_api, work_folder):
     hold_two_sittings(fake_api, ConversationStore)
 
-    folder = database.parent / "claude-work"
-    assert list(folder.iterdir()) == []
+    assert list(work_folder.iterdir()) == []
     for request in fake_api.requests:
-        assert f"Primary working directory: {folder}\n" in environment(request)
+        assert f"Primary working directory: {work_folder}\n" in environment(request)
 
 
 def test_a_conversation_without_a_store_keeps_nothing_in_the_database(fake_api):
@@ -174,22 +172,24 @@ def test_a_conversation_without_a_store_keeps_nothing_in_the_database(fake_api):
 
     ask()
 
-    with closing(storage.connect()) as conn:
-        [[entries]] = conn.execute("SELECT COUNT(*) FROM conversation_entries")
+    with storage.open_database() as db, db.connection() as conn:
+        entries = conn.execute(
+            "SELECT COUNT(*) AS entries FROM conversation_entries"
+        ).fetchone()["entries"]
     assert entries == 0
 
 
 def test_a_conversation_that_cannot_be_saved_says_so(fake_api, caplog):
     class BrokenStore(ConversationStore):
         async def append(self, key, entries):
-            raise sqlite3.OperationalError("database is locked")
+            raise psycopg.OperationalError("the database is down")
 
     fake_api.reply(claude_response([{"type": "text", "text": ANSWER}]))
 
     async def one_sitting():
-        with closing(storage.connect()) as conn:
+        with storage.open_database() as db:
             async with Conversation(
-                conn, payments(), store=BrokenStore(conn)
+                db, payments(), store=BrokenStore(db)
             ) as conversation:
                 await conversation.ask(QUESTION)
 
@@ -197,7 +197,7 @@ def test_a_conversation_that_cannot_be_saved_says_so(fake_api, caplog):
 
     assert caplog.messages[-1] == (
         "Part of the conversation was not saved, so it cannot go on another "
-        "day. database is locked"
+        "day. the database is down"
     )
 
 
@@ -274,7 +274,7 @@ def ask_to_change_the_address(fake_api, monkeypatch, capsys, typed, call=None):
         claude_response([{"type": "text", "text": ADDRESS_ANSWER}]),
     )
     ask()
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db, db.connection() as conn:
         return storage.get_order(conn, 1044).delivery_address
 
 
@@ -299,8 +299,7 @@ def test_ask_changes_an_address_only_after_the_customer_confirms(
     assert sent_back(fake_api) == [
         tool_result(
             "toolu_01A",
-            '{"found": true, "changed": true, "delivery_address": '
-            f'"{NEW_ADDRESS}"}}',
+            f'{{"found": true, "changed": true, "delivery_address": "{NEW_ADDRESS}"}}',
         )
     ]
 
@@ -464,7 +463,7 @@ def test_ask_does_not_ask_to_confirm_a_change_with_a_fourth_email(
     ask()
 
     assert capsys.readouterr().out == ANSWER + "\n"
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db, db.connection() as conn:
         assert storage.get_order(conn, 1044).delivery_address == MARCO_ADDRESS
 
 
@@ -500,7 +499,7 @@ def test_ask_blocks_an_order_guessed_across_conversations(
         }
     ]
     assert capsys.readouterr().out == ANSWER + "\n"
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db, db.connection() as conn:
         assert storage.get_order(conn, 1044).delivery_address == MARCO_ADDRESS
 
 
@@ -538,9 +537,9 @@ def test_ask_stops_the_call_when_the_email_guard_fails(fake_api, monkeypatch):
 def test_ask_tells_claude_when_a_tool_fails_and_logs_why(fake_api, capsys, caplog):
     main(["seed"])
     capsys.readouterr()
-    with closing(storage.connect()) as conn, conn:
+    with storage.open_database() as db, db.connection() as conn:
         conn.execute(
-            "UPDATE shipments SET shipped_on = '09/12/2026' WHERE order_number = 1042"
+            "UPDATE shipments SET shipped_on = 'infinity' WHERE order_number = 1042"
         )
     two_calls = [
         shop_call(track_shipment_call("toolu_01A", 1042)),
@@ -555,10 +554,8 @@ def test_ask_tells_claude_when_a_tool_fails_and_logs_why(fake_api, capsys, caplo
 
     assert exit_code == 0
     assert capsys.readouterr().out == ORDER_ANSWER + "\n"
-    with closing(storage.connect()) as conn:
-        order_1043 = track_shipment(
-            fake_shop(conn), 1043, "lucia.martin@example.com"
-        )
+    with storage.open_database() as db:
+        order_1043 = track_shipment(fake_shop(db), 1043, "lucia.martin@example.com")
     last_message = fake_api.requests[1]["messages"][-1]
     assert without_cache_control(last_message["content"]) == [
         {
@@ -577,7 +574,7 @@ def test_ask_tells_claude_when_a_tool_fails_and_logs_why(fake_api, capsys, caplo
     [record] = caplog.records
     assert record.levelno == logging.ERROR
     assert record.getMessage() == "Tool track_shipment failed"
-    assert str(record.exc_info[1]) == "Invalid isoformat string: '09/12/2026'"
+    assert isinstance(record.exc_info[1], psycopg.DataError)
 
 
 def test_ask_stops_after_five_rounds_of_tools(fake_api, capsys):

@@ -1,4 +1,3 @@
-from contextlib import closing
 from dataclasses import replace
 
 import pytest
@@ -225,7 +224,7 @@ def test_pay_test_orders_pays_each_order_once_and_keeps_its_payment(capsys):
     assert capsys.readouterr().out == (
         "Every order already has a payment, nothing to pay.\n"
     )
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db, db.connection() as conn:
         assert storage.get_order(conn, 1045).payment_id == "pi_test_4"
 
 
@@ -249,5 +248,5 @@ def test_pay_test_orders_stops_when_stripe_declines_a_payment(capsys):
     assert capsys.readouterr().err == (
         "Stripe could not pay order 1042: [req_test] Your card was declined.\n"
     )
-    with closing(storage.connect()) as conn:
-        assert len(storage.orders_without_payment(conn)) == 5
+    with storage.open_database() as db:
+        assert len(storage.orders_without_payment(db)) == 5

@@ -12,10 +12,9 @@ COPY src ./src
 RUN uv sync --locked --no-dev --no-editable
 
 FROM python:3.14.6-slim-trixie@sha256:7bec7ddcddeff7975d6ba9b4be7dd6f6b2f55e7491539145e2978f7f97ce9144
-RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin helpdeskly \
-    && install --directory --owner=helpdeskly --group=helpdeskly /data
+RUN useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin helpdeskly
 COPY --from=build /app/.venv /app/.venv
-ENV PATH="/app/.venv/bin:$PATH" HELPDESKLY_DB=/data/helpdeskly.db HOME=/tmp
+ENV PATH="/app/.venv/bin:$PATH" HOME=/tmp
 USER helpdeskly
-WORKDIR /data
+WORKDIR /tmp
 ENTRYPOINT ["helpdeskly"]

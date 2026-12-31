@@ -2,18 +2,17 @@ import asyncio
 import json
 import os
 import sys
-from contextlib import closing
 from pathlib import Path
 
 import pytest
-from fakes import NEW_ADDRESS, order_1042
+from fakes import order_1042
 from mcp import Client, MCPError, StdioServerParameters
 
 from helpdeskly import storage
 from helpdeskly.cli import main
 from helpdeskly.guards import MAX_FAILED_LOOKUPS
 from helpdeskly.handoffs import hand_off
-from helpdeskly.mcp_server import HANDOFFS_AT_ONCE, mcp_server
+from helpdeskly.mcp_server import DATABASE_AWAY, HANDOFFS_AT_ONCE, mcp_server
 from helpdeskly.policy import returns_policy
 
 LUCIA_1042 = {"order_number": 1042, "email": "lucia.martin@example.com"}
@@ -66,8 +65,8 @@ def test_another_assistant_can_read_the_returns_policy():
 def test_another_assistant_gets_the_oldest_handoffs_with_their_conversation():
     main(["seed"])
     marco = "marco.rossi@example.com"
-    with closing(storage.connect()) as conn:
-        with conn:
+    with storage.open_database() as db:
+        with db.connection() as conn:
             conn.execute(
                 "INSERT INTO web_messages (session_id, question, reply) "
                 "VALUES ('conversation-0', 'Money back!', 'A person will reply.')"
@@ -75,7 +74,7 @@ def test_another_assistant_gets_the_oldest_handoffs_with_their_conversation():
         for number in range(HANDOFFS_AT_ONCE + 1):
             # One address cannot have so many open.
             email = marco if number == 0 else f"customer-{number}@example.com"
-            hand_off(conn, f"conversation-{number}", email, 1044, "Wants a refund.")
+            hand_off(db, f"conversation-{number}", email, 1044, "Wants a refund.")
 
     result = json.loads(call("list_handoffs", {}).content[0].text)
 
@@ -111,26 +110,9 @@ def test_a_tool_that_gives_money_back_is_unknown():
     asyncio.run(ask_for_a_refund())
 
 
-def test_an_open_server_does_not_stop_the_shop_from_changing_an_order():
-    main(["seed"])
-    marco_1044 = {"order_number": 1044, "email": "marco.rossi@example.com"}
-
-    async def look_up_change_and_look_up_again():
-        async with Client(mcp_server()) as client:
-            await client.call_tool("find_order", marco_1044)
-            with closing(storage.connect()) as conn:
-                storage.change_delivery_address(conn, 1044, NEW_ADDRESS)
-            return await client.call_tool("find_order", marco_1044)
-
-    result = asyncio.run(look_up_change_and_look_up_again())
-
-    order = json.loads(result.content[0].text)["order"]
-    assert order["delivery_address"] == NEW_ADDRESS
-
-
 def test_the_team_can_look_up_an_order_blocked_for_customers():
     main(["seed"])
-    with closing(storage.connect()) as conn, conn:
+    with storage.open_database() as db, db.connection() as conn:
         for number in range(MAX_FAILED_LOOKUPS):
             storage.add_failed_lookup(conn, 1042, f"guess{number}@example.com")
 
@@ -139,26 +121,36 @@ def test_the_team_can_look_up_an_order_blocked_for_customers():
     assert json.loads(result.content[0].text)["found"]
 
 
-def test_the_mcp_command_creates_the_database_when_there_is_none(database):
-    result = asyncio.run(call_command(database))
+def test_an_assistant_is_told_that_the_database_does_not_answer(monkeypatch, caplog):
+    monkeypatch.setenv(
+        "HELPDESKLY_READER_URL",
+        "postgresql://helpdeskly_reader@127.0.0.1:1/helpdeskly",
+    )
 
-    assert json.loads(result.content[0].text) == {"found": False}
+    result = call("find_order", LUCIA_1042)
+
+    assert result.is_error
+    assert result.content[0].text == DATABASE_AWAY
+    assert "The database does not answer" in caplog.messages
 
 
-def test_the_mcp_command_serves_an_assistant_without_any_key(database):
+def test_the_mcp_command_serves_an_assistant_without_any_key():
     main(["seed"])
 
-    result = asyncio.run(call_command(database))
+    result = asyncio.run(call_command())
 
     assert json.loads(result.content[0].text) == json.loads(order_1042())
 
 
-async def call_command(database):
+async def call_command():
     """Look order 1042 up through helpdeskly mcp, with no key in its environment."""
     command = StdioServerParameters(
         command=str(Path(sys.executable).with_name("helpdeskly")),
         args=["mcp"],
-        env={"HELPDESKLY_DB": str(database), "PATH": os.environ["PATH"]},
+        env={
+            "HELPDESKLY_READER_URL": storage.reader_url(),
+            "PATH": os.environ["PATH"],
+        },
     )
 
     async with Client(command) as client:

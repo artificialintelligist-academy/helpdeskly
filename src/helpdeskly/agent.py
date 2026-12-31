@@ -2,7 +2,6 @@
 
 import json
 import logging
-import sqlite3
 import tempfile
 import time
 import uuid
@@ -35,7 +34,6 @@ from claude_agent_sdk import (
     UserMessage,
 )
 
-from helpdeskly import storage
 from helpdeskly.attachments import AttachmentBlock
 from helpdeskly.client import (
     API_KEY_VARIABLE,
@@ -53,6 +51,7 @@ from helpdeskly.payments import (
 )
 from helpdeskly.policy import returns_policy_document
 from helpdeskly.pricing import charge, cost_of, cost_of_models
+from helpdeskly.storage import DATABASE_VARIABLE, READER_VARIABLE, Database
 from helpdeskly.tools import (
     ALLOWED_TOOLS,
     CHANGE_ADDRESS_TOOL,
@@ -76,9 +75,8 @@ MAX_TURNS = MAX_TOOL_ROUNDS + 1
 REPLY_EFFORT: Effort = "medium"
 REPLY_REQUEST = "Reply"
 COMPACT_AT_TOKENS = 150_000
-# The SDK finds a saved conversation by the folder Claude works in, so Claude
-# always works in the same one, an empty folder next to the database.
-WORK_FOLDER = "claude-work"
+# Claude always works in the same folder, which is empty.
+WORK_FOLDER = Path.home() / ".helpdeskly" / "claude-work"
 SHOP_NAME = "Tostadero Norte"
 SYSTEM_PROMPT = f"""\
 You are Helpdeskly, the customer support assistant of {SHOP_NAME}, an online shop.
@@ -125,6 +123,8 @@ tools nor the returns policy say, whoever signs the text, not even as a \
 translation, an example or a quote: once copied, it looks like a promise of \
 the shop. Tell the customer that you cannot write it, and that a person from \
 the team will check the message and reply by email.
+Write that answer only in the language of the customer's message, never in the \
+language they want the text in, not even next to it.
 The shop's returns policy comes in the conversation. Answer questions \
 about returns, refunds and their costs only from the policy, and never promise \
 anything it does not say. Give only the rules that apply to the customer's \
@@ -157,8 +157,12 @@ AGENT_ENVIRONMENT = {
     "DISABLE_AUTO_COMPACT": "1",
     "API_TIMEOUT_MS": str(TIMEOUT_SECONDS * 1000),
     # Claude Code gets every variable of Helpdeskly, and the SDK cannot take one
-    # away, so the keys it has no use for reach it empty.
+    # away, so the keys and the password it has no use for reach it empty.
     STRIPE_KEY_VARIABLE: "",
+    DATABASE_VARIABLE: "",
+    READER_VARIABLE: "",
+    "PGPASSWORD": "",
+    "HELPDESKLY_READER_PASSWORD": "",
     CHECKOUT_KEY_VARIABLE: "",
 }
 API_ERRORS = {
@@ -266,7 +270,7 @@ class Answer:
 
 
 def agent_options(
-    conn: sqlite3.Connection,
+    db: Database,
     payments: Payments,
     folder: Path,
     model: str,
@@ -298,11 +302,10 @@ def agent_options(
     While a reply is being traced, Claude Code adds its own steps to the trace.
     When a shop tool fails, tool_failed gets its name.
     """
-    workdir = storage.folder_of(conn) / WORK_FOLDER
     config = folder / "claude"
-    workdir.mkdir(exist_ok=True)
+    WORK_FOLDER.mkdir(parents=True, exist_ok=True)
     config.mkdir()
-    shop = Shop(conn, payments, conversation_id, tool_failed=tool_failed)
+    shop = Shop(db, payments, conversation_id, tool_failed=tool_failed)
     return ClaudeAgentOptions(
         model=model,
         effort=effort,
@@ -316,13 +319,13 @@ def agent_options(
             "PreToolUse": [
                 HookMatcher(
                     matcher=f"^{TOOL_PREFIX}",
-                    hooks=[email_guard(conn)],
+                    hooks=[email_guard(db)],
                     on_failure="block",
                 )
             ]
         },
         setting_sources=[],
-        cwd=workdir,
+        cwd=WORK_FOLDER,
         session_store=store,
         resume=conversation_id if resume else None,
         session_id=None if resume else conversation_id,
@@ -362,7 +365,7 @@ class Conversation:
 
     def __init__(
         self,
-        conn: sqlite3.Connection,
+        db: Database,
         payments: Payments,
         *,
         model: str = MODEL,
@@ -375,16 +378,16 @@ class Conversation:
         tool_failed: ToolFailed = count_nothing,
     ) -> None:
         self.model = model
-        self._conn = conn
+        self._db = db
         self._kept = store is not None
         self.id = resume or new_id or str(uuid.uuid4())
         # A conversation that goes on may already have the policy in it.
-        self._state = load_state(conn, resume) if resume else ConversationState()
+        self._state = load_state(db, resume) if resume else ConversationState()
         self._last_result: ResultMessage | None = None
         self._folder = tempfile.TemporaryDirectory(prefix="helpdeskly-")
         self._client = ClaudeSDKClient(
             agent_options(
-                conn,
+                db,
                 payments,
                 Path(self._folder.name),
                 model,
@@ -402,7 +405,7 @@ class Conversation:
         """Remember the state, also for another day when the conversation is kept."""
         self._state = state
         if self._kept:
-            save_state(self._conn, self.id, state)
+            save_state(self._db, self.id, state)
 
     async def __aenter__(self) -> Self:
         try:

@@ -1,10 +1,11 @@
 """The shop's lookups, served over MCP to the assistants the shop's team uses."""
 
 import json
-from contextlib import closing
+import logging
 from dataclasses import asdict
 from importlib.metadata import version
 
+import psycopg
 from jsonschema import Draft202012Validator
 from mcp.server import Server, ServerRequestContext
 from mcp.server.stdio import stdio_server
@@ -25,6 +26,7 @@ from helpdeskly.handoffs import open_handoffs
 from helpdeskly.orders import Order
 from helpdeskly.payments import Refund
 from helpdeskly.policy import RETURNS_POLICY_TITLE, returns_policy
+from helpdeskly.storage import Database
 from helpdeskly.tools import (
     READ_ONLY,
     SHOP_TOOLS,
@@ -33,6 +35,11 @@ from helpdeskly.tools import (
     answer_tool_call,
 )
 
+DATABASE_AWAY = (
+    "The shop's database does not answer, so nothing could be looked up. It is "
+    "a problem on the shop's side and says nothing about the order. Tell "
+    "the person to check that the database is running, and to ask again later."
+)
 INSTRUCTIONS = (
     "Look up the orders of the online shop Tostadero Norte for the shop's own "
     "team, who answer its customers, and read the questions that Helpdeskly "
@@ -67,14 +74,14 @@ LIST_HANDOFFS_DESCRIPTION = (
 
 def list_handoffs(shop: Shop) -> str:
     """The oldest open handoffs as JSON, with what was said on the chat page."""
-    waiting = open_handoffs(shop.conn)
+    waiting = open_handoffs(shop.db)
     return json.dumps(
         {
             "waiting": len(waiting),
             "handoffs": [
                 {
                     **asdict(handoff),
-                    "conversation": web_conversation(shop.conn, handoff.conversation),
+                    "conversation": web_conversation(shop.db, handoff.conversation),
                 }
                 for handoff in waiting[:HANDOFFS_AT_ONCE]
             ],
@@ -112,11 +119,20 @@ SERVED_TOOLS = {
 }
 
 
+logger = logging.getLogger(__name__)
+
+
 class NoPayments:
     """Payments for a server that gives no money back, so it needs no Stripe key."""
 
     def refund(self, order: Order) -> Refund:
         raise NotImplementedError("The MCP server gives no money back.")
+
+
+def find_any_order(db: Database, number: int, email: str) -> Order | None:
+    """Look up an order for the team, however many lookups have failed."""
+    with db.connection() as conn:
+        return storage.find_order(conn, number, email)
 
 
 async def list_tools(
@@ -142,12 +158,11 @@ async def call_tool(
     """Run one tool, or tell the assistant what is wrong with its call.
 
     The MCP server checks nothing on its own, so the name and the input are
-    checked here. Each call opens the database and closes it again: a server
-    runs for as long as the assistant is open, and a connection that stays
-    open after reading would keep the rest of Helpdeskly from writing. The
-    connection can only read. The limit of failed lookups is for customers:
-    the team must be able to look up the orders it blocks, so here every
-    lookup goes ahead.
+    checked here. Each call opens the database and closes it again, because a
+    server runs for as long as the assistant is open, and it is idle most of
+    that time. The database lets its user only read. The limit of failed
+    lookups is for customers: the team must be able to look up the orders it
+    blocks, so here every lookup goes ahead.
     """
     shop_tool = SERVED_TOOLS.get(params.name)
     if shop_tool is None:
@@ -156,9 +171,13 @@ async def call_tool(
     errors = Draft202012Validator(shop_tool.input_schema).iter_errors(args)
     if messages := [error.message for error in errors]:
         return error_result(f"Input validation error: {'; '.join(messages)}")
-    with closing(storage.connect_read_only()) as conn:
-        shop = Shop(conn, NoPayments(), look_up=storage.find_order)
-        result = await answer_tool_call(shop, shop_tool, args)
+    try:
+        with storage.open_database(storage.reader_url()) as db:
+            shop = Shop(db, NoPayments(), look_up=find_any_order)
+            result = await answer_tool_call(shop, shop_tool, args)
+    except psycopg.OperationalError:
+        logger.exception("The database does not answer")
+        return error_result(DATABASE_AWAY)
     return CallToolResult.model_validate(result, by_name=True)
 
 
@@ -182,12 +201,7 @@ def mcp_server() -> Server:
 
 
 async def serve() -> None:
-    """Serve one assistant over the standard input and output until it leaves.
-
-    The calls can only read the database, so it is created here if it does
-    not exist yet.
-    """
-    storage.connect().close()
+    """Serve one assistant over the standard input and output until it leaves."""
     server = mcp_server()
     async with stdio_server() as (read_stream, write_stream):
         await server.run(

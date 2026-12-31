@@ -13,7 +13,7 @@ spec:
   podSelector: {}
   policyTypes: [Ingress, Egress]
 ---
-# The sandbox: only the gateway and the relay, and not even the DNS.
+# The sandbox: only the gateway, the relay and the database, and not even the DNS.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -44,6 +44,30 @@ spec:
               app: relay
       ports:
         - port: 4318
+    - to:
+        - podSelector:
+            matchLabels:
+              app: database
+      ports:
+        - port: 5432
+---
+# The database only listens, and only to the page.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: database
+spec:
+  podSelector:
+    matchLabels:
+      app: database
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: web
+      ports:
+        - port: 5432
 ---
 # The gateway goes out to Anthropic and Stripe.
 apiVersion: networking.k8s.io/v1

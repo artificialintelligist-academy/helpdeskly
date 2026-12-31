@@ -1,13 +1,13 @@
 """Rules that hold for every tool call Claude makes, whatever the prompt says."""
 
 import logging
-import sqlite3
 
 from claude_agent_sdk import HookCallback, HookContext, HookInput, HookJSONOutput
 
 from helpdeskly import storage
 from helpdeskly.conversations import add_email
 from helpdeskly.orders import Order, normalize_email
+from helpdeskly.storage import Database, Lock, one_at_a_time
 
 # A customer may mistype their email and then write it again: a few addresses
 # in one conversation are normal, a list of them is someone guessing.
@@ -40,9 +40,7 @@ def too_many_failed_lookups_message() -> str:
     )
 
 
-def find_customer_order(
-    conn: sqlite3.Connection, number: int, email: str
-) -> Order | None:
+def find_customer_order(db: Database, number: int, email: str) -> Order | None:
     """Look up an order for a customer, unless too many lookups have failed.
 
     The email is what proves that an order belongs to the customer, and
@@ -54,10 +52,11 @@ def find_customer_order(
     could go on until one worked. Numbers that do not exist count too, so
     the limit does not tell which orders are real.
 
-    Everything happens in one transaction that starts by writing, so two
-    conversations at once cannot both use the last attempt.
+    Everything happens in one transaction, one conversation at a time, so two
+    of them cannot both use the last attempt.
     """
-    with conn:
+    with db.connection() as conn:
+        one_at_a_time(conn, Lock.FAILED_LOOKUPS)
         storage.forget_failed_lookups(conn, FAILED_LOOKUPS_HOURS)
         if max(storage.count_failed_lookups(conn, number, email)) >= MAX_FAILED_LOOKUPS:
             logger.warning("Too many failed lookups: order %s not looked up", number)
@@ -79,7 +78,7 @@ def too_many_emails_message() -> str:
     )
 
 
-def email_guard(conn: sqlite3.Connection) -> HookCallback:
+def email_guard(db: Database) -> HookCallback:
     """Stop the shop's tools once a conversation tries too many email addresses.
 
     Every tool that opens an order needs the email address used to place it,
@@ -104,7 +103,7 @@ def email_guard(conn: sqlite3.Connection) -> HookCallback:
         if not isinstance(email, str):
             return {}
         if add_email(
-            conn,
+            db,
             input_data["session_id"],
             normalize_email(email),
             MAX_EMAILS_PER_CONVERSATION,

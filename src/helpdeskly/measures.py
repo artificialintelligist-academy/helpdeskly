@@ -1,12 +1,13 @@
 """What each reply of the chat page cost and how long the customer waited for it."""
 
-import sqlite3
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from statistics import median, quantiles
 from typing import Any
+
+from helpdeskly.storage import Database
 
 MICRODOLLARS = 1_000_000
 # How many conversations and replies the report names, the worst ones.
@@ -52,7 +53,7 @@ class Stopwatch:
 
 
 def save_measures(
-    conn: sqlite3.Connection, message_id: int, cost: Decimal, stopwatch: Stopwatch
+    db: Database, message_id: int, cost: Decimal, stopwatch: Stopwatch
 ) -> None:
     """Save what the reply to a message cost and how long it took.
 
@@ -60,11 +61,14 @@ def save_measures(
     cost is kept as a whole number of millionths of a dollar, so adding up
     many of them loses nothing.
     """
-    with conn:
+    with db.connection() as conn:
         conn.execute(
-            "INSERT OR REPLACE INTO reply_measures "
+            "INSERT INTO reply_measures "
             "(message_id, microdollars, first_text_seconds, seconds) "
-            "VALUES (?, ?, ?, ?)",
+            "VALUES (%s, %s, %s, %s) ON CONFLICT (message_id) DO UPDATE SET "
+            "microdollars = excluded.microdollars, "
+            "first_text_seconds = excluded.first_text_seconds, "
+            "seconds = excluded.seconds",
             (
                 message_id,
                 round(cost * MICRODOLLARS),
@@ -122,25 +126,24 @@ class Report:
         return sum((each.cost for each in self.conversations), Decimal(0))
 
 
-def report(conn: sqlite3.Connection, hours: int) -> Report:
+def report(db: Database, hours: int) -> Report:
     """Put together what is known of the messages of the last hours."""
-    since = f"-{hours} hours"
-    with conn:
+    with db.connection() as conn:
         conversations = conn.execute(
             "SELECT session_id, COUNT(*) AS messages, "
-            "SUM(microdollars) AS microdollars "
+            "SUM(microdollars)::bigint AS microdollars "
             "FROM reply_measures JOIN web_messages ON id = message_id "
-            "WHERE stored_at >= datetime('now', ?) "
+            "WHERE stored_at >= now() - make_interval(hours => %s) "
             "GROUP BY session_id ORDER BY SUM(microdollars) DESC, session_id",
-            (since,),
+            (hours,),
         ).fetchall()
         replies = conn.execute(
             "SELECT session_id, first_text_seconds, seconds "
             "FROM reply_measures JOIN web_messages ON id = message_id "
             "WHERE reply IS NOT NULL AND first_text_seconds IS NOT NULL "
-            "AND stored_at >= datetime('now', ?) "
+            "AND stored_at >= now() - make_interval(hours => %s) "
             "ORDER BY first_text_seconds DESC, id",
-            (since,),
+            (hours,),
         ).fetchall()
     return Report(
         [
@@ -151,5 +154,8 @@ def report(conn: sqlite3.Connection, hours: int) -> Report:
             )
             for row in conversations
         ],
-        [ReplyWait(*row) for row in replies],
+        [
+            ReplyWait(row["session_id"], row["first_text_seconds"], row["seconds"])
+            for row in replies
+        ],
     )

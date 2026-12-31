@@ -1,5 +1,4 @@
 import json
-from contextlib import closing
 
 import pydantic
 import pytest
@@ -59,10 +58,10 @@ def test_a_category_that_differs_only_in_case_is_accepted():
 
 
 def test_add_ticket_saves_each_order_number_once():
-    with closing(storage.connect()) as conn:
-        ticket_id = storage.add_ticket(conn, "¿Puedo devolverlo?", "Sí.", RETURN_TICKET)
+    with storage.open_database() as db, db.connection() as conn:
+        ticket_id = storage.add_ticket(db, "¿Puedo devolverlo?", "Sí.", RETURN_TICKET)
         rows = conn.execute(
-            "SELECT order_number FROM ticket_orders WHERE ticket_id = ? "
+            "SELECT order_number FROM ticket_orders WHERE ticket_id = %s "
             "ORDER BY order_number",
             (ticket_id,),
         ).fetchall()
@@ -74,9 +73,9 @@ def test_tickets_counts_them_by_category_and_who_needs_a_person(capsys):
     shipping = RETURN_TICKET.model_copy(
         update={"category": Category.SHIPPING, "needs_person": True}
     )
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db:
         for ticket in (RETURN_TICKET, RETURN_TICKET, shipping):
-            storage.add_ticket(conn, "Question", "Reply", ticket)
+            storage.add_ticket(db, "Question", "Reply", ticket)
 
     exit_code = main(["tickets"])
 
@@ -102,8 +101,8 @@ def test_ask_files_the_ticket_with_the_reply_alone(fake_api, ticket_key):
     assert message["content"] == conversation_for_ticket(
         ticket_key, (QUESTION, CITED_ANSWER)
     )
-    with closing(storage.connect()) as conn:
-        (reply,) = conn.execute("SELECT reply FROM tickets").fetchone()
+    with storage.open_database() as db, db.connection() as conn:
+        reply = conn.execute("SELECT reply FROM tickets").fetchone()["reply"]
     assert reply == CITED_ANSWER
 
 
@@ -149,10 +148,10 @@ def test_ask_files_a_ticket_for_the_conversation(fake_api, ticket_key):
         ],
         "output_config": {"effort": "low", "format": TICKET_FORMAT},
     }
-    with closing(storage.connect()) as conn:
+    with storage.open_database() as db, db.connection() as conn:
         row = conn.execute("SELECT * FROM tickets").fetchone()
         order_numbers = conn.execute("SELECT order_number FROM ticket_orders")
-        assert [number for (number,) in order_numbers] == [1042]
+        assert [row["order_number"] for row in order_numbers] == [1042]
     assert dict(row) | {"created_at": None} == {
         "id": 1,
         "created_at": None,
@@ -160,7 +159,7 @@ def test_ask_files_a_ticket_for_the_conversation(fake_api, ticket_key):
         "reply": ANSWER,
         "category": "order",
         "language": "en",
-        "needs_person": 1,
+        "needs_person": True,
         "summary": TICKET["summary"],
     }
 
@@ -170,8 +169,8 @@ def assert_no_ticket_filed(capsys, exit_code, reason):
     assert exit_code == 1
     assert output.out == ANSWER + "\n"
     assert output.err == f"No ticket filed. {reason}\n"
-    with closing(storage.connect()) as conn:
-        assert sum(storage.count_tickets(conn).values()) == 0
+    with storage.open_database() as db:
+        assert sum(storage.count_tickets(db).values()) == 0
 
 
 def test_ask_keeps_the_reply_when_the_ticket_cannot_be_filed(fake_api, capsys):

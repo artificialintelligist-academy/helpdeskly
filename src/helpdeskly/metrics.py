@@ -8,16 +8,16 @@ keeps metrics, such as Prometheus. The alerts are in sandbox/alerts.yml.
 
 import os
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 
 from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
 from opentelemetry.metrics import CallbackOptions, Meter, NoOpMeter, Observation
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
 
-from helpdeskly import storage
 from helpdeskly.agent import REPLY_REQUEST
 from helpdeskly.pricing import Bill
+from helpdeskly.storage import Database
 from helpdeskly.ticket_writer import TICKET_REQUEST
 from helpdeskly.tools import SHOP_TOOLS
 from helpdeskly.tracing import EXPORT_TIMEOUT_SECONDS, HELPDESKLY
@@ -37,7 +37,7 @@ class Metrics:
     1 did not go up, so the first failure would call nobody.
     """
 
-    def __init__(self, meter: Meter) -> None:
+    def __init__(self, meter: Meter, db: Database) -> None:
         self._replies = meter.create_counter(
             "helpdeskly.replies",
             description="Messages of customers that were answered or left without a reply.",
@@ -65,8 +65,10 @@ class Metrics:
             "helpdeskly.messages.longest_wait",
             [
                 reading(
-                    "SELECT COALESCE(MAX(unixepoch() - unixepoch(stored_at)), 0) "
-                    "FROM unanswered_messages JOIN web_messages ON id = message_id"
+                    db,
+                    "SELECT COALESCE(EXTRACT(EPOCH FROM now() - MIN(stored_at)), 0) "
+                    "::integer AS number "
+                    "FROM unanswered_messages JOIN web_messages ON id = message_id",
                 )
             ],
             unit="s",
@@ -74,7 +76,12 @@ class Metrics:
         )
         meter.create_observable_gauge(
             "helpdeskly.handoffs.open",
-            [reading("SELECT COUNT(*) FROM handoffs WHERE answered_at IS NULL")],
+            [
+                reading(
+                    db,
+                    "SELECT COUNT(*) AS number FROM handoffs WHERE answered_at IS NULL",
+                )
+            ],
             description="Questions that wait for a person of the team.",
         )
 
@@ -101,23 +108,24 @@ class Metrics:
         self._tool_failures.add(1, {"tool": name})
 
 
-def reading(query: str) -> Callable[[CallbackOptions], Iterable[Observation]]:
+def reading(
+    db: Database, query: str
+) -> Callable[[CallbackOptions], Iterable[Observation]]:
     """Ask the database for a number each time the metrics are sent.
 
-    They are sent from a thread of their own, so it opens a connection of its
+    They are sent from a thread of their own, which takes a connection of its
     own too.
     """
 
     def observe(options: CallbackOptions) -> Iterable[Observation]:
-        with closing(storage.connect_read_only()) as conn:
-            [number] = conn.execute(query).fetchone()
-        return [Observation(number)]
+        with db.connection() as conn:
+            return [Observation(conn.execute(query).fetchone()["number"])]
 
     return observe
 
 
 @contextmanager
-def open_metrics() -> Iterator[Metrics]:
+def open_metrics(db: Database) -> Iterator[Metrics]:
     """Give what counts, and send the numbers every EXPORT_EVERY_SECONDS.
 
     They are sent in the background, so nobody waits for them. As with the
@@ -125,7 +133,7 @@ def open_metrics() -> Iterator[Metrics]:
     libraries Helpdeskly uses would add numbers of their own.
     """
     if not os.environ.get(METRICS_ENDPOINT_VARIABLE):
-        yield Metrics(NoOpMeter("helpdeskly"))
+        yield Metrics(NoOpMeter("helpdeskly"), db)
         return
     reader = PeriodicExportingMetricReader(
         OTLPMetricExporter(timeout=EXPORT_TIMEOUT_SECONDS),
@@ -133,7 +141,7 @@ def open_metrics() -> Iterator[Metrics]:
     )
     provider = MeterProvider([reader], resource=HELPDESKLY)
     try:
-        metrics = Metrics(provider.get_meter("helpdeskly"))
+        metrics = Metrics(provider.get_meter("helpdeskly"), db)
         # The zeros leave now, before a reply can fail and turn one into a 1.
         provider.force_flush()
         yield metrics

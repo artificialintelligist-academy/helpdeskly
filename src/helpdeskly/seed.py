@@ -1,10 +1,10 @@
 """The orders of the test shop, Tostadero Norte."""
 
-import sqlite3
 from datetime import date
 
 from helpdeskly import storage
 from helpdeskly.orders import Order, OrderLine, OrderStatus, Shipment
+from helpdeskly.storage import Database
 
 LUCIA_ADDRESS = "Calle de Alcalá 120, 28009 Madrid"
 MARCO_ADDRESS = "Carrer de Mallorca 250, 08008 Barcelona"
@@ -65,9 +65,9 @@ TEST_ORDERS = (
 )
 
 
-def add_test_orders(conn: sqlite3.Connection) -> int:
+def add_test_orders(db: Database) -> int:
     """Add the test orders to an empty database and say how many were added."""
-    if storage.count_orders(conn):
+    if storage.count_orders(db):
         return 0
-    storage.add_orders(conn, TEST_ORDERS)
+    storage.add_orders(db, TEST_ORDERS)
     return len(TEST_ORDERS)

@@ -17,6 +17,7 @@ from fakes import claude_response
 from helpdeskly.agent import AGENT_ENVIRONMENT
 from helpdeskly.cli import main
 from helpdeskly.mcp_server import SERVED_TOOLS
+from helpdeskly.storage import READER_VARIABLE, reader_url
 
 REPOSITORY = Path(__file__).parent.parent
 PLUGIN = REPOSITORY / "plugins" / "helpdeskly"
@@ -36,6 +37,8 @@ def test_claude_code_accepts_the_manifests(fake_api, path):
 
 
 def test_the_skill_uses_every_lookup_without_asking(fake_api, tmp_path):
+    # Helpdeskly's own agent never gets the address of the database.
+    database = {READER_VARIABLE: reader_url()}
     main(["seed"])
     claude_plugin("marketplace", "add", str(REPOSITORY))
     claude_plugin(
@@ -58,7 +61,7 @@ def test_the_skill_uses_every_lookup_without_asking(fake_api, tmp_path):
         cwd=tmp_path,
         setting_sources=["user"],
         permission_mode="default",
-        env={**AGENT_ENVIRONMENT, "ENABLE_TOOL_SEARCH": "false"},
+        env={**AGENT_ENVIRONMENT, **database, "ENABLE_TOOL_SEARCH": "false"},
     )
 
     async def draft():
