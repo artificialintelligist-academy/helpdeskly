@@ -65,6 +65,7 @@ from helpdeskly.ticket_writer import (
     write_ticket,
 )
 from helpdeskly.tools import AddressChange
+from helpdeskly.unanswered import count_waiting
 from helpdeskly.web import create_app
 
 logger = logging.getLogger("helpdeskly")
@@ -384,6 +385,10 @@ def web(
     """Serve the chat page until someone stops it with Ctrl+C."""
     if not keys_are_set(*AGENT_KEYS):
         return 1
+    # The page opens the database on its own. This says first, and clearly, if
+    # there is none or its tables are missing or old.
+    with storage.open_database() as db:
+        count_waiting(db)
     uvicorn.run(
         create_app(client or make_client(), payments_of(stripe_client)),
         host=host,
@@ -596,9 +601,10 @@ def main(
             "docker compose up --detach --wait database",
             file=sys.stderr,
         )
-    except psycopg.errors.UndefinedTable:
+    except (psycopg.errors.UndefinedTable, psycopg.errors.UndefinedColumn):
         print(
-            "The database has no tables yet. Run: helpdeskly migrate", file=sys.stderr
+            "The tables of the database are missing or old. Run: helpdeskly migrate",
+            file=sys.stderr,
         )
     return 1
 

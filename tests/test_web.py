@@ -874,6 +874,64 @@ def test_a_copy_stops_writing_when_another_one_took_its_message(
     assert answered(browser) == [(QUESTION, ANSWER)]
 
 
+def test_a_copy_that_starts_waits_to_know_who_has_fallen(
+    short_hold, fake_api, shop, browser
+):
+    fake_api.hold_from = 1
+    fake_api.reply(reply("Never read."))
+    send(browser)
+    wait_for_requests(fake_api, 1)
+    shop.stop()
+    # As when the database comes back, and another copy could not renew it.
+    with storage.open_database() as db, db.connection() as conn:
+        conn.execute("UPDATE unanswered_messages SET held_until = now()")
+    fake_api.hold_from = None
+    fake_api.ready.set()
+    fake_api.responses.clear()
+    fake_api.reply(reply(ANSWER))
+
+    shop.start()
+    time.sleep(1)
+
+    assert len(fake_api.requests) == 1
+    assert answered(browser) == [(QUESTION, ANSWER)]
+
+
+def test_a_customer_leaves_the_line_when_another_copy_takes_the_message(
+    one_place, fake_api, customers
+):
+    fake_api.ready.clear()
+    fake_api.reply(reply(ANSWER))
+    first, second, _ = customers
+    send(first)
+    wait_for_requests(fake_api, 1)
+    send(second)
+    events = follow(second)
+    assert next(events) == ("waiting", {"ahead": 0})
+
+    # What the database looks like when another copy took it.
+    with storage.open_database() as db, db.connection() as conn:
+        conn.execute(
+            "UPDATE unanswered_messages SET attempts = attempts + 1, "
+            "held_until = now() + interval '1 minute' WHERE held_until IS NULL"
+        )
+
+    assert next(events) == ("start", {})
+
+
+def test_a_reply_that_is_stopped_halfway_is_counted_at_its_cost(
+    short_hold, fake_api, shop, browser
+):
+    fake_api.hold_from = 2
+    fake_api.reply(tool_call(find_order_call("toolu_01A", 1042)), reply("Never read."))
+    send(browser)
+    wait_for_requests(fake_api, 2)
+
+    shop.stop()
+
+    assert [row[0] for row in measures()] == [640]
+
+
 def test_a_copy_that_takes_its_own_message_again_answers_it_once(
     short_hold, fake_api, browser, monkeypatch
 ):
@@ -922,6 +980,62 @@ def test_a_reply_that_ends_while_the_database_is_away_is_not_written_again(
 
     assert answered(browser) == [(QUESTION, ANSWER)]
     assert len(fake_api.requests) == 1
+
+
+def test_the_line_needs_no_more_threads_once_the_page_starts(monkeypatch, fake_api):
+    monkeypatch.setattr("helpdeskly.web.KEEP_EVERY_SECONDS", 0.05)
+    kept, taken = threading.Event(), []
+
+    def take(*args):
+        # It ends only if the messages are kept meanwhile, in the other thread.
+        taken.append(kept.wait(timeout=5))
+
+    def keep(db, messages):
+        kept.set()
+        return []
+
+    def no_more_threads(thread):
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(web, "take_message", take)
+    monkeypatch.setattr(web, "keep", keep)
+
+    async def run(chats):
+        with monkeypatch.context() as patch:
+            patch.setattr(threading.Thread, "start", no_more_threads)
+            chats.start()
+            await asyncio.sleep(0.5)
+            await chats.close()
+
+    with (
+        storage.open_database() as db,
+        open_tracer() as tracer,
+        open_metrics(db) as metrics,
+    ):
+        asyncio.run(run(web.Chats(db, payments(FakeStripe()), tracer, metrics)))
+
+    assert taken[0]
+
+
+def test_the_messages_are_kept_soon_after_a_try_that_failed(
+    fake_api, browser, monkeypatch
+):
+    tries = []
+
+    def keep(db, messages):
+        tries.append(time.monotonic())
+        if len(tries) == 1:
+            raise psycopg.OperationalError("connection refused")
+        return list(messages)
+
+    monkeypatch.setattr(web, "keep", keep)
+    deadline = time.monotonic() + 20
+    while len(tries) < 2:
+        assert time.monotonic() < deadline, "The messages were not kept again"
+        time.sleep(0.02)
+
+    # Each try can take 5 seconds to fail, and both fit in the 15 of the message.
+    assert tries[1] - tries[0] < 2
 
 
 def test_the_messages_are_kept_when_every_other_thread_is_busy(monkeypatch, fake_api):

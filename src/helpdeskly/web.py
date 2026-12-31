@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import logging
 import secrets
+import threading
 import time
 import uuid
 from collections.abc import (
@@ -116,6 +117,8 @@ TRY_AGAIN_SECONDS = 5
 LOOK_EVERY_SECONDS = 1
 # Well before the time of a message is up, so one try can fail.
 KEEP_EVERY_SECONDS = HOLD_SECONDS / 3
+# A try can take TIMEOUT_SECONDS to fail, so the next one comes soon.
+KEEP_AGAIN_SECONDS = 1
 # When the page stops, the replies being written have this long to end. The other
 # messages are for another copy, or for the next start.
 FINISH_SECONDS = 10
@@ -287,7 +290,13 @@ class Chats:
         # Stripe can keep the usual threads busy for long, and meanwhile the
         # messages have to be kept.
         self._line = ThreadPoolExecutor(2, thread_name_prefix="line")
-        self._trust_silence_from = 0.0
+        # Both threads start now. If one could not start later, a message could be
+        # taken with nobody to answer it.
+        both = threading.Barrier(2, timeout=TRY_AGAIN_SECONDS)
+        for _ in range(2):
+            self._line.submit(both.wait)
+        # A copy that starts does not know if the database has just come back.
+        self._database_was_away()
 
     async def _in_line[**P, T](
         self, work: Callable[P, T], *args: P.args, **kwargs: P.kwargs
@@ -358,6 +367,10 @@ class Chats:
             if place.waiting and place.ahead != told:
                 yield ServerSentEvent(event="waiting", data={"ahead": place.ahead})
                 told = place.ahead
+            elif not place.waiting and told is not None:
+                # Another copy writes it now, so the customer is not in the line.
+                yield ServerSentEvent(event="start", data={})
+                told = None
             await wait_for(change, LOOK_EVERY_SECONDS)
 
     def turn_away(self) -> None:
@@ -427,15 +440,18 @@ class Chats:
         A message is lost when it could not be renewed in time and somebody took
         it again, who writes the reply now.
         """
+        pause = KEEP_EVERY_SECONDS
         while True:
-            await asyncio.sleep(KEEP_EVERY_SECONDS)
+            await asyncio.sleep(pause)
             writing = dict(self._writing)
             try:
                 kept = await self._in_line(keep, self._db, writing)
             except Exception as error:
                 logger.error("The messages were not kept. %s", error)
                 self._database_was_away()
+                pause = KEEP_AGAIN_SECONDS
                 continue
+            pause = KEEP_EVERY_SECONDS
             for message, task in writing.items():
                 if message not in kept:
                     task.cancel()
@@ -447,7 +463,8 @@ class Chats:
 
         The trace has the ids of the conversation and of the message, to find
         it, and nothing of what the customer wrote. A message that goes back
-        to the line is not counted yet, but what it has cost so far is.
+        to the line, or that another copy took, is not counted here, but what
+        it has cost so far is, also when this reply is stopped halfway.
         """
         now = time.time_ns()
         sent = now - round(message.waited * 1e9)
@@ -460,15 +477,17 @@ class Chats:
             },
         ) as span:
             self._tracer.start_span("wait in line", start_time=sent).end(now)
+            answered = None
             with metered() as bill:
                 try:
                     answered = await self._answer(message, running)
                 except Exception:
                     logger.exception("The end of a reply was not saved")
                     answered = False
+                finally:
+                    self._measure(message, running.stopwatch, bill, answered)
             if answered is not None:
                 self._metrics.reply_ended(answered=answered)
-            self._measure(message, running.stopwatch, bill, bool(answered))
             if not answered:
                 span.set_status(StatusCode.ERROR)
 
@@ -477,7 +496,7 @@ class Chats:
         message: UnansweredMessage,
         stopwatch: Stopwatch,
         bill: Bill,
-        answered: bool,
+        answered: bool | None,
     ) -> None:
         """Keep what a reply cost and how long it took, also when it failed.
 
@@ -488,7 +507,9 @@ class Chats:
         if answered and stopwatch.to_first_text is not None:
             self._metrics.first_text_after(stopwatch.to_first_text)
         try:
-            save_measures(self._db, message.id, bill.total(), stopwatch)
+            save_measures(
+                self._db, message.id, bill.total(), stopwatch, answered is not None
+            )
         except psycopg.Error:
             logger.exception("What a reply cost was not saved")
 
