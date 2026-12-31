@@ -13,7 +13,11 @@ from helpdeskly.unanswered import take_message
 
 
 def test_several_copies_run_the_migrations_one_at_a_time(monkeypatch):
-    command = [sys.executable, "-c", "from helpdeskly.migrate import migrate; migrate()"]
+    command = [
+        sys.executable,
+        "-c",
+        "from helpdeskly.migrate import migrate; migrate()",
+    ]
     with empty_database() as url:
         monkeypatch.setenv("HELPDESKLY_DATABASE_URL", url)
         with psycopg.connect(url) as conn, psycopg.connect(url) as other:
