@@ -1,13 +1,14 @@
 """Where the conversations with customers are kept, so they can go on another day."""
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from claude_agent_sdk import SessionKey, SessionStore, SessionStoreEntry
 from psycopg.types.json import Json
 
-from helpdeskly.storage import Database, Lock, one_at_a_time
+from helpdeskly.storage import Connection, Database, Lock, one_at_a_time
 
 # Conversations hold the customers' personal data, so they are kept no longer
 # than a customer may take to come back about the same question.
@@ -35,11 +36,21 @@ class ConversationStore(SessionStore):
 
     It works in threads of its own. When the database is away, the SDK tries
     several times to save each piece, and the chat page must not stop for it.
+
+    With may_save, each piece is saved only while it says yes, in the same
+    transaction. A copy of the page whose message was taken by another one
+    must not add its half of a reply to the conversation.
     """
 
-    def __init__(self, db: Database, project: str | None = PROJECT) -> None:
+    def __init__(
+        self,
+        db: Database,
+        project: str | None = PROJECT,
+        may_save: Callable[[Connection], bool] = lambda conn: True,
+    ) -> None:
         self._db = db
         self._project = project
+        self._may_save = may_save
 
     async def append(self, key: SessionKey, entries: list[SessionStoreEntry]) -> None:
         await asyncio.to_thread(self._append, key, entries)
@@ -49,6 +60,8 @@ class ConversationStore(SessionStore):
 
     def _append(self, key: SessionKey, entries: list[SessionStoreEntry]) -> None:
         with self._db.connection() as conn, conn.cursor() as cursor:
+            if not self._may_save(conn):
+                return
             cursor.executemany(
                 "INSERT INTO conversation_entries "
                 "(project_key, session_id, subpath, uuid, entry) "
@@ -160,6 +173,23 @@ def web_conversation(db: Database, conversation_id: str) -> list[dict[str, Any]]
             (conversation_id,),
         ).fetchall()
     return rows
+
+
+def page_of(db: Database, conversation_id: str) -> tuple[list[dict[str, Any]], bool]:
+    """What the chat page shows, and whether a message still waits for its reply.
+
+    Both are read at once. If the reply were saved between two reads, the page
+    would tell the customer that there is none.
+    """
+    with db.connection() as conn:
+        rows = conn.execute(
+            "SELECT question, reply, message_id IS NOT NULL AS waits "
+            "FROM web_messages LEFT JOIN unanswered_messages ON message_id = id "
+            "WHERE web_messages.session_id = %s ORDER BY id",
+            (conversation_id,),
+        ).fetchall()
+    # A list, so that every row loses its mark and not only the first ones.
+    return rows, any([row.pop("waits") for row in rows])
 
 
 def messages_in_last_hour(db: Database, conversation_id: str) -> int:

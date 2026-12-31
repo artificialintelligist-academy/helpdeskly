@@ -121,12 +121,12 @@ def count_waiting(db: Database) -> int:
         ).fetchone()["waiting"]
 
 
-def take_message(db: Database) -> UnansweredMessage | None:
+def take_message(db: Database, fallen_too: bool = True) -> UnansweredMessage | None:
     """Take the oldest message that nobody is answering, for HOLD_SECONDS.
 
     SKIP LOCKED makes each copy pass over the message that another one is
-    taking at that instant, so no two get the same and nobody waits. A
-    message whose copy fell is free too, once its time is up.
+    taking at that instant, so no two get the same and nobody waits. With
+    fallen_too, a message whose time is up is free too, because its copy fell.
 
     Each attempt answers the whole message from the start. What an earlier
     one left in the conversation is deleted, or Claude would read the
@@ -139,12 +139,12 @@ def take_message(db: Database) -> UnansweredMessage | None:
             "held_until = now() + make_interval(secs => %s) "
             "FROM web_messages WHERE id = message_id AND message_id = ("
             "SELECT message_id FROM unanswered_messages "
-            "WHERE held_until IS NULL OR held_until < now() "
+            "WHERE held_until IS NULL OR (held_until < now() AND %s) "
             "ORDER BY message_id LIMIT 1 FOR UPDATE SKIP LOCKED) "
             "RETURNING message_id, web_messages.session_id, question, attempts, "
             "last_entry_id, "
             "EXTRACT(EPOCH FROM now() - stored_at)::double precision AS waited",
-            (HOLD_SECONDS,),
+            (HOLD_SECONDS, fallen_too),
         ).fetchone()
         if taken is None:
             return None
@@ -172,20 +172,31 @@ def keep(
 ) -> list[UnansweredMessage]:
     """Have the messages for HOLD_SECONDS more, and return the ones we still have.
 
-    The others were taken again, because nobody had renewed them in time.
+    The others were taken again, because nobody had renewed them in time, or
+    they are over or back in the line.
     """
     held = list(messages)
     with db.connection() as conn:
         rows = conn.execute(
             "UPDATE unanswered_messages "
             "SET held_until = now() + make_interval(secs => %s) "
-            "WHERE (message_id, attempts) IN "
+            "WHERE held_until IS NOT NULL AND (message_id, attempts) IN "
             "(SELECT * FROM unnest(%s::bigint[], %s::integer[])) "
             "RETURNING message_id, attempts",
             (HOLD_SECONDS, [m.id for m in held], [m.attempt for m in held]),
         ).fetchall()
     kept = {(row["message_id"], row["attempts"]) for row in rows}
     return [message for message in held if (message.id, message.attempt) in kept]
+
+
+def still_ours(message: UnansweredMessage, conn: Connection) -> bool:
+    """Tell whether this copy has the message, and keep it so until conn is done."""
+    row = conn.execute(
+        "SELECT 1 FROM unanswered_messages WHERE message_id = %s AND attempts = %s "
+        "FOR SHARE",
+        (message.id, message.attempt),
+    ).fetchone()
+    return row is not None
 
 
 def let_go(db: Database, message: UnansweredMessage) -> None:
@@ -198,22 +209,27 @@ def let_go(db: Database, message: UnansweredMessage) -> None:
         )
 
 
-def save_reply(db: Database, message: UnansweredMessage, reply: str) -> None:
-    """Save the reply to the message, which waits no more.
+def save_reply(db: Database, message: UnansweredMessage, reply: str) -> bool:
+    """Save the reply to the message, which waits no more, and tell if it was ours.
 
     If another copy took the message, that one saves its own reply.
     """
     with db.connection() as conn:
-        if _leave_the_line(conn, message):
+        ours = _leave_the_line(conn, message)
+        if ours:
             conn.execute(
                 "UPDATE web_messages SET reply = %s WHERE id = %s", (reply, message.id)
             )
+    return ours
 
 
-def give_up(db: Database, message: UnansweredMessage) -> None:
-    """Leave the message without a reply. The page asks the customer to send it again."""
+def give_up(db: Database, message: UnansweredMessage) -> bool:
+    """Leave the message without a reply, and tell if it was ours.
+
+    The page asks the customer to send it again.
+    """
     with db.connection() as conn:
-        _leave_the_line(conn, message)
+        return _leave_the_line(conn, message)
 
 
 def _leave_the_line(conn: Connection, message: UnansweredMessage) -> bool:

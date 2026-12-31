@@ -13,7 +13,8 @@ from collections.abc import (
     Callable,
     Iterator,
 )
-from contextlib import asynccontextmanager, contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import asdict, dataclass
 from functools import partial
 from pathlib import Path
@@ -55,6 +56,7 @@ from helpdeskly.conversations import (
     conversation_exists,
     forget_old_conversations,
     messages_in_last_hour,
+    page_of,
     web_conversation,
 )
 from helpdeskly.measures import Stopwatch, save_measures
@@ -82,6 +84,7 @@ from helpdeskly.unanswered import (
     let_go,
     place_of,
     save_reply,
+    still_ours,
     take_message,
     unanswered_message,
 )
@@ -281,10 +284,33 @@ class Chats:
         self._places = asyncio.Semaphore(MAX_REPLIES)
         self._change = asyncio.Event()
         self._asking = asyncio.Lock()
+        # Stripe can keep the usual threads busy for long, and meanwhile the
+        # messages have to be kept.
+        self._line = ThreadPoolExecutor(2, thread_name_prefix="line")
+        self._trust_silence_from = 0.0
+
+    async def _in_line[**P, T](
+        self, work: Callable[P, T], *args: P.args, **kwargs: P.kwargs
+    ) -> T:
+        """Do something with the line of messages, in the threads that it has."""
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._line, partial(work, *args, **kwargs))
+
+    def _database_was_away(self) -> None:
+        """Give every copy the time to say that it is there.
+
+        While the database was away, nobody could renew their messages, so the
+        ones whose time is up may still have somebody who writes the reply.
+        """
+        self._trust_silence_from = time.monotonic() + HOLD_SECONDS
 
     def messages(self, conversation_id: str) -> list[dict[str, Any]]:
         """Each message of the customer with its reply, None when there is none."""
         return web_conversation(self._db, conversation_id)
+
+    def page(self, conversation_id: str) -> tuple[list[dict[str, Any]], bool]:
+        """The same messages, and whether Claude is answering the last one now."""
+        return page_of(self._db, conversation_id)
 
     def unanswered(self, conversation_id: str) -> int | None:
         """The id of the message that waits for a reply, if there is one."""
@@ -347,16 +373,17 @@ class Chats:
             self.turn_away()
             raise
 
-    async def take_messages(self) -> None:
+    async def _take_messages(self) -> None:
         """Answer the messages of the line, as many at once as there are places."""
         while True:
             await self._places.acquire()
             change = self._change
             message = None
             try:
-                message = await asyncio.to_thread(take_message, self._db)
+                message = await self._take_message()
             except Exception as error:
                 logger.error("The line of messages cannot be read. %s", error)
+                self._database_was_away()
                 await asyncio.sleep(TRY_AGAIN_SECONDS)
             if message is None:
                 self._places.release()
@@ -367,6 +394,19 @@ class Chats:
             self._writing[message] = task
             task.add_done_callback(partial(self._leave_place, message, running))
             self._tell_the_change()
+
+    async def _take_message(self) -> UnansweredMessage | None:
+        """Take a message, and put it back if the page stops at that moment."""
+        fallen_too = time.monotonic() >= self._trust_silence_from
+        taking = asyncio.create_task(self._in_line(take_message, self._db, fallen_too))
+        try:
+            return await asyncio.shield(taking)
+        except asyncio.CancelledError:
+            # A thread cannot be stopped, so it may still take one.
+            with suppress(Exception):
+                if (message := await taking) is not None:
+                    let_go(self._db, message)
+            raise
 
     def _leave_place(
         self,
@@ -381,7 +421,7 @@ class Chats:
         running.end()
         self._places.release()
 
-    async def keep_messages(self) -> None:
+    async def _keep_messages(self) -> None:
         """Keep the messages being answered, and stop the replies of the lost ones.
 
         A message is lost when it could not be renewed in time and somebody took
@@ -391,9 +431,10 @@ class Chats:
             await asyncio.sleep(KEEP_EVERY_SECONDS)
             writing = dict(self._writing)
             try:
-                kept = await asyncio.to_thread(keep, self._db, writing)
+                kept = await self._in_line(keep, self._db, writing)
             except Exception as error:
                 logger.error("The messages were not kept. %s", error)
+                self._database_was_away()
                 continue
             for message, task in writing.items():
                 if message not in kept:
@@ -460,7 +501,8 @@ class Chats:
         only sees that there is no reply. The message waits no more either:
         the API was already tried several times. But when something stops
         Claude Code, or the database is away, the message goes back to the
-        line, to be answered again from the start, and this returns None.
+        line, to be answered again from the start, and this returns None. So
+        it does when another copy took the message, and answers it.
         """
         try:
             if message.is_over:
@@ -468,8 +510,7 @@ class Chats:
             else:
                 reply = await self._ask(message, running)
                 if reply is not None:
-                    await self._save(save_reply, message, reply)
-                    return True
+                    return await self._save(save_reply, message, reply) or None
         except (AgentStopped, ClaudeSDKError) as error:
             logger.error(explain_agent_error(error))
             await self._save(let_go, message)
@@ -482,10 +523,9 @@ class Chats:
                 await self._save(let_go, message)
                 return None
             logger.exception("The page could not answer a customer")
-        await self._save(give_up, message)
-        return False
+        return False if await self._save(give_up, message) else None
 
-    async def _save(self, save: Callable[..., None], *end: Any) -> None:
+    async def _save[T](self, save: Callable[..., T], *end: Any) -> T:
         """Save how a reply ended, and try again while the database is away.
 
         Without it, a reply that is ready would be lost, and another one
@@ -519,7 +559,7 @@ class Chats:
             self._db,
             self._payments,
             confirm=running.confirm,
-            store=ConversationStore(self._db),
+            store=ConversationStore(self._db, may_save=partial(still_ours, message)),
             resume=message.conversation_id if kept else None,
             new_id=None if kept else message.conversation_id,
             max_retries=API_RETRIES,
@@ -531,8 +571,15 @@ class Chats:
         logger.error(explain_unfinished_reply(answer))
         return None
 
+    def start(self) -> None:
+        """Begin to answer the messages of the line."""
+        self._taking = asyncio.create_task(self._take_messages())
+        self._keeping = asyncio.create_task(self._keep_messages())
+
     async def close(self) -> None:
-        """Let the replies being written end, and leave the other messages in the line."""
+        """Let the replies being written end, and leave the other messages for later."""
+        self._taking.cancel()
+        await asyncio.gather(self._taking, return_exceptions=True)
         writing = dict(self._writing)
         if writing:
             await asyncio.wait(writing.values(), timeout=FINISH_SECONDS)
@@ -542,6 +589,8 @@ class Chats:
         await asyncio.gather(*cut.values(), return_exceptions=True)
         for message in cut:
             let_go(self._db, message)
+        self._keeping.cancel()
+        self._line.shutdown(wait=False)
 
 
 async def wait_for(change: asyncio.Event, seconds: float) -> None:
@@ -633,10 +682,8 @@ async def read_conversation(
     """What the customer and Claude said, and whether Claude is answering now."""
     if conversation_id is None:
         return {"messages": [], "answering": False}
-    return {
-        "messages": chats.messages(conversation_id),
-        "answering": chats.unanswered(conversation_id) is not None,
-    }
+    messages, answering = chats.page(conversation_id)
+    return {"messages": messages, "answering": answering}
 
 
 @api.delete("/conversation", status_code=status.HTTP_204_NO_CONTENT)
@@ -827,7 +874,10 @@ async def keep_tidy(
         try:
             with only_one(Lock.TIDY) as free:
                 if free:
-                    await file_tickets(db, client, metrics)
+                    try:
+                        await file_tickets(db, client, metrics)
+                    except Exception:
+                        logger.exception("The tickets were not filed")
                     forget_old_conversations(db)
         except Exception:
             logger.exception("The page was not tidied")
@@ -872,16 +922,13 @@ def create_app(client: anthropic.Anthropic, payments: Payments) -> FastAPI:
             open_metrics(db) as metrics,
         ):
             app.state.chats = chats = Chats(db, payments, tracer, metrics)
-            taking = asyncio.create_task(chats.take_messages())
-            keeping = asyncio.create_task(chats.keep_messages())
+            chats.start()
             tidying = asyncio.create_task(keep_tidy(db, client, metrics))
             try:
                 yield
             finally:
-                taking.cancel()
                 tidying.cancel()
                 await chats.close()
-                keeping.cancel()
 
     # The page is for customers, so it does not publish a description of its API.
     app = FastAPI(lifespan=lifespan, openapi_url=None)

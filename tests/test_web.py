@@ -8,6 +8,7 @@ import socket
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 
 import httpx2
@@ -421,6 +422,25 @@ def test_old_conversations_are_forgotten_while_the_page_runs(
         time.sleep(0.02)
 
 
+def test_old_conversations_are_forgotten_when_the_tickets_fail(
+    busy_shop, fake_api, browser, monkeypatch
+):
+    async def broken(*args):
+        raise RuntimeError("no tickets today")
+
+    monkeypatch.setattr(web, "file_tickets", broken)
+    fake_api.reply(reply(ANSWER))
+    chat(browser, QUESTION)
+    with storage.open_database() as db, db.connection() as conn:
+        for table in ("conversation_entries", "web_messages"):
+            conn.execute(f"UPDATE {table} SET stored_at = now() - interval '31 days'")
+
+    deadline = time.monotonic() + 10
+    while conversation(browser)["messages"]:
+        assert time.monotonic() < deadline, "The conversation is still there"
+        time.sleep(0.02)
+
+
 def written_ticket(ticket=TICKET):
     return reply(json.dumps(ticket))
 
@@ -601,7 +621,7 @@ def test_no_message_waits_for_ever_when_the_database_is_away_for_a_moment(
     def save_when_it_is_back(*args):
         if away:
             raise away.pop()
-        saved(*args)
+        return saved(*args)
 
     monkeypatch.setattr(web, "TRY_AGAIN_SECONDS", 0.01)
     monkeypatch.setattr(web, save, save_when_it_is_back)
@@ -671,7 +691,7 @@ def test_the_page_goes_on_while_the_messages_wait_for_the_database(
     def save_when_it_is_back(*args):
         if away:
             raise away.pop()
-        save(*args)
+        return save(*args)
 
     def slow_answer(db):
         asking.append(1)
@@ -756,6 +776,7 @@ def through(server, browser):
 def short_hold(monkeypatch):
     """Make a message free soon when nobody renews it. It goes before browser."""
     monkeypatch.setattr("helpdeskly.unanswered.HOLD_SECONDS", 2)
+    monkeypatch.setattr("helpdeskly.web.HOLD_SECONDS", 2)
     monkeypatch.setattr("helpdeskly.web.KEEP_EVERY_SECONDS", 0.2)
 
 
@@ -856,10 +877,8 @@ def test_a_copy_stops_writing_when_another_one_took_its_message(
 def test_a_copy_that_takes_its_own_message_again_answers_it_once(
     short_hold, fake_api, browser, monkeypatch
 ):
-    def away(*args):
-        raise psycopg.OperationalError("connection refused")
-
-    monkeypatch.setattr("helpdeskly.web.keep", away)
+    # The message is not renewed, and nobody notices.
+    monkeypatch.setattr("helpdeskly.web.keep", lambda db, messages: list(messages))
     fake_api.hold_from = 1
     fake_api.reply(reply("Never saved."), reply(ANSWER), reply(ORDER_ANSWER))
     send(browser)
@@ -869,6 +888,130 @@ def test_a_copy_that_takes_its_own_message_again_answers_it_once(
 
     assert answered(browser) == [(QUESTION, ANSWER)]
     assert chat(browser, FOLLOW_UP)[-1] == (FOLLOW_UP, ORDER_ANSWER)
+
+
+def test_a_reply_that_ends_while_the_database_is_away_is_not_written_again(
+    short_hold, fake_api, browser, monkeypatch
+):
+    # The line is the first that sees the database again.
+    line_is_back, back = threading.Event(), threading.Event()
+
+    def when(back, work):
+        def tried(*args, **kwargs):
+            if not back.is_set():
+                raise psycopg.OperationalError("connection refused")
+            return work(*args, **kwargs)
+
+        return tried
+
+    monkeypatch.setattr(web, "TRY_AGAIN_SECONDS", 0.5)
+    fake_api.ready.clear()
+    fake_api.reply(*[reply(ANSWER)] * 2)
+    send(browser)
+    wait_for_requests(fake_api, 1)
+    monkeypatch.setattr(web, "database_answers", lambda db: back.is_set())
+    monkeypatch.setattr(web, "take_message", when(line_is_back, web.take_message))
+    for step in ("keep", "save_reply"):
+        monkeypatch.setattr(web, step, when(back, getattr(web, step)))
+    fake_api.ready.set()
+    # Longer than the time of the message.
+    time.sleep(3)
+    line_is_back.set()
+    time.sleep(1.5)
+    back.set()
+
+    assert answered(browser) == [(QUESTION, ANSWER)]
+    assert len(fake_api.requests) == 1
+
+
+def test_the_messages_are_kept_when_every_other_thread_is_busy(monkeypatch, fake_api):
+    monkeypatch.setattr("helpdeskly.web.KEEP_EVERY_SECONDS", 0.05)
+    done = threading.Event()
+
+    async def keep_while_busy(chats, kept):
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(1))
+        busy = loop.run_in_executor(None, done.wait, 10)
+        chats.start()
+        try:
+            async with asyncio.timeout(5):
+                await kept.wait()
+        finally:
+            done.set()
+            await busy
+            await chats.close()
+
+    async def run():
+        kept, loop = asyncio.Event(), asyncio.get_running_loop()
+
+        def keep(db, messages):
+            loop.call_soon_threadsafe(kept.set)
+            return []
+
+        monkeypatch.setattr(web, "keep", keep)
+        with (
+            storage.open_database() as db,
+            open_tracer() as tracer,
+            open_metrics(db) as metrics,
+        ):
+            chats = web.Chats(db, payments(FakeStripe()), tracer, metrics)
+            await keep_while_busy(chats, kept)
+
+    asyncio.run(run())
+
+
+def test_a_message_taken_while_the_page_stops_goes_back_to_the_line(
+    fake_api, shop, browser, monkeypatch
+):
+    taking, take = threading.Event(), web.take_message
+
+    def slow_take(*args):
+        if (message := take(*args)) is not None:
+            taking.set()
+            time.sleep(1)
+        return message
+
+    monkeypatch.setattr(web, "take_message", slow_take)
+    time.sleep(1.2)
+    send(browser)
+    assert taking.wait(timeout=10)
+    shop.stop()
+
+    with storage.open_database() as db:
+        assert count_waiting(db) == 1
+    assert fake_api.requests == []
+
+
+def test_a_reply_saved_while_the_page_is_read_is_not_taken_for_a_failure(
+    fake_api, browser, monkeypatch
+):
+    fake_api.ready.clear()
+    fake_api.reply(reply(ANSWER))
+    send(browser)
+    read = web.page_of
+
+    def read_and_then_answer(*args):
+        page = read(*args)
+        with storage.open_database() as db, db.connection() as conn:
+            conn.execute("DELETE FROM unanswered_messages")
+        return page
+
+    monkeypatch.setattr(web, "page_of", read_and_then_answer)
+
+    assert conversation(browser)["answering"]
+
+
+def test_a_reply_that_another_copy_saves_is_counted_only_there(
+    fake_api, numbers, shop, browser, monkeypatch
+):
+    monkeypatch.setattr(web, "save_reply", lambda *args: False)
+    fake_api.reply(reply(ANSWER))
+    send(browser)
+    wait_for_requests(fake_api, 1)
+    shop.stop()
+
+    assert numbers.metrics["helpdeskly.replies", "answered"] == 0
+    assert numbers.metrics["helpdeskly.replies", "failed"] == 0
 
 
 def stop_claude_code(stop):
@@ -977,10 +1120,12 @@ def test_the_page_answers_when_the_server_can_start_no_more_threads(
     def no_more_threads(thread):
         raise RuntimeError("can't start new thread")
 
-    monkeypatch.setattr(threading.Thread, "start", no_more_threads)
+    # The server needs threads again to stop.
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", no_more_threads)
 
-    assert conversation(browser) == {"messages": [], "answering": False}
-    assert browser.get("/api/reply").status_code == 404
+        assert conversation(browser) == {"messages": [], "answering": False}
+        assert browser.get("/api/reply").status_code == 404
 
 
 def test_a_customer_is_turned_away_when_the_line_is_full_and_counted(

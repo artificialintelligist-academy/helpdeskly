@@ -66,9 +66,13 @@ def test_a_message_that_waits_is_still_there_after_the_migrations(monkeypatch):
             conn.execute(
                 "INSERT INTO web_messages (session_id, question) VALUES ('one', 'Hi')"
             )
-            conn.execute("INSERT INTO unanswered_messages VALUES (1, 0)")
+            conn.execute(
+                "INSERT INTO web_messages (session_id, question) VALUES ('one', 'Hey')"
+            )
+            conn.execute("INSERT INTO unanswered_messages VALUES (1, 0), (2, 0)")
 
         migrate(url)
 
         with storage.open_database(url) as db:
-            assert take_message(db).conversation_id == "one"
+            assert take_message(db).question == "Hey"
+            assert take_message(db) is None

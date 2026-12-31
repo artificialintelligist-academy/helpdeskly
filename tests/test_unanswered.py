@@ -1,12 +1,13 @@
 """The line of messages that all the copies of the page share."""
 
+import asyncio
 from functools import partial
 
 import pytest
 from fakes import ANSWER, ORDER_ANSWER, QUESTION, all_at_once
 
 from helpdeskly import storage
-from helpdeskly.conversations import web_conversation
+from helpdeskly.conversations import ConversationStore, web_conversation
 from helpdeskly.unanswered import (
     StillAnswering,
     add_message,
@@ -14,6 +15,7 @@ from helpdeskly.unanswered import (
     keep,
     let_go,
     save_reply,
+    still_ours,
     take_message,
 )
 
@@ -81,10 +83,10 @@ def test_only_the_copy_that_has_the_message_can_end_it(db):
     time_is_up(db)
     taken = take_message(db)
 
-    save_reply(db, lost, ORDER_ANSWER)
+    assert not save_reply(db, lost, ORDER_ANSWER)
     let_go(db, lost)
     assert (count_waiting(db), take_message(db)) == (0, None)
-    save_reply(db, taken, ANSWER)
+    assert save_reply(db, taken, ANSWER)
 
     assert web_conversation(db, "one") == [{"question": QUESTION, "reply": ANSWER}]
     add_message(db, "one", QUESTION)
@@ -98,3 +100,37 @@ def test_a_message_that_goes_back_to_the_line_keeps_its_place(db):
     let_go(db, first)
 
     assert take_message(db).id == first.id
+
+
+def test_a_copy_does_not_keep_a_message_that_it_put_back(db):
+    add_message(db, "one", QUESTION)
+    message = take_message(db)
+    let_go(db, message)
+
+    assert keep(db, [message]) == []
+    assert take_message(db).id == message.id
+
+
+def test_nobody_counts_as_fallen_when_they_could_not_say_that_they_are_there(db):
+    add_message(db, "one", QUESTION)
+    take_message(db)
+    time_is_up(db)
+    add_message(db, "two", QUESTION)
+
+    assert take_message(db, fallen_too=False).conversation_id == "two"
+    assert take_message(db, fallen_too=False) is None
+
+
+def test_a_copy_that_lost_the_message_adds_nothing_to_the_conversation(db):
+    key = {"project_key": "helpdeskly", "session_id": "one"}
+    add_message(db, "one", QUESTION)
+    lost = take_message(db)
+    time_is_up(db)
+    taken = take_message(db)
+
+    for message, uuid in ((lost, "late"), (taken, "good")):
+        store = ConversationStore(db, may_save=partial(still_ours, message))
+        asyncio.run(store.append(key, [{"type": "user", "uuid": uuid}]))
+
+    entries = asyncio.run(ConversationStore(db).load(key))
+    assert [entry["uuid"] for entry in entries] == ["good"]
