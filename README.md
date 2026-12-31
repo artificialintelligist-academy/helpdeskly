@@ -211,19 +211,19 @@ Claude Code keeps transcripts as files in its own folder, which Helpdeskly delet
 
 **A reply does not depend on the page that asked for it.** If the customer closes or reloads it, Claude finishes, and the reply is there when they come back. A conversation gets one reply at a time, so a message sent from another tab meanwhile is refused.
 
-**A reply does not depend on the server staying up either.** A message is saved together with a note that it waits for a reply, in the table `unanswered_messages`, and the note goes away together with the reply. When the server starts, it answers every message that still waits, so a customer whose refund was made just before the server fell also gets to know it. The code is in [`unanswered.py`](src/helpdeskly/unanswered.py):
+**A reply does not depend on the server staying up either.** A message is saved together with a note that it waits for a reply, in the table `unanswered_messages`, and the note goes away together with the reply. So a customer whose refund was made just before the server fell also gets to know it. The code is in [`unanswered.py`](src/helpdeskly/unanswered.py):
 
 - **It answers the whole message again, from the start.** The Agent SDK [saves a conversation](https://code.claude.com/docs/en/agent-sdk/session-storage) at the end of each reply, so a server that falls leaves nothing of the reply, and one that is stopped leaves half of it. Helpdeskly deletes that half, or Claude would read the question twice.
 - **So every tool must be safe to run twice.** The second refund of a payment finds the first one, or the approval request that waits for a person. A handoff replaces the one of the same conversation that nobody has answered. An order that already goes to the new address has nothing to confirm.
 - **It does not go on for ever.** A message gets 3 attempts, because it may be the one that makes the server fall. It gets none once its conversation has ended, an hour after it was written: nobody expects that change by then. The customer is asked to send it again.
-- **Only a stop counts.** Ctrl+C stops Claude Code together with the server, and Claude Code can also fall on its own: both are tried again. When the API fails, it was already tried several times, so the customer is asked to send the message again.
-- **One server at a time serves the page of a database**, because a second one would answer the messages that the first is answering. The server holds [a lock](#what-only-one-at-a-time-can-do) in the database, and a second `helpdeskly web`, on this computer or on another one, says so and ends.
+- **Only a stop counts.** Ctrl+C stops Claude Code together with the server, and Claude Code can also fall on its own: in both cases the message goes back to the line. When the API fails, it was already tried several times, so the customer is asked to send the message again.
+- **A server that is told to stop ends what it is writing**, for up to 10 seconds, so a new version of the page does not cut the replies and pay for them twice. What is left goes back to the line at once.
 
-This is a small case of what is called durable execution. Programs such as [Temporal](https://temporal.io/) or [DBOS](https://docs.dbos.dev/architecture) save every step, so a job goes on from the last one. They are worth it for jobs that take hours, wait for days or are shared among many servers. A reply takes seconds, so doing it again is simpler.
+This is a small case of what is called durable execution. Programs such as [Temporal](https://temporal.io/) or [DBOS](https://docs.dbos.dev/architecture) save every step, so a job goes on from the last one. They are worth it for jobs that take hours, wait for days or have many steps that cost money. A reply takes seconds, so doing it again is simpler.
 
-**Fifteen replies are written at once, and the other customers wait in line.** Each reply runs a Claude Code of its own, which takes about a dozen threads, and more on a computer with more processors. The sandbox puts a limit on them, so before there was a line, 40 customers who wrote at the same moment were too many: half of them got no reply. A higher limit alone would only need more customers to fail. Now the oldest message goes first, and each customer sees how many are before them.
+**Each server writes fifteen replies at once, and the other customers wait in line.** Each reply runs a Claude Code of its own, which takes about a dozen threads, and more on a computer with more processors. The sandbox puts a limit on them, so before there was a line, 40 customers who wrote at the same moment were too many: half of them got no reply. A higher limit alone would only need more customers to fail. Now the oldest message goes first, and each customer sees how many are before them.
 
-- **The line is the table `unanswered_messages`**, so it also survives a restart. Several servers would need a queue that they all share, such as [Redis](https://redis.io/) or a table in PostgreSQL.
+- **The line is the table `unanswered_messages`**, so it also survives a restart, and [every copy of the page shares it](#several-copies-of-the-page).
 - **It has an end.** With 200 customers waiting, the page takes no more messages: it asks to send them again in a few minutes, and what the customer wrote stays in the box.
 - **It is patient with the API.** The API also has [limits](https://platform.claude.com/docs/en/api/rate-limits), and many customers at once can reach them. So here each request is sent again up to 6 times, for about half a minute, and not 2 as in the terminal.
 - **Nobody stops the others.** Stripe is asked for a refund in a thread of its own. A customer who has to confirm a change keeps their place, but only for 2 minutes.
@@ -248,10 +248,23 @@ The second one is needed because "New conversation" starts the first one again. 
 
 **A conversation ends when the customer has written nothing for an hour**, because nobody says goodbye on a web page. The server then files [its ticket](#tickets). Every hour, and when it starts, it looks for conversations that ended and deletes [the ones untouched for 30 days](#coming-back-to-a-conversation). A customer who comes back later goes on with the same conversation, and the new messages get a ticket of their own.
 
+### Several copies of the page
+
+A shop that cannot stop has more than one server, so one can fall, or change to a new version, while the others go on. `helpdeskly web` can run several times with the same database, on this computer with another `--port` or on other ones. All of them share one line of messages:
+
+- **Each copy takes the oldest message that nobody has**, when it has a free place. Before, a copy answered every message that it found when it started, also the ones that another was answering: Claude got the question twice, and the shop paid twice. Now the search uses [`FOR UPDATE SKIP LOCKED`](https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE): a copy passes over the row that another one is taking at that instant, so no two get the same and nobody waits. It is the usual way to make a queue in PostgreSQL.
+- **It has the message for 15 seconds, and renews it every 5.** A copy that falls says nothing, so this is how the others find out: nobody renews its messages, and another copy answers them. With less time, a short pause would look like a fall. With more, the customer would wait longer. While the database is away nobody can renew, so when it is back each copy waits another 15 seconds before it takes the messages of the others. So does a copy that has just started, because it cannot know whether the database was away.
+- **The number of the attempt says whose the message is.** A copy can seem to have fallen and then come back, for example when its computer was paused. By then another one may have taken the message, and the number went up. So the first copy can save nothing, neither the reply nor its half of the conversation, and it stops writing when it notices. The reply is paid for twice, but the customer sees one.
+- **A conversation has one message in the line.** The database itself makes sure (`UNIQUE`), also when two tabs send to two copies at the same instant.
+- **Only one files the tickets**, whichever comes first each hour, with [a lock](#what-only-one-at-a-time-can-do). Two at once would pay twice for each ticket.
+
+Each copy looks at the line once a second, and at once when the message reached that same copy. What Claude is writing is still in the memory of the copy that writes it. That is why there is one copy in [Kubernetes](#running-it-in-kubernetes) for now.
+
 What the page does not do yet:
 
 - without the [sandbox](#running-it-in-a-sandbox) or [Kubernetes](#running-it-in-kubernetes) there is no limit for each address, so do not open it to the internet;
-- it is one server, although the database could already serve more, and without Kubernetes it has no HTTPS;
+- with [several copies](#several-copies-of-the-page), a customer whose requests reach another copy gets the whole reply at the end, and cannot confirm a change;
+- without Kubernetes it has no HTTPS;
 - when the API refuses every request, for example because the account has spent its monthly limit, each customer waits half a minute before they are asked to send the message again.
 
 ## Traces
@@ -261,7 +274,7 @@ A customer says that their reply took more than a minute. The log only says how 
 | Step | What it tells |
 | --- | --- |
 | `reply` | the whole reply, from the moment the message arrives. It is marked as an error when the customer got none |
-| `wait in line` | the time before one of the [fifteen places](#the-chat-page) was free. It is only there when the customer had to wait |
+| `wait in line` | the time before one of the [fifteen places](#the-chat-page) was free. It is a few milliseconds when there is no line |
 | `claude_code.interaction` | the work of Claude Code |
 | `claude_code.llm_request` | one request to Claude, with its tokens, its cost and how many times it was sent |
 | `claude_code.tool` | one tool, with its name |
@@ -291,7 +304,7 @@ Below, it names the three most expensive conversations and the three slowest rep
 - **There is no average.** One customer who waits a minute gets lost among a hundred who wait two seconds. The first number of each line is the middle one: half of the customers had less. The second is for the unlucky ones.
 - **The first text matters most**, because the customer stops staring at an empty bubble and starts to read. What Claude writes before it uses a tool does not count: the page takes it away.
 - **The wait is the one the customer lives.** It starts when they send the message, so it includes the time in line, and the time before a restart if the server stopped. It leaves out what they take to confirm a change of address, which is not the shop's fault.
-- **A reply that failed counts too**, because its requests were paid for. It has a cost and no first text. But when the server stops while Claude writes, what was already spent on that reply is lost: only the one written after the restart counts.
+- **A reply that failed counts too**, because its requests were paid for. It has a cost and no first text. When Claude Code falls and the message is answered again, both attempts count. So do they when the server stops, or when [another copy](#several-copies-of-the-page) takes the message. Only the request to Claude that was cut halfway is missing, and everything when the computer of the server falls at once.
 - **The cost comes from the tokens**, with [the prices the evals use](#what-it-costs). Anthropic's bill is still the one that counts.
 - **The ticket is not in it.** It is written an hour later, with another model, and costs a small part of a reply. The [metrics](#metrics-and-alerts) do count it.
 
@@ -501,10 +514,10 @@ The tables change with migrations, which [Alembic](https://alembic.sqlalchemy.or
 uv run helpdeskly migrate
 ```
 
-Docker Compose and Kubernetes run it before the page starts. To change a table, make a new file, write the change in its `upgrade` and run `migrate`:
+Docker Compose and Kubernetes run it before the page starts. A page of an older version may not know the new tables, so stop it first: Kubernetes already does, and with Docker Compose it is `docker compose --profile web stop web`. To change a table, make a new file, write the change in its `upgrade` and run `migrate`:
 
 ```bash
-uv run alembic revision --rev-id 0002 --message "customers have a name"
+uv run alembic revision --rev-id 0003 --message "customers have a name"
 ```
 
 A migration that a shop has already run never changes, or two shops would have different tables. There is no way back either: a mistake is fixed with another migration.
@@ -513,13 +526,12 @@ A migration that a shop has already run never changes, or two shops would have d
 
 PostgreSQL does many things at once, and one does not see what another has not finished. So two lookups that arrive together could both count 4 failures, see room for one more and go on, and the limit of 5 would let 6 through. With 20 at once and no lock, 20 guesses passed. SQLite never showed this, because only one at a time can write in it.
 
-Whatever keeps a limit first takes an [advisory lock](https://www.postgresql.org/docs/current/explicit-locking.html#ADVISORY-LOCKS), a turn that PostgreSQL gives to one at a time, and lets it go when it has saved its count. The limits of [emails](#how-many-email-addresses-a-conversation-may-try), [failed lookups](#how-many-lookups-may-fail-across-conversations) and [open handoffs](#handing-a-question-off-to-the-team) have one each, and a test sends each of them 20 at once. The migrations have another, and so does the chat page.
+Whatever keeps a limit first takes an [advisory lock](https://www.postgresql.org/docs/current/explicit-locking.html#ADVISORY-LOCKS), a turn that PostgreSQL gives to one at a time, and lets it go when it has saved its count. The limits of [emails](#how-many-email-addresses-a-conversation-may-try), [failed lookups](#how-many-lookups-may-fail-across-conversations) and [open handoffs](#handing-a-question-off-to-the-team) have one each, and a test sends each of them 20 at once. The migrations have another, and so does [filing the tickets](#several-copies-of-the-page).
 
 What it does not do:
 
 - there is one PostgreSQL, so when it stops, the shop stops. A real shop rents one from its cloud, such as [Amazon RDS](https://aws.amazon.com/rds/postgresql/) or [Cloud SQL](https://cloud.google.com/sql/postgresql), which keeps a second one ready and makes the backups, and only the two addresses change. Whoever wants to run it inside Kubernetes has [CloudNativePG](https://cloudnative-pg.io/);
 - nothing makes backups here;
-- if the database restarts, the page loses its lock and goes on. A second `helpdeskly web` started after that would not be stopped;
 - while the database does not answer, the whole chat page waits for it, up to 5 seconds each time, because one thread does everything. Nobody could be answered in that time anyway;
 - PostgreSQL makes the users only when its disk is empty. If it is stopped in the middle of its first start, they are missing and the database never becomes healthy. There is nothing in it yet, so delete its disk with `docker compose down --volumes` and start again. In Kubernetes, delete the cluster and make it again;
 - the orders of the SQLite file that Helpdeskly used before, `~/.helpdeskly/helpdeskly.db`, are not moved. They were made up, so `seed` makes them again and the file can be deleted.
@@ -704,7 +716,7 @@ If another program uses that port, put `HELPDESKLY_WEB_PORT=8001` before the com
 - **`database`** is [the shop's database](#the-database), the same one that Helpdeskly uses outside the sandbox. Its network has no exit. Helpdeskly gets its password, but Claude Code does not.
 - **`migrate`** brings the tables up to date and ends. Docker runs it before anything that uses the database.
 - **`gateway`** is its only way out, and it keeps the keys of Anthropic and Stripe. The network of `helpdeskly` has no exit to the internet, so it calls Claude and Stripe through [nginx](https://nginx.org/), which puts the real key in each request and sends it on, encrypted. This is the pattern Anthropic [recommends](https://code.claude.com/docs/en/agent-sdk/secure-deployment#the-proxy-pattern): a program that goes wrong in the sandbox has no key to steal. [`sandbox/gateway.conf`](sandbox/gateway.conf) lists the few requests that Helpdeskly makes, and any other one gets a 403, also when the key would allow it, such as listing the payments of every customer. `docker compose logs gateway` lists every request, also the refused ones.
-- **`web`** is `helpdeskly` serving the chat page, with the same walls and the same database. When it falls, Docker starts it again (`restart: unless-stopped`), and it answers [the messages that were waiting](#the-chat-page). The same goes for all the others that stay running.
+- **`web`** is `helpdeskly` serving the chat page, with the same walls and the same database. When it falls, Docker starts it again (`restart: unless-stopped`), and it answers [the messages that were waiting](#the-chat-page). If it fell without a word, that takes about 15 seconds more. The same goes for all the others that stay running.
 - **`entrance`** is the only way into that page. Docker opens no port of a container whose network has no exit, so another nginx takes the requests from this computer and passes them to `web`, and it limits the messages of each address. It is not the gateway, so the container that receives the customers has no key.
 - **`relay`** is one more nginx, which passes the traces of the sandbox to Jaeger and its metrics to Prometheus. It lets the sandbox send them but not read them. It is not the gateway, because the gateway adds the keys to whatever reaches it: if Jaeger shared a network with it, a Jaeger that went wrong could ask it for a refund.
 - **`jaeger`** keeps the [traces](#traces) of the chat page, the last 2,000 replies, in memory: they are gone when it stops. For longer, Jaeger can use a [database](https://www.jaegertracing.io/docs/2.23/storage/). It has no sign-in, so its page opens only from this computer, and it shares a network only with the relay and the next three. If another program uses its port, put `HELPDESKLY_TRACES_PORT=16687` before the command.
@@ -765,7 +777,7 @@ It has the same programs as [the sandbox](#running-it-in-a-sandbox), except the 
 
 - **Each visitor has their own limit.** Kubernetes normally puts an address of its own in the place of the visitor's. The entrance limits [the messages of each address](#the-chat-page), so one visitor who wrote too much would leave all the others without a reply. `externalTrafficPolicy: Local`, in [`entrance.yaml`](k8s/entrance.yaml), [keeps the real one](https://kubernetes.io/docs/tutorials/services/source-ip/). When something else stands in front of the entrance, such as a cloud's HTTP load balancer, the entrance sees the address of that instead, and nginx has to be told [whom to believe](https://nginx.org/en/docs/http/ngx_http_realip_module.html).
 - **The sandbox does not even have DNS.** A program that goes wrong could send data out in the names it asks for. Kubernetes gives the addresses of the gateway, the relay and the database in variables, and it needs no others.
-- **There is one copy of the page.** The orders are in the database, but the replies being written are in the memory of the page, so a second copy [refuses to start](#the-chat-page). When its pod ends, Kubernetes starts it again. The page is gone for some seconds, connects again on its own and [answers what was waiting](#the-chat-page).
+- **There is one copy of the page.** The orders are in the database, but the replies being written are in the memory of the page, so a customer who reached [a second one](#several-copies-of-the-page) would not see them live. When its pod ends, Kubernetes starts it again. The page is gone for some seconds, connects again on its own and [answers what was waiting](#the-chat-page).
 - **The image stays on this computer.** It is built here and loaded into the cluster. A real shop keeps it in a private registry, because Claude Code is inside it.
 
 After changing the code, build and load the image again and run `kubectl --namespace helpdeskly rollout restart statefulset/web`. After changing a file of `k8s/` or `sandbox/`, run `kubectl apply --kustomize .` again. A cluster from before the shop had PostgreSQL has to be deleted and made again, because Kubernetes does not let a StatefulSet change its disks.

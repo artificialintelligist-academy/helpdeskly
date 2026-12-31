@@ -48,7 +48,7 @@ class Lock(IntEnum):
     """What only one at a time can do. The numbers mean nothing to PostgreSQL."""
 
     MIGRATIONS = 1
-    PAGE = 2
+    TIDY = 2
     CONVERSATION_EMAILS = 3
     FAILED_LOOKUPS = 4
     HANDOFFS = 5

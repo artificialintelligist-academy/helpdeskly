@@ -10,12 +10,12 @@ from sqlalchemy import NullPool, create_engine, text
 from helpdeskly.storage import TIMEOUT_SECONDS, Lock, database_url
 
 
-def migrate(url: str | None = None) -> None:
+def migrate(url: str | None = None, revision: str = "head") -> None:
     """Run the migrations that the database does not have yet, all of them or none.
 
     Alembic keeps in the database which ones it has. It does not expect to run
     twice at once, so whoever comes second waits here for the first to end, and
-    then finds nothing to do.
+    then finds nothing to do. It can also stop at an earlier revision.
     """
     # Alembic works through SQLAlchemy, which gets a connection already open.
     conn = psycopg.connect(url or database_url(), connect_timeout=TIMEOUT_SECONDS)
@@ -29,4 +29,4 @@ def migrate(url: str | None = None) -> None:
         config = Config()
         config.set_main_option("script_location", str(files("helpdeskly.migrations")))
         config.attributes["connection"] = connection
-        command.upgrade(config, "head")
+        command.upgrade(config, revision)

@@ -8,7 +8,7 @@ from helpdeskly import storage
 from helpdeskly.cli import main
 from helpdeskly.conversations import forget_old_conversations
 from helpdeskly.measures import Stopwatch, report, save_measures
-from helpdeskly.unanswered import add_message, save_reply, unanswered_messages
+from helpdeskly.unanswered import add_message, save_reply, take_message
 
 START = {"type": "message_start"}
 TEXT = {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hi"}}
@@ -35,19 +35,25 @@ def clock(monkeypatch):
     return clock
 
 
+class Times:
+    """A stopwatch that has already stopped."""
+
+    def __init__(self, first_text, total):
+        self.to_first_text = first_text
+        self._total = total
+
+    def total(self):
+        return self._total
+
+
 def measured(db, conversation, dollars, first_text, total, reply="Hello."):
     """Save a message that was answered, or that failed when there is no reply."""
-    message = add_message(db, conversation, "Where is my order?")
+    add_message(db, conversation, "Where is my order?")
+    message = take_message(db)
     if reply:
         save_reply(db, message, reply)
 
-    class Times:
-        to_first_text = first_text
-
-        def total(self):
-            return total
-
-    save_measures(db, message.id, Decimal(dollars), Times())
+    save_measures(db, message.id, Decimal(dollars), Times(first_text, total), True)
 
 
 def test_the_wait_ends_with_the_first_text_of_the_reply_itself(clock):
@@ -72,14 +78,14 @@ def test_the_time_a_customer_takes_to_decide_is_not_a_wait(clock):
     assert stopwatch.to_first_text == 3
 
 
-def test_a_message_found_after_a_restart_has_already_waited(db):
+def test_the_time_in_the_line_counts_as_waiting(db):
     add_message(db, "one", "Where is my order?")
     with db.connection() as conn:
         conn.execute(
             "UPDATE web_messages SET stored_at = now() - interval '90 seconds'"
         )
 
-    [message] = unanswered_messages(db)
+    message = take_message(db)
 
     assert 90 <= message.waited < 100
     assert Stopwatch(message.waited).total() >= 90
@@ -109,6 +115,22 @@ def test_costs_says_what_is_normal_and_which_ones_are_the_worst(db, capsys):
         "  first text 3.0 s, whole 4.0 s, three\n"
         "  first text 2.0 s, whole 3.0 s, one\n"
     )
+
+
+@pytest.mark.parametrize("late_first", [True, False])
+def test_a_copy_that_did_not_end_the_reply_only_adds_its_cost(db, capsys, late_first):
+    add_message(db, "one", "Where is my order?")
+    message = take_message(db)
+    save_reply(db, message, "Hello.")
+    late, good = (Times(9.0, 12.0), False), (Times(2.0, 3.0), True)
+    for times, ended in [late, good] if late_first else [good, late]:
+        save_measures(db, message.id, Decimal("0.0100"), times, ended)
+
+    main(["costs"])
+
+    output = capsys.readouterr().out
+    assert "  $0.0200, messages: 1, one\n" in output
+    assert "  first text 2.0 s, whole 3.0 s, one\n" in output
 
 
 def test_costs_can_look_at_the_last_hours_only(db, capsys):

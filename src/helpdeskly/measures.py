@@ -53,27 +53,33 @@ class Stopwatch:
 
 
 def save_measures(
-    db: Database, message_id: int, cost: Decimal, stopwatch: Stopwatch
+    db: Database, message_id: int, cost: Decimal, stopwatch: Stopwatch, ended: bool
 ) -> None:
     """Save what the reply to a message cost and how long it took.
 
     A message that got no reply is saved too, because it also cost money. The
     cost is kept as a whole number of millionths of a dollar, so adding up
-    many of them loses nothing.
+    many of them loses nothing. A copy of the page that did not end the reply,
+    because another one did or will, only adds its cost: the times are the ones
+    of the reply that the customer got.
     """
     with db.connection() as conn:
         conn.execute(
             "INSERT INTO reply_measures "
             "(message_id, microdollars, first_text_seconds, seconds) "
             "VALUES (%s, %s, %s, %s) ON CONFLICT (message_id) DO UPDATE SET "
-            "microdollars = excluded.microdollars, "
-            "first_text_seconds = excluded.first_text_seconds, "
-            "seconds = excluded.seconds",
+            "microdollars = reply_measures.microdollars + excluded.microdollars, "
+            "first_text_seconds = CASE WHEN %s THEN excluded.first_text_seconds "
+            "ELSE reply_measures.first_text_seconds END, "
+            "seconds = CASE WHEN %s THEN excluded.seconds "
+            "ELSE reply_measures.seconds END",
             (
                 message_id,
                 round(cost * MICRODOLLARS),
                 stopwatch.to_first_text,
                 stopwatch.total(),
+                ended,
+                ended,
             ),
         )
 

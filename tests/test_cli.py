@@ -11,7 +11,9 @@ from fakes import (
     ticket_response,
 )
 
+from evals.databases import empty_database
 from helpdeskly.cli import main
+from helpdeskly.migrate import migrate
 
 
 def test_verbose_logs_the_tokens_and_time_of_each_request(fake_api, caplog):
@@ -80,19 +82,27 @@ def test_web_serves_the_page_only_to_this_computer(api_key, monkeypatch):
     assert served == [("127.0.0.1", 8000)]
 
 
-def test_only_one_server_at_a_time_serves_the_page(api_key, monkeypatch, capsys):
-    exit_codes = []
-    monkeypatch.setattr(
-        "helpdeskly.cli.uvicorn.run",
-        lambda *args, **options: exit_codes.append(main(["web"])),
-    )
+@pytest.mark.parametrize("revision", [None, "0001"], ids=["no tables", "old tables"])
+def test_web_does_not_start_without_the_last_migrations(
+    api_key, monkeypatch, capsys, revision
+):
+    monkeypatch.setattr("helpdeskly.cli.uvicorn.run", lambda *args, **options: None)
+    with empty_database() as url:
+        monkeypatch.setenv("HELPDESKLY_DATABASE_URL", url)
+        if revision:
+            migrate(url, revision)
 
-    assert main(["web"]) == 0
+        assert main(["web"]) == 1
 
-    assert exit_codes == [1]
-    assert capsys.readouterr().err == (
-        "Another `helpdeskly web` already serves the page of this database.\n"
-    )
+    assert "helpdeskly migrate" in capsys.readouterr().err
+
+
+def test_web_says_how_to_start_the_database(api_key, monkeypatch, capsys):
+    monkeypatch.setenv("HELPDESKLY_DATABASE_URL", "postgresql://127.0.0.1:1/none")
+
+    assert main(["web"]) == 1
+
+    assert "docker compose up" in capsys.readouterr().err
 
 
 def test_the_commands_are_these(capsys):
