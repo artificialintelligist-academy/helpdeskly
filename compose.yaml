@@ -128,6 +128,9 @@ services:
       OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: http://relay:4318/v1/metrics
     # Docker starts it again when it falls, and it answers what was waiting.
     restart: unless-stopped
+    # When it is told to stop, it first ends the replies it is writing. Docker
+    # would wait only 10 seconds.
+    stop_grace_period: 30s
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000')"]
       # Each check leaves a line in the log, so once the page works they are few.

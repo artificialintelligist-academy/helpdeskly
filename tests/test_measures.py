@@ -8,7 +8,7 @@ from helpdeskly import storage
 from helpdeskly.cli import main
 from helpdeskly.conversations import forget_old_conversations
 from helpdeskly.measures import Stopwatch, report, save_measures
-from helpdeskly.unanswered import add_message, save_reply, unanswered_messages
+from helpdeskly.unanswered import add_message, save_reply, take_message
 
 START = {"type": "message_start"}
 TEXT = {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hi"}}
@@ -37,7 +37,8 @@ def clock(monkeypatch):
 
 def measured(db, conversation, dollars, first_text, total, reply="Hello."):
     """Save a message that was answered, or that failed when there is no reply."""
-    message = add_message(db, conversation, "Where is my order?")
+    add_message(db, conversation, "Where is my order?")
+    message = take_message(db)
     if reply:
         save_reply(db, message, reply)
 
@@ -72,14 +73,14 @@ def test_the_time_a_customer_takes_to_decide_is_not_a_wait(clock):
     assert stopwatch.to_first_text == 3
 
 
-def test_a_message_found_after_a_restart_has_already_waited(db):
+def test_the_time_in_the_line_counts_as_waiting(db):
     add_message(db, "one", "Where is my order?")
     with db.connection() as conn:
         conn.execute(
             "UPDATE web_messages SET stored_at = now() - interval '90 seconds'"
         )
 
-    [message] = unanswered_messages(db)
+    message = take_message(db)
 
     assert 90 <= message.waited < 100
     assert Stopwatch(message.waited).total() >= 90

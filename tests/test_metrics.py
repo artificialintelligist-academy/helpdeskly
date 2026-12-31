@@ -74,11 +74,12 @@ def test_the_metrics_add_up_the_cost_and_the_slow_replies(numbers, db):
 
 def test_the_metrics_say_what_waits_for_claude_and_for_a_person(numbers, db):
     for seconds in (90, 400):
-        message = add_message(db, f"conversation-{seconds}", "Where is my order?")
+        add_message(db, f"conversation-{seconds}", "Where is my order?")
         with db.connection() as conn:
             conn.execute(
-                "UPDATE web_messages SET stored_at = now() + %s::interval WHERE id = %s",
-                (f"-{seconds} seconds", message.id),
+                "UPDATE web_messages SET stored_at = now() + %s::interval "
+                "WHERE session_id = %s",
+                (f"-{seconds} seconds", f"conversation-{seconds}"),
             )
     for order_number in (1042, 1043, 1044):
         hand_off(db, "conversation-1", "a@example.com", order_number, "Late.")

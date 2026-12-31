@@ -16,8 +16,8 @@ metadata:
   name: web
 spec:
   serviceName: web
-  # Only one. The orders are in the database, but the replies being written are
-  # in the memory of the page, so a second copy refuses to start.
+  # Only one. Several could share the messages, but what Claude is writing is in
+  # the memory of one of them, so a customer who reached another would not see it.
   replicas: 1
   selector:
     matchLabels:

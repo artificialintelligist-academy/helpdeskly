@@ -7,7 +7,9 @@ import psycopg
 from evals.databases import empty_database
 from helpdeskly import storage
 from helpdeskly.cli import main
+from helpdeskly.migrate import migrate
 from helpdeskly.storage import Lock, one_at_a_time
+from helpdeskly.unanswered import take_message
 
 
 def test_several_copies_run_the_migrations_one_at_a_time(monkeypatch):
@@ -54,3 +56,19 @@ def test_a_command_says_that_the_migrations_are_missing(monkeypatch, capsys):
         assert main(["seed"]) == 1
 
     assert "helpdeskly migrate" in capsys.readouterr().err
+
+
+def test_a_message_that_waits_is_still_there_after_the_migrations(monkeypatch):
+    with empty_database() as url:
+        monkeypatch.setenv("HELPDESKLY_DATABASE_URL", url)
+        migrate(url, "0001")
+        with psycopg.connect(url) as conn:
+            conn.execute(
+                "INSERT INTO web_messages (session_id, question) VALUES ('one', 'Hi')"
+            )
+            conn.execute("INSERT INTO unanswered_messages VALUES (1, 0)")
+
+        migrate(url)
+
+        with storage.open_database(url) as db:
+            assert take_message(db).conversation_id == "one"

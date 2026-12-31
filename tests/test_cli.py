@@ -80,21 +80,6 @@ def test_web_serves_the_page_only_to_this_computer(api_key, monkeypatch):
     assert served == [("127.0.0.1", 8000)]
 
 
-def test_only_one_server_at_a_time_serves_the_page(api_key, monkeypatch, capsys):
-    exit_codes = []
-    monkeypatch.setattr(
-        "helpdeskly.cli.uvicorn.run",
-        lambda *args, **options: exit_codes.append(main(["web"])),
-    )
-
-    assert main(["web"]) == 0
-
-    assert exit_codes == [1]
-    assert capsys.readouterr().err == (
-        "Another `helpdeskly web` already serves the page of this database.\n"
-    )
-
-
 def test_the_commands_are_these(capsys):
     with pytest.raises(SystemExit):
         main(["--help"])

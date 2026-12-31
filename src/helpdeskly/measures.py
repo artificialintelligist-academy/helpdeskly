@@ -66,7 +66,7 @@ def save_measures(
             "INSERT INTO reply_measures "
             "(message_id, microdollars, first_text_seconds, seconds) "
             "VALUES (%s, %s, %s, %s) ON CONFLICT (message_id) DO UPDATE SET "
-            "microdollars = excluded.microdollars, "
+            "microdollars = reply_measures.microdollars + excluded.microdollars, "
             "first_text_seconds = excluded.first_text_seconds, "
             "seconds = excluded.seconds",
             (
