@@ -97,7 +97,7 @@ class News:
                     while not self._stopped.is_set():
                         for notify in conn.notifies(timeout=0.5):
                             loop.call_soon_threadsafe(self._ring, notify.payload)
-            except psycopg.OperationalError as error:
+            except psycopg.Error as error:
                 logger.error("No news from the other copies of the page. %s", error)
                 self._stopped.wait(LOOK_EVERY_SECONDS)
 

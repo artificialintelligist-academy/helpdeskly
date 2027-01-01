@@ -62,6 +62,11 @@ from helpdeskly.web import (
 FOLLOW_UP = "And when will it arrive?"
 REFUND_REQUEST = "Order 1045 was cancelled. Please give me my money back."
 CHANGE_REQUEST = "Please send order 1044 to Calle Mayor 5, 28013 Madrid."
+# What the page gets from a database that does not answer, or that only lets read.
+AWAY = [
+    psycopg.OperationalError("connection refused"),
+    psycopg.errors.ReadOnlySqlTransaction("read-only transaction"),
+]
 
 
 class ShopServer:
@@ -645,7 +650,7 @@ def test_no_message_waits_for_ever_when_the_database_is_away_for_a_moment(
     fake_api, browser, monkeypatch, save, answer, shown
 ):
     saved = getattr(web, save)
-    away = [psycopg.OperationalError("connection refused")] * 2
+    away = list(AWAY)
 
     def save_when_it_is_back(*args):
         if away:
@@ -907,18 +912,19 @@ def test_the_news_that_get_lost_only_make_the_customer_wait_a_little(
     assert ("text", {"text": "Noted."}) in events
 
 
-@pytest.mark.parametrize("step", ["is_decided", "end_question"])
-def test_a_decision_is_found_although_the_database_was_away_for_a_moment(
-    fake_api, browser, monkeypatch, step
+@pytest.mark.parametrize("problem", AWAY, ids=["away", "read-only"])
+@pytest.mark.parametrize("step", ["ask_to_confirm", "is_decided", "end_question"])
+def test_a_change_is_made_although_the_database_was_away_for_a_moment(
+    fake_api, browser, monkeypatch, step, problem
 ):
-    look, away = getattr(web, step), [psycopg.OperationalError("connection refused")]
+    work, away = getattr(web, step), [problem]
 
-    def look_when_it_is_back(*args):
+    def work_when_it_is_back(*args):
         if away:
             raise away.pop()
-        return look(*args)
+        return work(*args)
 
-    monkeypatch.setattr(web, step, look_when_it_is_back)
+    monkeypatch.setattr(web, step, work_when_it_is_back)
     fake_api.reply(tool_call(change_address_call("toolu_01A")), reply("Noted."))
     send(browser, CHANGE_REQUEST)
     change = next(data for name, data in follow(browser) if name == "confirm")
@@ -930,14 +936,7 @@ def test_a_decision_is_found_although_the_database_was_away_for_a_moment(
         assert storage.get_order(conn, 1044).delivery_address == NEW_ADDRESS
 
 
-@pytest.mark.parametrize(
-    "problem",
-    [
-        psycopg.OperationalError("connection refused"),
-        psycopg.errors.ReadOnlySqlTransaction("read-only transaction"),
-    ],
-    ids=["away", "read-only"],
-)
+@pytest.mark.parametrize("problem", AWAY, ids=["away", "read-only"])
 def test_what_the_customer_sees_waits_for_the_database_too(
     fake_api, browser, monkeypatch, problem
 ):
@@ -983,11 +982,12 @@ def test_a_copy_that_is_stopping_serves_but_takes_no_messages(
         assert answered(other) == [(QUESTION, ANSWER)]
 
 
+@pytest.mark.parametrize("problem", AWAY, ids=["away", "read-only"])
 def test_a_copy_stops_well_when_the_database_is_away(
-    fake_api, traces, shop, browser, monkeypatch, caplog
+    fake_api, traces, shop, browser, monkeypatch, caplog, problem
 ):
     def away(*args):
-        raise psycopg.OperationalError("connection refused")
+        raise problem
 
     monkeypatch.setattr(web, "let_go", away)
     fake_api.hold_from = 1

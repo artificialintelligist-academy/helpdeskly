@@ -268,9 +268,7 @@ class RunningReply:
     async def confirm(self, change: AddressChange) -> bool:
         """Show the customer a change to their order and wait for their buttons."""
         change_id = str(uuid.uuid4())
-        if not await run_in(
-            self._threads, ask_to_confirm, self._db, self._message, change_id
-        ):
+        if not await self._insist(ask_to_confirm, self._message, change_id):
             return False
         self._add("confirm", {"id": change_id, **asdict(change)})
         asked = time.perf_counter()
@@ -281,32 +279,30 @@ class RunningReply:
             pass
         finally:
             self.stopwatch.leave_out(time.perf_counter() - asked)
-        confirmed = await self._end_question(change_id)
+        confirmed = await self._insist(end_question, change_id)
         self._add("decided", {"id": change_id})
         return confirmed
 
     async def _wait_for_decision(self, change_id: str) -> None:
-        """Wait for the customer, also when the database is away for a while."""
+        """Wait until the customer presses a button."""
         with self._news.about(self._message.id) as bell:
             while True:
                 bell.stop()
-                try:
-                    if await run_in(self._threads, is_decided, self._db, change_id):
-                        return
-                except psycopg.OperationalError as error:
-                    logger.error("The customer's decision cannot be read. %s", error)
+                if await self._insist(is_decided, change_id):
+                    return
                 await bell.wait()
 
-    async def _end_question(self, change_id: str) -> bool:
-        """Read what the customer decided, also when the database is away for a while.
+    async def _insist[T](self, step: Callable[..., T], *args: Any) -> T:
+        """Do a step of a change, and try again while the database is away.
 
-        They may have said yes, and then the change has to be made.
+        The customer may have said yes, and then the change has to be made. A step
+        can be done twice, because the connection can drop once it is saved.
         """
         while True:
             try:
-                return await run_in(self._threads, end_question, self._db, change_id)
-            except psycopg.OperationalError as error:
-                logger.error("The customer's decision cannot be read. %s", error)
+                return await run_in(self._threads, step, self._db, *args)
+            except storage.AWAY as error:
+                logger.error("A change to an order waits for the database. %s", error)
                 await asyncio.sleep(LOOK_EVERY_SECONDS)
 
 
@@ -614,7 +610,7 @@ class Chats:
         while True:
             try:
                 return save(self._db, *end)
-            except psycopg.OperationalError as error:
+            except storage.AWAY as error:
                 logger.error("The end of a reply is not saved yet. %s", error)
                 await self._wait_for_database()
 
@@ -669,26 +665,24 @@ class Chats:
         for task in cut.values():
             task.cancel()
         await asyncio.gather(*cut.values(), return_exceptions=True)
-        try:
-            let_go(self._db, *cut)
-        except psycopg.OperationalError as error:
-            # Another copy takes them anyway, once their time is up.
-            logger.error("The messages were not put back in the line. %s", error)
         self._keeping.cancel()
         self._news.stop()
+        try:
+            let_go(self._db, *cut)
+        except psycopg.Error as error:
+            # Another copy takes them anyway, once their time is up.
+            logger.error("The messages were not put back in the line. %s", error)
         await asyncio.gather(self._listening, return_exceptions=True)
         for threads in (self._line, self._replies, self._listener):
             threads.shutdown(wait=False)
 
 
 def database_is_away(error: Exception) -> bool:
-    """Tell whether an error comes from a database that does not answer.
+    """Tell whether an error comes from a database that is away.
 
     The Agent SDK wraps the errors of the store it reads a conversation from.
     """
-    return isinstance(error, psycopg.OperationalError) or isinstance(
-        error.__cause__, psycopg.OperationalError
-    )
+    return isinstance(error, storage.AWAY) or isinstance(error.__cause__, storage.AWAY)
 
 
 def database_answers(db: Database) -> bool:
@@ -943,7 +937,7 @@ async def file_tickets(
         except TicketNotFiled as error:
             logger.error("No ticket filed. %s", error)
             close_conversation(db, ended, None)
-        except psycopg.OperationalError:
+        except storage.AWAY:
             raise
         except Exception:
             logger.exception("No ticket filed")

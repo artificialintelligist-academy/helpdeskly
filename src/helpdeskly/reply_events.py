@@ -82,7 +82,8 @@ def ask_to_confirm(db: Database, message: UnansweredMessage, change_id: str) -> 
         ours = still_ours(message, conn)
         if ours:
             conn.execute(
-                "INSERT INTO confirmations (id, message_id) VALUES (%s, %s)",
+                "INSERT INTO confirmations (id, message_id) VALUES (%s, %s) "
+                "ON CONFLICT (id) DO NOTHING",
                 (change_id, message.id),
             )
     return ours
@@ -113,10 +114,13 @@ def is_decided(db: Database, change_id: str) -> bool:
 def end_question(db: Database, change_id: str) -> bool:
     """Wait no more for the customer, and tell if they confirmed the change.
 
-    The question is deleted, so an answer that comes later finds nothing.
+    Without an answer it counts as a no, so one that comes later changes nothing.
+    It can be asked again, and says the same.
     """
     with db.connection() as conn:
         row = conn.execute(
-            "DELETE FROM confirmations WHERE id = %s RETURNING confirmed", (change_id,)
+            "UPDATE confirmations SET confirmed = COALESCE(confirmed, FALSE) "
+            "WHERE id = %s RETURNING confirmed",
+            (change_id,),
         ).fetchone()
     return bool(row and row["confirmed"])
