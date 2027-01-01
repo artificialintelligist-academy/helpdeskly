@@ -9,16 +9,18 @@ spec:
   ports:
     - port: 8000
 ---
-# A StatefulSet never starts the new pod before the old one ends.
+# Everything a customer needs is in the database, so any copy can serve them.
 apiVersion: apps/v1
-kind: StatefulSet
+kind: Deployment
 metadata:
   name: web
 spec:
-  serviceName: web
-  # Only one. Several could share the messages, but what Claude is writing is in
-  # the memory of one of them, so a customer who reached another would not see it.
-  replicas: 1
+  replicas: 2
+  # A new copy starts and answers before an old one stops, so there are always two.
+  strategy:
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app: web
@@ -72,7 +74,10 @@ spec:
           image: helpdeskly
           # It is built on this computer and loaded into the cluster.
           imagePullPolicy: Never
-          args: [web, --host, 0.0.0.0]
+          # When a copy is told to stop, new customers still reach it until the
+          # whole cluster knows, so it serves for 5 seconds more. With what it is
+          # writing, it is done well before the 30 seconds that Kubernetes gives.
+          args: [web, --host, 0.0.0.0, --keep-serving, "5"]
           env:
             # Whoever gets into the sandbox can read this password, so it opens
             # only Helpdeskly's own database, as a user who is not its
@@ -113,8 +118,14 @@ spec:
               port: 8000
             periodSeconds: 2
             failureThreshold: 30
-          # Then once a minute, because each time leaves a line in the log. When it
-          # does not answer three times in a row, it is started again.
+          # A copy that does not answer gets no customers until it does.
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 8000
+            periodSeconds: 10
+            timeoutSeconds: 5
+          # When it does not answer for three minutes, it is started again.
           livenessProbe:
             httpGet:
               path: /

@@ -35,6 +35,9 @@ class FakeApi:
         self.ready.set()
         # From this request on, counting from 1, it waits in the same way.
         self.hold_from: int | None = None
+        # Clear it to make a stream stop after each piece of text, in the same way.
+        self.go_on = threading.Event()
+        self.go_on.set()
         self._lock = threading.Lock()
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self._thread = threading.Thread(
@@ -117,5 +120,7 @@ class FakeApi:
                 for event in events:
                     line = f"event: {event['type']}\ndata: {json.dumps(event)}\n\n"
                     self.wfile.write(line.encode())
+                    if event.get("delta", {}).get("type") == "text_delta":
+                        api.go_on.wait(timeout=30)
 
         return Handler

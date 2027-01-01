@@ -74,6 +74,7 @@ async function load() {
 function follow() {
   events = new EventSource("/api/reply");
   let reply = null;
+  let drops = 0;
   const on = (name, show) =>
     events.addEventListener(name, (event) => {
       show(JSON.parse(event.data));
@@ -90,6 +91,8 @@ function follow() {
   on("start", () => {
     reply?.remove();
     reply = null;
+    // When the reply starts again, what it asked before waits no more.
+    document.querySelectorAll(".change").forEach((change) => change.remove());
     state.textContent = "Thinking…";
   });
   on("text", (piece) => {
@@ -106,11 +109,18 @@ function follow() {
     events.close();
     refresh();
   });
-  // The server may have stopped, and it writes the reply again from the start
-  // when it is back. So the page also starts again, from what the server has.
+  // When the connection drops, the browser connects again on its own, to any
+  // copy of the server, and gets what it missed. If it cannot, the page starts
+  // again from what the server has.
+  events.addEventListener("open", () => {
+    drops = 0;
+  });
   events.addEventListener("error", () => {
-    events.close();
-    tryAgainLater();
+    drops += 1;
+    if (events.readyState === EventSource.CLOSED || drops > 1) {
+      events.close();
+      tryAgainLater();
+    }
   });
 }
 

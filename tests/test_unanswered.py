@@ -7,7 +7,12 @@ import pytest
 from fakes import ANSWER, ORDER_ANSWER, QUESTION, all_at_once
 
 from helpdeskly import storage
-from helpdeskly.conversations import ConversationStore, web_conversation
+from helpdeskly.conversations import (
+    ConversationState,
+    ConversationStore,
+    load_state,
+    web_conversation,
+)
 from helpdeskly.unanswered import (
     StillAnswering,
     add_message,
@@ -128,9 +133,11 @@ def test_a_copy_that_lost_the_message_adds_nothing_to_the_conversation(db):
     time_is_up(db)
     taken = take_message(db)
 
-    for message, uuid in ((lost, "late"), (taken, "good")):
+    for message, uuid in ((taken, "good"), (lost, "late")):
         store = ConversationStore(db, may_save=partial(still_ours, message))
         asyncio.run(store.append(key, [{"type": "user", "uuid": uuid}]))
+        store.save_state("one", ConversationState(policy_sent=uuid == "late"))
 
     entries = asyncio.run(ConversationStore(db).load(key))
     assert [entry["uuid"] for entry in entries] == ["good"]
+    assert load_state(db, "one") == ConversationState(policy_sent=False)

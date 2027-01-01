@@ -30,6 +30,7 @@ from fastapi import (
     Cookie,
     Depends,
     FastAPI,
+    Header,
     HTTPException,
     Request,
     Response,
@@ -62,8 +63,18 @@ from helpdeskly.conversations import (
 )
 from helpdeskly.measures import Stopwatch, save_measures
 from helpdeskly.metrics import Metrics, open_metrics
+from helpdeskly.news import LINE, News
 from helpdeskly.payments import Payments
 from helpdeskly.pricing import Bill, metered
+from helpdeskly.reply_events import (
+    Event,
+    add_events,
+    ask_to_confirm,
+    decide,
+    end_question,
+    is_decided,
+    progress_of,
+)
 from helpdeskly.storage import Database, Lock
 from helpdeskly.ticket_writer import (
     TicketNotFiled,
@@ -83,7 +94,6 @@ from helpdeskly.unanswered import (
     give_up,
     keep,
     let_go,
-    place_of,
     save_reply,
     still_ours,
     take_message,
@@ -112,16 +122,19 @@ MAX_MESSAGES_PER_HOUR = 20
 CONFIRM_SECONDS = 120
 # When the database is away, a message waits this long before it is tried again.
 TRY_AGAIN_SECONDS = 5
-# A copy of the page hears nothing of what the others do, so it looks at the line
-# this often.
-LOOK_EVERY_SECONDS = 1
+# Claude writes many short pieces a second. They are saved together this often,
+# which the customer does not notice.
+SAVE_EVENTS_EVERY_SECONDS = 0.1
+# When a customer loses the connection, their browser connects again after this,
+# usually to another copy.
+RECONNECT_MILLISECONDS = 500
 # Well before the time of a message is up, so one try can fail.
 KEEP_EVERY_SECONDS = HOLD_SECONDS / 3
 # A try can take TIMEOUT_SECONDS to fail, so the next one comes soon.
 KEEP_AGAIN_SECONDS = 1
 # When the page stops, the replies being written have this long to end. The other
 # messages are for another copy, or for the next start.
-FINISH_SECONDS = 10
+FINISH_SECONDS = 5
 # The page can run for months, so it files tickets and looks for old
 # conversations all along.
 TIDY_EVERY_SECONDS = 60 * 60
@@ -137,6 +150,11 @@ SECURITY_HEADERS = {
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "no-store",
 }
+
+STILL_ANSWERING = "Claude is still answering the last message."
+THE_END = ServerSentEvent(event="end", data={})
+# The highest id that the database can give.
+LAST_ID = 2**63 - 1
 
 logger = logging.getLogger(__name__)
 
@@ -163,37 +181,69 @@ class Decision(BaseModel):
     confirmed: bool
 
 
-class RunningReply:
-    """A reply that this copy of the page writes, for any tab of the customer to follow.
+def ready_threads(number: int, name: str) -> ThreadPoolExecutor:
+    """Threads of their own for some work, which have already started.
 
-    It keeps every event since it started, so a page that is opened again
-    halfway gets all of them, also a change that waits to be confirmed. It
-    also times the reply, since the customer sent the message.
+    If one could not start later, a message could be taken with nobody to
+    answer it.
+    """
+    threads = ThreadPoolExecutor(number, thread_name_prefix=name)
+    all_of_them = threading.Barrier(number, timeout=TRY_AGAIN_SECONDS)
+    for _ in range(number):
+        threads.submit(all_of_them.wait)
+    return threads
+
+
+async def run_in[**P, T](
+    threads: ThreadPoolExecutor, work: Callable[P, T], *args: P.args, **kwargs: P.kwargs
+) -> T:
+    """Do some work in these threads, and wait for it without stopping the page."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(threads, partial(work, *args, **kwargs))
+
+
+class RunningReply:
+    """A reply that this copy of the page writes.
+
+    What the customer may see of it goes to the database, because their next
+    request can reach any copy: the one that shows the reply, or the one that
+    gets their decision about a change. It also times the reply, since the
+    customer sent the message.
     """
 
-    def __init__(self, waited: float = 0) -> None:
-        self.stopwatch = Stopwatch(waited)
-        self._events: list[ServerSentEvent] = []
-        self._ended = False
-        self._news = asyncio.Event()
-        self._decisions: dict[str, asyncio.Future[bool]] = {}
+    def __init__(
+        self,
+        db: Database,
+        news: News,
+        threads: ThreadPoolExecutor,
+        message: UnansweredMessage,
+    ) -> None:
+        self.stopwatch = Stopwatch(message.waited)
+        self._db = db
+        self._news = news
+        self._threads = threads
+        self._message = message
+        self._unsaved: list[Event] = []
 
-    def _add(self, event: str, data: dict[str, Any] | None = None) -> None:
-        self._events.append(ServerSentEvent(event=event, data=data or {}))
-        self._news.set()
-        self._news = asyncio.Event()
+    def _add(self, name: str, data: dict[str, Any] | None = None) -> None:
+        self._unsaved.append(Event(name, data or {}))
 
-    async def follow(self) -> AsyncIterator[ServerSentEvent]:
-        """Give every event so far, and then each new one, until the end."""
-        given = 0
+    async def save_events(self) -> None:
+        """Save what happens in the reply, every SAVE_EVENTS_EVERY_SECONDS.
+
+        While the database is away, the customer sees nothing new. The whole
+        reply is saved apart, when it ends.
+        """
         while True:
-            news = self._news
-            while given < len(self._events):
-                yield self._events[given]
-                given += 1
-            if self._ended:
-                return
-            await news.wait()
+            await asyncio.sleep(SAVE_EVENTS_EVERY_SECONDS)
+            if not self._unsaved:
+                continue
+            events, self._unsaved = self._unsaved, []
+            try:
+                await run_in(self._threads, add_events, self._db, self._message, events)
+            except psycopg.OperationalError as error:
+                logger.error("The customer does not see the reply yet. %s", error)
+                self._unsaved = events + self._unsaved
 
     def watch(self, event: dict[str, Any]) -> None:
         """Pass on what the customer may see of the API's stream.
@@ -215,31 +265,34 @@ class RunningReply:
     async def confirm(self, change: AddressChange) -> bool:
         """Show the customer a change to their order and wait for their buttons."""
         change_id = str(uuid.uuid4())
-        self._decisions[change_id] = asyncio.get_running_loop().create_future()
+        if not await run_in(
+            self._threads, ask_to_confirm, self._db, self._message, change_id
+        ):
+            return False
         self._add("confirm", {"id": change_id, **asdict(change)})
         asked = time.perf_counter()
         try:
             async with asyncio.timeout(CONFIRM_SECONDS):
-                return await self._decisions[change_id]
+                await self._wait_for_decision(change_id)
         except TimeoutError:
-            return False
+            pass
         finally:
             self.stopwatch.leave_out(time.perf_counter() - asked)
-            del self._decisions[change_id]
-            self._add("decided", {"id": change_id})
+        confirmed = await run_in(self._threads, end_question, self._db, change_id)
+        self._add("decided", {"id": change_id})
+        return confirmed
 
-    def decide(self, decision: Decision) -> bool:
-        """Pass on the customer's decision, and tell if a change waited for it."""
-        waiting = self._decisions.get(decision.id)
-        if waiting is None or waiting.done():
-            return False
-        waiting.set_result(decision.confirmed)
-        return True
-
-    def end(self) -> None:
-        """Tell every tab that the reply is over. The conversation says how it ended."""
-        self._add("end")
-        self._ended = True
+    async def _wait_for_decision(self, change_id: str) -> None:
+        """Wait for the customer, also when the database is away for a while."""
+        with self._news.about(self._message.id) as bell:
+            while True:
+                bell.stop()
+                try:
+                    if await run_in(self._threads, is_decided, self._db, change_id):
+                        return
+                except psycopg.OperationalError as error:
+                    logger.error("The customer's decision cannot be read. %s", error)
+                await bell.wait()
 
 
 class Chats:
@@ -252,12 +305,14 @@ class Chats:
     and the reply is there when they come back.
 
     Nor does it depend on this server, because there can be several copies of
-    it. The messages wait in the database, in one line for all of them, and
-    each copy takes the oldest one when it has a place: it writes MAX_REPLIES
-    at once. While it writes, it keeps saying that it has the message. When it
-    stops, or says nothing for HOLD_SECONDS, another copy takes the message
-    and answers it from the start. Each customer in the line sees how many
-    messages are before theirs.
+    it, and each request of a customer can reach any of them. The messages
+    wait in the database, in one line for all of them, and each copy takes the
+    oldest one when it has a place: it writes MAX_REPLIES at once. While it
+    writes, it keeps saying that it has the message, and saves what the
+    customer sees of the reply, so that any copy can show it. When it stops, or
+    says nothing for HOLD_SECONDS, another copy takes the message and answers
+    it from the start. Each customer in the line sees how many messages are
+    before theirs.
 
     Each reply leaves a trace, which says where its time went: how long it
     waited in line and, from Claude Code, each request to Claude, each tool
@@ -266,8 +321,8 @@ class Chats:
     and how long the customer waited for it is kept next to the message.
 
     Everything runs in one thread, except the calls to Stripe, the requests
-    for tickets, the store of the conversations, the looks at the line and the
-    wait for a database that is away. The database answers in less than a
+    for tickets, the store of the conversations, what goes on for as long as a
+    reply and the wait for a database that is away. The database answers in less than a
     millisecond, so that thread waits for it.
     """
 
@@ -277,33 +332,24 @@ class Chats:
         payments: Payments,
         tracer: Tracer,
         metrics: Metrics,
+        stopping: Callable[[], bool] = lambda: False,
     ) -> None:
         self._db = db
         self._payments = payments
         self._tracer = tracer
         self._metrics = metrics
-        self._running: dict[int, RunningReply] = {}
+        self._stopping = stopping
+        self._news = News()
         self._writing: dict[UnansweredMessage, asyncio.Task[None]] = {}
         self._places = asyncio.Semaphore(MAX_REPLIES)
-        self._change = asyncio.Event()
         self._asking = asyncio.Lock()
         # Stripe can keep the usual threads busy for long, and meanwhile the
-        # messages have to be kept.
-        self._line = ThreadPoolExecutor(2, thread_name_prefix="line")
-        # Both threads start now. If one could not start later, a message could be
-        # taken with nobody to answer it.
-        both = threading.Barrier(2, timeout=TRY_AGAIN_SECONDS)
-        for _ in range(2):
-            self._line.submit(both.wait)
+        # messages have to be kept and the customers have to see their replies.
+        self._line = ready_threads(2, "line")
+        self._replies = ready_threads(2, "replies")
+        self._listener = ready_threads(1, "news")
         # A copy that starts does not know if the database has just come back.
         self._database_was_away()
-
-    async def _in_line[**P, T](
-        self, work: Callable[P, T], *args: P.args, **kwargs: P.kwargs
-    ) -> T:
-        """Do something with the line of messages, in the threads that it has."""
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._line, partial(work, *args, **kwargs))
 
     def _database_was_away(self) -> None:
         """Give every copy the time to say that it is there.
@@ -325,10 +371,6 @@ class Chats:
         """The id of the message that waits for a reply, if there is one."""
         return unanswered_message(self._db, conversation_id)
 
-    def running(self, message_id: int) -> RunningReply | None:
-        """The reply to this message, when it is this copy that writes it."""
-        return self._running.get(message_id)
-
     def full(self) -> bool:
         """Tell whether the line is so long that nobody else can join it."""
         return count_waiting(self._db) >= MAX_WAITING
@@ -340,38 +382,42 @@ class Chats:
     def answer(self, conversation_id: str, question: str) -> None:
         """Put the message in the line, for the first copy that has a place."""
         add_message(self._db, conversation_id, question)
-        self._tell_the_change()
 
-    def _tell_the_change(self) -> None:
-        """Wake up whoever waits for something to change in this copy."""
-        self._change.set()
-        self._change = asyncio.Event()
+    def decide(self, message_id: int, decision: Decision) -> bool:
+        """Pass on the customer's decision, and tell if a change waited for it."""
+        return decide(self._db, message_id, decision.id, decision.confirmed)
 
-    async def follow(self, message_id: int) -> AsyncIterator[ServerSentEvent]:
-        """Give each event of a reply, from the line to the end.
+    async def follow(
+        self, message_id: int, after: int = 0
+    ) -> AsyncIterator[ServerSentEvent]:
+        """Give each event of a reply that comes after one, from the line to the end.
 
-        When another copy writes it, the customer only learns that it ended,
-        and then finds the whole reply in the conversation.
+        Each event has an id. When the connection drops, the browser connects
+        again, says the last id it got and goes on from there, whichever copy
+        of the page it reaches.
         """
+        yield ServerSentEvent(retry=RECONNECT_MILLISECONDS)
         told = None
-        while True:
-            change = self._change
-            if (running := self.running(message_id)) is not None:
-                async for event in running.follow():
-                    yield event
-                return
-            place = await asyncio.to_thread(place_of, self._db, message_id)
-            if place is None:
-                yield ServerSentEvent(event="end", data={})
-                return
-            if place.waiting and place.ahead != told:
-                yield ServerSentEvent(event="waiting", data={"ahead": place.ahead})
-                told = place.ahead
-            elif not place.waiting and told is not None:
-                # Another copy writes it now, so the customer is not in the line.
-                yield ServerSentEvent(event="start", data={})
-                told = None
-            await wait_for(change, LOOK_EVERY_SECONDS)
+        with self._news.about(LINE, message_id) as bell:
+            while True:
+                bell.stop()
+                now = await run_in(
+                    self._replies, progress_of, self._db, message_id, after
+                )
+                for after, event in now.events.items():
+                    yield ServerSentEvent(
+                        event=event.name, data=event.data, id=str(after)
+                    )
+                if now.over:
+                    yield THE_END
+                    return
+                if now.ahead is not None and now.ahead != told:
+                    yield ServerSentEvent(event="waiting", data={"ahead": now.ahead})
+                elif now.ahead is None and told is not None and not now.events:
+                    # Somebody writes it now, so the customer is not in the line.
+                    yield ServerSentEvent(event="start", data={})
+                told = now.ahead
+                await bell.wait()
 
     def turn_away(self) -> None:
         """Count a customer whose message was not taken, so it gets no reply."""
@@ -387,31 +433,37 @@ class Chats:
             raise
 
     async def _take_messages(self) -> None:
-        """Answer the messages of the line, as many at once as there are places."""
-        while True:
-            await self._places.acquire()
-            change = self._change
-            message = None
-            try:
-                message = await self._take_message()
-            except Exception as error:
-                logger.error("The line of messages cannot be read. %s", error)
-                self._database_was_away()
-                await asyncio.sleep(TRY_AGAIN_SECONDS)
-            if message is None:
-                self._places.release()
-                await wait_for(change, LOOK_EVERY_SECONDS)
-                continue
-            running = self._running[message.id] = RunningReply(message.waited)
-            task = asyncio.create_task(self._write_reply(message, running))
-            self._writing[message] = task
-            task.add_done_callback(partial(self._leave_place, message, running))
-            self._tell_the_change()
+        """Answer the messages of the line, as many at once as there are places.
+
+        A copy that is stopping takes no more: it could not end the reply, and
+        another copy can start it now.
+        """
+        with self._news.about(LINE) as bell:
+            while True:
+                await self._places.acquire()
+                bell.stop()
+                message = None
+                try:
+                    if not self._stopping():
+                        message = await self._take_message()
+                except Exception as error:
+                    logger.error("The line of messages cannot be read. %s", error)
+                    self._database_was_away()
+                    await asyncio.sleep(TRY_AGAIN_SECONDS)
+                if message is None:
+                    self._places.release()
+                    await bell.wait()
+                    continue
+                task = asyncio.create_task(self._write_reply(message))
+                self._writing[message] = task
+                task.add_done_callback(partial(self._leave_place, message))
 
     async def _take_message(self) -> UnansweredMessage | None:
         """Take a message, and put it back if the page stops at that moment."""
         fallen_too = time.monotonic() >= self._trust_silence_from
-        taking = asyncio.create_task(self._in_line(take_message, self._db, fallen_too))
+        taking = asyncio.create_task(
+            run_in(self._line, take_message, self._db, fallen_too)
+        )
         try:
             return await asyncio.shield(taking)
         except asyncio.CancelledError:
@@ -421,17 +473,8 @@ class Chats:
                     let_go(self._db, message)
             raise
 
-    def _leave_place(
-        self,
-        message: UnansweredMessage,
-        running: RunningReply,
-        task: asyncio.Task[None],
-    ) -> None:
-        # The same copy may have taken the message again, after losing it.
-        if self._running.get(message.id) is running:
-            del self._running[message.id]
+    def _leave_place(self, message: UnansweredMessage, task: asyncio.Task[None]) -> None:
         del self._writing[message]
-        running.end()
         self._places.release()
 
     async def _keep_messages(self) -> None:
@@ -445,7 +488,7 @@ class Chats:
             await asyncio.sleep(pause)
             writing = dict(self._writing)
             try:
-                kept = await self._in_line(keep, self._db, writing)
+                kept = await run_in(self._line, keep, self._db, writing)
             except Exception as error:
                 logger.error("The messages were not kept. %s", error)
                 self._database_was_away()
@@ -456,9 +499,7 @@ class Chats:
                 if message not in kept:
                     task.cancel()
 
-    async def _write_reply(
-        self, message: UnansweredMessage, running: RunningReply
-    ) -> None:
+    async def _write_reply(self, message: UnansweredMessage) -> None:
         """Answer one message, trace it since it started to wait, and measure it.
 
         The trace has the ids of the conversation and of the message, to find
@@ -466,6 +507,7 @@ class Chats:
         to the line, or that another copy took, is not counted here, but what
         it has cost so far is, also when this reply is stopped halfway.
         """
+        running = RunningReply(self._db, self._news, self._replies, message)
         now = time.time_ns()
         sent = now - round(message.waited * 1e9)
         with self._tracer.start_as_current_span(
@@ -477,6 +519,7 @@ class Chats:
             },
         ) as span:
             self._tracer.start_span("wait in line", start_time=sent).end(now)
+            saving = asyncio.create_task(running.save_events())
             answered = None
             with metered() as bill:
                 try:
@@ -485,6 +528,7 @@ class Chats:
                     logger.exception("The end of a reply was not saved")
                     answered = False
                 finally:
+                    saving.cancel()
                     self._measure(message, running.stopwatch, bill, answered)
             if answered is not None:
                 self._metrics.reply_ended(answered=answered)
@@ -594,6 +638,8 @@ class Chats:
 
     def start(self) -> None:
         """Begin to answer the messages of the line."""
+        loop = asyncio.get_running_loop()
+        self._listening = loop.run_in_executor(self._listener, self._news.listen, loop)
         self._taking = asyncio.create_task(self._take_messages())
         self._keeping = asyncio.create_task(self._keep_messages())
 
@@ -608,19 +654,16 @@ class Chats:
         for task in cut.values():
             task.cancel()
         await asyncio.gather(*cut.values(), return_exceptions=True)
-        for message in cut:
-            let_go(self._db, message)
+        try:
+            let_go(self._db, *cut)
+        except psycopg.OperationalError as error:
+            # Another copy takes them anyway, once their time is up.
+            logger.error("The messages were not put back in the line. %s", error)
         self._keeping.cancel()
-        self._line.shutdown(wait=False)
-
-
-async def wait_for(change: asyncio.Event, seconds: float) -> None:
-    """Wait until something changes, or for so many seconds."""
-    try:
-        async with asyncio.timeout(seconds):
-            await change.wait()
-    except TimeoutError:
-        pass
+        self._news.stop()
+        await asyncio.gather(self._listening, return_exceptions=True)
+        for threads in (self._line, self._replies, self._listener):
+            threads.shutdown(wait=False)
 
 
 def database_is_away(error: Exception) -> bool:
@@ -684,15 +727,13 @@ ConversationOfCustomer = Annotated[str | None, Depends(conversation_of_customer)
 
 async def unanswered_of(
     chats: ChatsOfApp, conversation_id: ConversationOfCustomer
-) -> int:
-    """The id of the customer's message that waits for a reply, or a 404."""
-    message_id = chats.unanswered(conversation_id) if conversation_id else None
-    if message_id is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "No reply is being written.")
-    return message_id
+) -> int | None:
+    """The id of the customer's message that waits for a reply, if there is one."""
+    return chats.unanswered(conversation_id) if conversation_id else None
 
 
-UnansweredOfCustomer = Annotated[int, Depends(unanswered_of)]
+UnansweredOfCustomer = Annotated[int | None, Depends(unanswered_of)]
+LastEventId = Annotated[int, Header(alias="Last-Event-ID", ge=0, le=LAST_ID)]
 api = APIRouter(prefix="/api")
 
 
@@ -734,6 +775,8 @@ async def send_message(
         if cookie is None or not chats.messages(conversation_of(cookie)):
             cookie = secrets.token_urlsafe()
         conversation_id = conversation_of(cookie)
+        if chats.unanswered(conversation_id) is not None:
+            raise HTTPException(status.HTTP_409_CONFLICT, STILL_ANSWERING)
         if chats.wrote_too_much(conversation_id):
             raise HTTPException(
                 status.HTTP_429_TOO_MANY_REQUESTS,
@@ -749,9 +792,8 @@ async def send_message(
         try:
             chats.answer(conversation_id, message.text)
         except StillAnswering as error:
-            raise HTTPException(
-                status.HTTP_409_CONFLICT, "Claude is still answering the last message."
-            ) from error
+            # Another tab sent one between the two looks.
+            raise HTTPException(status.HTTP_409_CONFLICT, STILL_ANSWERING) from error
     response.set_cookie(
         COOKIE,
         cookie,
@@ -763,20 +805,26 @@ async def send_message(
 
 @api.get("/reply", response_class=EventSourceResponse)
 async def follow_reply(
-    chats: ChatsOfApp, message_id: UnansweredOfCustomer
+    chats: ChatsOfApp, message_id: UnansweredOfCustomer, last_event_id: LastEventId = 0
 ) -> AsyncIterable[ServerSentEvent]:
-    """Stream the reply while Claude writes it, from its first event."""
-    async for event in chats.follow(message_id):
+    """Stream the reply while Claude writes it, from its first event.
+
+    A browser that lost the connection gets only what it missed. When there is
+    nothing to follow, the reply ended meanwhile.
+    """
+    if message_id is None:
+        yield THE_END
+        return
+    async for event in chats.follow(message_id, last_event_id):
         yield event
 
 
 @api.post("/decisions", status_code=status.HTTP_204_NO_CONTENT)
-async def decide(
+async def decide_change(
     decision: Decision, chats: ChatsOfApp, message_id: UnansweredOfCustomer
 ) -> None:
     """Make the change the customer was asked about, or leave the order as it was."""
-    running = chats.running(message_id)
-    if running is None or not running.decide(decision):
+    if message_id is None or not chats.decide(message_id, decision):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "No change waits for this.")
 
 
@@ -927,10 +975,15 @@ def only_one(lock: Lock) -> Iterator[bool]:
         yield free
 
 
-def create_app(client: anthropic.Anthropic, payments: Payments) -> FastAPI:
+def create_app(
+    client: anthropic.Anthropic,
+    payments: Payments,
+    stopping: Callable[[], bool] = lambda: False,
+) -> FastAPI:
     """The chat page and the API behind it.
 
-    The tickets are written with client, and the refunds go to payments. The
+    The tickets are written with client, and the refunds go to payments. While
+    stopping says that the server was told to stop, no message is taken. The
     last spans and metrics leave when the app closes, because the process may
     end with it.
     """
@@ -942,7 +995,9 @@ def create_app(client: anthropic.Anthropic, payments: Payments) -> FastAPI:
             open_tracer() as tracer,
             open_metrics(db) as metrics,
         ):
-            app.state.chats = chats = Chats(db, payments, tracer, metrics)
+            app.state.chats = chats = Chats(
+                db, payments, tracer, metrics, stopping
+            )
             chats.start()
             tidying = asyncio.create_task(keep_tidy(db, client, metrics))
             try:

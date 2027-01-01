@@ -37,9 +37,9 @@ class ConversationStore(SessionStore):
     It works in threads of its own. When the database is away, the SDK tries
     several times to save each piece, and the chat page must not stop for it.
 
-    With may_save, each piece is saved only while it says yes, in the same
-    transaction. A copy of the page whose message was taken by another one
-    must not add its half of a reply to the conversation.
+    With may_save, each piece and each state are saved only while it says yes,
+    in the same transaction. A copy of the page whose message was taken by
+    another one must not add its half of a reply to the conversation.
     """
 
     def __init__(
@@ -76,6 +76,20 @@ class ConversationStore(SessionStore):
                     )
                     for entry in entries
                 ],
+            )
+
+    def save_state(self, conversation_id: str, state: ConversationState) -> None:
+        """Save the state of a conversation, in place of the one it had."""
+        with self._db.connection() as conn:
+            if not self._may_save(conn):
+                return
+            conn.execute(
+                "INSERT INTO conversation_states "
+                "(session_id, context_tokens, policy_sent) VALUES (%s, %s, %s) "
+                "ON CONFLICT (session_id) DO UPDATE SET "
+                "context_tokens = excluded.context_tokens, "
+                "policy_sent = excluded.policy_sent",
+                (conversation_id, state.context_tokens, state.policy_sent),
             )
 
     def _load(self, key: SessionKey) -> list[SessionStoreEntry] | None:
@@ -117,19 +131,6 @@ def load_state(db: Database, conversation_id: str) -> ConversationState:
     if row is None:
         return ConversationState()
     return ConversationState(row["context_tokens"], row["policy_sent"])
-
-
-def save_state(db: Database, conversation_id: str, state: ConversationState) -> None:
-    """Save the state of a conversation, in place of the one it had."""
-    with db.connection() as conn:
-        conn.execute(
-            "INSERT INTO conversation_states "
-            "(session_id, context_tokens, policy_sent) VALUES (%s, %s, %s) "
-            "ON CONFLICT (session_id) DO UPDATE SET "
-            "context_tokens = excluded.context_tokens, "
-            "policy_sent = excluded.policy_sent",
-            (conversation_id, state.context_tokens, state.policy_sent),
-        )
 
 
 def add_email(db: Database, conversation_id: str, email: str, limit: int) -> bool:

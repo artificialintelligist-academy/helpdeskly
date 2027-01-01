@@ -70,23 +70,27 @@ def test_ask_does_not_call_claude_without_a_key(api_key, monkeypatch, capsys, va
     assert capsys.readouterr().err.startswith(f"{variable}: missing\n")
 
 
-def test_web_serves_the_page_only_to_this_computer(api_key, monkeypatch):
+def test_web_serves_the_page_only_to_this_computer_unless_told(api_key, monkeypatch):
     served = []
-    monkeypatch.setattr(
-        "helpdeskly.cli.uvicorn.run",
-        lambda app, *, host, port, **options: served.append((host, port)),
-    )
+
+    def run(server):
+        server.started = True
+        config = server.config
+        served.append((config.host, config.port, config.timeout_lame_duck))
+
+    monkeypatch.setattr("helpdeskly.cli.uvicorn.Server.run", run)
 
     assert main(["web"]) == 0
+    assert main(["web", "--host", "0.0.0.0", "--keep-serving", "5"]) == 0
 
-    assert served == [("127.0.0.1", 8000)]
+    assert served == [("127.0.0.1", 8000, 0), ("0.0.0.0", 8000, 5)]
 
 
-@pytest.mark.parametrize("revision", [None, "0001"], ids=["no tables", "old tables"])
+@pytest.mark.parametrize("revision", [None, "0002"], ids=["no tables", "old tables"])
 def test_web_does_not_start_without_the_last_migrations(
     api_key, monkeypatch, capsys, revision
 ):
-    monkeypatch.setattr("helpdeskly.cli.uvicorn.run", lambda *args, **options: None)
+    monkeypatch.setattr("helpdeskly.cli.uvicorn.Server.run", lambda server: None)
     with empty_database() as url:
         monkeypatch.setenv("HELPDESKLY_DATABASE_URL", url)
         if revision:

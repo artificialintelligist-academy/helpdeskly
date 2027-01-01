@@ -12,9 +12,11 @@ import re
 import socket
 import ssl
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -147,7 +149,7 @@ def cluster(tmp_path_factory):
 
 def in_sandbox(code, *args):
     """Run Python code where Helpdeskly runs, and return what it prints."""
-    return kubectl("exec", "web-0", "--", "python", "-c", code, *args).strip()
+    return kubectl("exec", "deployment/web", "--", "python", "-c", code, *args).strip()
 
 
 @contextmanager
@@ -352,6 +354,40 @@ def test_a_new_entrance_has_the_same_certificate():
 
 
 @pytest.mark.usefixtures("cluster")
+def test_a_new_version_of_the_page_starts_without_turning_anybody_away():
+    anybody = ssl._create_unverified_context()
+    both_are_new = threading.Event()
+
+    def visit():
+        """Open the page all the time until both copies are new."""
+        answers = set()
+        while not both_are_new.is_set():
+            answer = answer_to("GET", "/api/conversation", 30443, anybody)
+            answers.add(answer.status)
+        return answers
+
+    def pods():
+        names = kubectl("get", "pods", "--selector", "app=web", "--output", "name")
+        return set(names.split())
+
+    old = pods()
+    assert len(old) == 2
+    # Only for an instant do customers still go to a copy that stops, so one
+    # visitor alone may not find it.
+    with ThreadPoolExecutor(12) as visitors:
+        visits = [visitors.submit(visit) for _ in range(12)]
+        try:
+            kubectl("rollout", "restart", "deployment/web")
+            kubectl("rollout", "status", "deployment/web", "--timeout=300s")
+            # The old copies go on for a while after the new ones are ready.
+            kubectl("wait", "--for=delete", *old, "--timeout=60s")
+        finally:
+            both_are_new.set()
+    assert set().union(*(visit.result() for visit in visits)) == {200}
+    assert len(pods()) == 2
+
+
+@pytest.mark.usefixtures("cluster")
 def test_the_teams_lookups_read_the_same_database():
     code = """
 from helpdeskly import storage
@@ -364,10 +400,11 @@ with storage.open_database(storage.reader_url()) as db, db.connection() as conn:
 
 @pytest.mark.usefixtures("cluster")
 def test_new_pods_find_the_same_orders():
-    seed = ("exec", "web-0", "--", "helpdeskly", "seed")
+    seed = ("exec", "deployment/web", "--", "helpdeskly", "seed")
     assert kubectl(*seed) == "Added 5 test orders.\n"
 
-    kubectl("delete", "pod", "web-0", "database-0")
+    kubectl("delete", "pod", "database-0")
+    kubectl("delete", "pod", "--selector", "app=web")
     wait_until_ready()
 
     assert "already has orders" in kubectl(*seed)
