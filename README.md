@@ -207,7 +207,7 @@ Claude Code keeps transcripts as files in its own folder, which Helpdeskly delet
 
 **Claude Code runs only while it answers.** Each message starts it, goes on with the conversation from the database and stops it. Starting it takes about 0.1 seconds, and keeping one open for every customer who is thinking, or who left without saying so, would take about 130 MB each. Anthropic calls this a [hybrid session](https://code.claude.com/docs/en/agent-sdk/hosting#hybrid-sessions) and recommends it for customer support. That is why everything a conversation must remember is in the database.
 
-**The reply comes as Claude writes it**, with [server-sent events](https://fastapi.tiangolo.com/tutorial/server-sent-events/). What Claude writes before it uses a tool is not the reply, so the page removes it when the next response starts. At the end, the page reads the conversation again from the server, and there the reply has its sources. If the connection drops, the page keeps trying every 3 seconds and then shows the reply again from its start.
+**The reply comes as Claude writes it**, with [server-sent events](https://fastapi.tiangolo.com/tutorial/server-sent-events/). What Claude writes before it uses a tool is not the reply, so the page removes it when the next response starts. At the end, the page reads the conversation again from the server, and there the reply has its sources. If the connection drops, the browser connects again on its own and [goes on from where it was](#several-copies-of-the-page). When it cannot, the page says so and tries every 3 seconds.
 
 **A reply does not depend on the page that asked for it.** If the customer closes or reloads it, Claude finishes, and the reply is there when they come back. A conversation gets one reply at a time, so a message sent from another tab meanwhile is refused.
 
@@ -217,7 +217,7 @@ Claude Code keeps transcripts as files in its own folder, which Helpdeskly delet
 - **So every tool must be safe to run twice.** The second refund of a payment finds the first one, or the approval request that waits for a person. A handoff replaces the one of the same conversation that nobody has answered. An order that already goes to the new address has nothing to confirm.
 - **It does not go on for ever.** A message gets 3 attempts, because it may be the one that makes the server fall. It gets none once its conversation has ended, an hour after it was written: nobody expects that change by then. The customer is asked to send it again.
 - **Only a stop counts.** Ctrl+C stops Claude Code together with the server, and Claude Code can also fall on its own: in both cases the message goes back to the line. When the API fails, it was already tried several times, so the customer is asked to send the message again.
-- **A server that is told to stop ends what it is writing**, for up to 10 seconds, so a new version of the page does not cut the replies and pay for them twice. What is left goes back to the line at once.
+- **A server that is told to stop takes no more messages and ends what it is writing**, for 5 seconds, or 15 while the customer is looking at it, so a new version of the page does not cut the replies and pay for them twice. What is left goes back to the line at once.
 
 This is a small case of what is called durable execution. Programs such as [Temporal](https://temporal.io/) or [DBOS](https://docs.dbos.dev/architecture) save every step, so a job goes on from the last one. They are worth it for jobs that take hours, wait for days or have many steps that cost money. A reply takes seconds, so doing it again is simpler.
 
@@ -258,12 +258,17 @@ A shop that cannot stop has more than one server, so one can fall, or change to 
 - **A conversation has one message in the line.** The database itself makes sure (`UNIQUE`), also when two tabs send to two copies at the same instant.
 - **Only one files the tickets**, whichever comes first each hour, with [a lock](#what-only-one-at-a-time-can-do). Two at once would pay twice for each ticket.
 
-Each copy looks at the line once a second, and at once when the message reached that same copy. What Claude is writing is still in the memory of the copy that writes it. That is why there is one copy in [Kubernetes](#running-it-in-kubernetes) for now.
+And any copy serves any customer. A customer writes, and each request can reach another copy: the one that takes the message, the one that shows the reply and the one that gets the click on "Yes, change it". Before, what Claude was writing was in the memory of one copy. In the others the customer saw "Thinking…" until the end, without the two buttons, and after 2 minutes the change was lost. Now it is in the database, with the code in [`reply_events.py`](src/helpdeskly/reply_events.py):
+
+- **What the customer sees of a reply is saved ten times a second**, in the table `reply_events`: each piece of text, each tool and each question. It is deleted when the whole reply is saved. What the customer decides is saved too, in `confirmations`, and the copy that waits for it finds it there.
+- **The copies tell each other when to look**, with PostgreSQL's [`NOTIFY`](https://www.postgresql.org/docs/current/sql-notify.html), in [`news.py`](src/helpdeskly/news.py). The news only say that there is something new, and what it is, is in the tables. News can get lost, for example when the database restarts, so each copy also looks once a second. With Redis there would be one more program to run and to watch, and the shop does not need it: [DBOS](https://dbos.dev/blog/postgres-listen-notify-scalability) measured thousands of these pieces a second with PostgreSQL alone.
+- **A connection that drops goes on in another copy.** Each piece has a number. The browser connects again after half a second, says [the last number it got](https://html.spec.whatwg.org/multipage/server-sent-events.html#the-last-event-id-header) and gets only what comes after. The reply starts again from nothing only when the copy that fell was the one that wrote it.
+- **No customer is tied to a copy.** A load balancer can send each customer always to the same one ("sticky sessions"), but then the customers of a copy that falls lose their reply all the same.
 
 What the page does not do yet:
 
+- if the connection with the database drops just when a piece of a reply is saved, the customer can see that piece twice until the reply ends. The whole reply has it once;
 - without the [sandbox](#running-it-in-a-sandbox) or [Kubernetes](#running-it-in-kubernetes) there is no limit for each address, so do not open it to the internet;
-- with [several copies](#several-copies-of-the-page), a customer whose requests reach another copy gets the whole reply at the end, and cannot confirm a change;
 - without Kubernetes it has no HTTPS;
 - when the API refuses every request, for example because the account has spent its monthly limit, each customer waits half a minute before they are asked to send the message again.
 
@@ -514,10 +519,10 @@ The tables change with migrations, which [Alembic](https://alembic.sqlalchemy.or
 uv run helpdeskly migrate
 ```
 
-Docker Compose and Kubernetes run it before the page starts. A page of an older version may not know the new tables, so stop it first: Kubernetes already does, and with Docker Compose it is `docker compose --profile web stop web`. To change a table, make a new file, write the change in its `upgrade` and run `migrate`:
+Docker Compose and Kubernetes run it before the page starts. In Kubernetes the page of the version before goes on while the new one starts, so for a moment it works with the new tables. A new table or a new column that can be empty does not disturb it. Taking something away, or asking for more, takes two versions: the first one stops using it, and the second one deletes it. With Docker Compose, stop the page before with `docker compose --profile web stop web`. To change a table, make a new file, write the change in its `upgrade` and run `migrate`:
 
 ```bash
-uv run alembic revision --rev-id 0003 --message "customers have a name"
+uv run alembic revision --rev-id 0004 --message "customers have a name"
 ```
 
 A migration that a shop has already run never changes, or two shops would have different tables. There is no way back either: a mistake is fixed with another migration.
@@ -749,17 +754,17 @@ kind load docker-image helpdeskly --name helpdeskly
 kubectl apply --filename k8s/namespace.yaml
 sh k8s/keys.sh
 kubectl apply --kustomize .
-kubectl --namespace helpdeskly rollout status statefulset/web --timeout=5m
+kubectl --namespace helpdeskly rollout status deployment/web --timeout=5m
 kubectl --namespace helpdeskly rollout status deployment/entrance --timeout=5m
-kubectl --namespace helpdeskly exec web-0 -- helpdeskly seed
+kubectl --namespace helpdeskly exec deployment/web -- helpdeskly seed
 ```
 
-The chat page is at <https://helpdeskly.localhost>, on the ports 80 and 443 of this computer, a few seconds after the last command: that is what its certificate takes. The browser warns that it does not know who signed it, and [HTTPS](#https) explains why. Go on to the page from the warning's advanced options. Every command of Helpdeskly works after `kubectl --namespace helpdeskly exec --stdin --tty web-0 -- helpdeskly`, such as `handoffs`, `costs` or `chat`, except `pay-test-orders`: the shop's checkout and its key are not in the cluster, so nobody has paid for the test orders there. `kubectl --namespace helpdeskly logs web-0` shows the server's log.
+The chat page is at <https://helpdeskly.localhost>, on the ports 80 and 443 of this computer, a few seconds after the last command: that is what its certificate takes. The browser warns that it does not know who signed it, and [HTTPS](#https) explains why. Go on to the page from the warning's advanced options. Every command of Helpdeskly works after `kubectl --namespace helpdeskly exec --stdin --tty deployment/web -- helpdeskly`, such as `handoffs`, `costs` or `chat`, except `pay-test-orders`: the shop's checkout and its key are not in the cluster, so nobody has paid for the test orders there. `kubectl --namespace helpdeskly logs --selector app=web --prefix --follow` shows the log of both copies of the page, and which one says each thing.
 
 **Check that the walls are there.** Kubernetes takes the network's rules, but the cluster's network is what applies them, and one that does not says nothing. So ask the sandbox to go out to the internet:
 
 ```bash
-kubectl --namespace helpdeskly exec web-0 -- python -c "import socket; socket.create_connection(('1.1.1.1', 443), timeout=5)"
+kubectl --namespace helpdeskly exec deployment/web -- python -c "import socket; socket.create_connection(('1.1.1.1', 443), timeout=5)"
 ```
 
 It must end with `TimeoutError: timed out`. If it says nothing, it got out: the chat works, but without walls. The network of kind needs a recent Linux kernel. On Windows, `wsl --update` brings one. Where that is not possible, use another network that applies the rules, such as [Calico](https://docs.tigera.io/calico/latest/getting-started/kubernetes/kind).
@@ -777,10 +782,11 @@ It has the same programs as [the sandbox](#running-it-in-a-sandbox), except the 
 
 - **Each visitor has their own limit.** Kubernetes normally puts an address of its own in the place of the visitor's. The entrance limits [the messages of each address](#the-chat-page), so one visitor who wrote too much would leave all the others without a reply. `externalTrafficPolicy: Local`, in [`entrance.yaml`](k8s/entrance.yaml), [keeps the real one](https://kubernetes.io/docs/tutorials/services/source-ip/). When something else stands in front of the entrance, such as a cloud's HTTP load balancer, the entrance sees the address of that instead, and nginx has to be told [whom to believe](https://nginx.org/en/docs/http/ngx_http_realip_module.html).
 - **The sandbox does not even have DNS.** A program that goes wrong could send data out in the names it asks for. Kubernetes gives the addresses of the gateway, the relay and the database in variables, and it needs no others.
-- **There is one copy of the page.** The orders are in the database, but the replies being written are in the memory of the page, so a customer who reached [a second one](#several-copies-of-the-page) would not see them live. When its pod ends, Kubernetes starts it again. The page is gone for some seconds, connects again on its own and [answers what was waiting](#the-chat-page).
+- **There are two copies of the page**, and [any of them serves any customer](#several-copies-of-the-page). When one falls, the other goes on, and Kubernetes starts another one. For more customers, write a higher number in `replicas`, in [`web.yaml`](k8s/web.yaml).
+- **A new version comes in without closing the shop.** Kubernetes starts a new copy, waits until it answers and only then stops an old one. It tells the old one to stop and, at the same time, the rest of the cluster that no customer must go there. For a moment some still do, so the copy serves for 5 seconds more (`--keep-serving`), which uvicorn calls a [lame duck](https://github.com/Kludex/uvicorn/blob/main/docs/server-behavior.md#lame-duck). In a test, 12 visitors open the page all the time while both copies change, and nobody is turned away. Without those 5 seconds, some of them get an error.
 - **The image stays on this computer.** It is built here and loaded into the cluster. A real shop keeps it in a private registry, because Claude Code is inside it.
 
-After changing the code, build and load the image again and run `kubectl --namespace helpdeskly rollout restart statefulset/web`. After changing a file of `k8s/` or `sandbox/`, run `kubectl apply --kustomize .` again. A cluster from before the shop had PostgreSQL has to be deleted and made again, because Kubernetes does not let a StatefulSet change its disks.
+After changing the code, build and load the image again and run `kubectl --namespace helpdeskly rollout restart deployment/web`. After changing a file of `k8s/` or `sandbox/`, run `kubectl apply --kustomize .` again. A cluster from when there was one copy of the page still has it, as a StatefulSet, next to the new ones: delete it with `kubectl --namespace helpdeskly delete statefulset/web`. A cluster from before the shop had PostgreSQL has to be deleted and made again, because Kubernetes does not let a StatefulSet change its disks.
 
 Jaeger, Prometheus and the mailbox have no sign-in, so no port of theirs is open. This opens the mailbox's, at <http://localhost:8025>, until Ctrl+C. The others are `service/jaeger 16686` and `service/prometheus 9090`:
 
@@ -802,6 +808,7 @@ What it does not do yet:
 - HTTPS ends at the entrance. From there to `web`, inside the cluster, nothing is encrypted. With more than one machine, some companies encrypt that part too;
 - nobody tells the team when a certificate cannot be renewed. nginx tries again on its own and writes why in `kubectl --namespace helpdeskly logs deployment/entrance --container nginx`;
 - on Docker Desktop, everybody who comes from this computer has the same address. In a server each visitor has their own;
+- both copies of the page are on the same machine, because kind has only one. In a cluster with more, Kubernetes puts them apart when it can, and a [PodDisruptionBudget](https://kubernetes.io/docs/tasks/run-application/configure-pdb/) keeps one when a machine has to be emptied;
 - the database is on the disk of one machine. If that machine is lost, so is the database. A real shop rents one from its cloud and leaves [`database.yaml`](k8s/database.yaml) out, as [The database](#the-database) says;
 - between `web` and the database nothing is encrypted either. With a database outside the cluster, its address has to ask for it, with [`sslmode=verify-full`](https://www.postgresql.org/docs/current/libpq-ssl.html);
 - whoever can read the Secrets of the cluster can read the keys. A company keeps them in a vault, such as its cloud's, and the cluster takes them from there;

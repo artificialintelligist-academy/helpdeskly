@@ -26,7 +26,6 @@ from claude_agent_sdk import (
     PermissionResultAllow,
     PermissionResultDeny,
     ResultMessage,
-    SessionStore,
     StreamEvent,
     SystemMessage,
     ToolPermissionContext,
@@ -42,7 +41,11 @@ from helpdeskly.client import (
     TIMEOUT_SECONDS,
     Effort,
 )
-from helpdeskly.conversations import ConversationState, load_state, save_state
+from helpdeskly.conversations import (
+    ConversationState,
+    ConversationStore,
+    load_state,
+)
 from helpdeskly.guards import email_guard
 from helpdeskly.payments import (
     CHECKOUT_KEY_VARIABLE,
@@ -277,7 +280,7 @@ def agent_options(
     effort: Effort,
     confirm: Confirm,
     conversation_id: str,
-    store: SessionStore | None = None,
+    store: ConversationStore | None = None,
     resume: bool = False,
     max_retries: int = MAX_RETRIES,
     tool_failed: ToolFailed = count_nothing,
@@ -371,15 +374,14 @@ class Conversation:
         model: str = MODEL,
         effort: Effort = REPLY_EFFORT,
         confirm: Confirm = never_confirm,
-        store: SessionStore | None = None,
+        store: ConversationStore | None = None,
         resume: str | None = None,
         new_id: str | None = None,
         max_retries: int = MAX_RETRIES,
         tool_failed: ToolFailed = count_nothing,
     ) -> None:
         self.model = model
-        self._db = db
-        self._kept = store is not None
+        self._store = store
         self.id = resume or new_id or str(uuid.uuid4())
         # A conversation that goes on may already have the policy in it.
         self._state = load_state(db, resume) if resume else ConversationState()
@@ -404,8 +406,8 @@ class Conversation:
     def _set_state(self, state: ConversationState) -> None:
         """Remember the state, also for another day when the conversation is kept."""
         self._state = state
-        if self._kept:
-            save_state(self._db, self.id, state)
+        if self._store is not None:
+            self._store.save_state(self.id, state)
 
     async def __aenter__(self) -> Self:
         try:

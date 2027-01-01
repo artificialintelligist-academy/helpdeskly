@@ -36,6 +36,9 @@ TIMEOUTS = {
     # middle of a transaction, or its locks would stop all the others for hours.
     "options": f"-c idle_in_transaction_session_timeout={TIMEOUT_SECONDS}s",
 }
+# What psycopg raises while the database cannot save anything: it does not answer,
+# or it only lets read, as when another computer takes the place of the one that fell.
+AWAY = (psycopg.OperationalError, psycopg.errors.ReadOnlySqlTransaction)
 
 type Connection = psycopg.Connection[DictRow]
 # The connections of a program to the database, which its threads share. Each

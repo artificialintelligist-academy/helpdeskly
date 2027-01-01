@@ -37,7 +37,7 @@ from fakes import (
 )
 from opentelemetry.proto.trace.v1.trace_pb2 import Status
 
-from helpdeskly import agent, storage, web
+from helpdeskly import storage, web
 from helpdeskly.agent import COMPACTION_INSTRUCTIONS
 from helpdeskly.cli import main
 from helpdeskly.client import MAX_RETRIES, make_client
@@ -53,6 +53,7 @@ from helpdeskly.web import (
     API_RETRIES,
     MAX_MESSAGE_CHARACTERS,
     MAX_MESSAGES_PER_HOUR,
+    RECONNECT_MILLISECONDS,
     RETRY_AFTER_SECONDS,
     create_app,
     file_tickets,
@@ -61,22 +62,37 @@ from helpdeskly.web import (
 FOLLOW_UP = "And when will it arrive?"
 REFUND_REQUEST = "Order 1045 was cancelled. Please give me my money back."
 CHANGE_REQUEST = "Please send order 1044 to Calle Mayor 5, 28013 Madrid."
+# What the page gets from a database that does not answer, or that only lets read.
+AWAY = [
+    psycopg.OperationalError("connection refused"),
+    psycopg.errors.ReadOnlySqlTransaction("read-only transaction"),
+]
 
 
 class ShopServer:
     """The page of the test shop, on a port that stays the same when it restarts."""
 
     def __init__(self) -> None:
+        self.keep_serving = 0
         self.stripe = FakeStripe()
         self._thread: threading.Thread | None = None
         self._listener = socket.create_server(("127.0.0.1", 0))
         self.url = f"http://127.0.0.1:{self._listener.getsockname()[1]}"
 
     def start(self) -> None:
-        app = create_app(make_client(), payments(self.stripe))
+        app = create_app(
+            make_client(),
+            payments(self.stripe),
+            stopping=lambda: self._server.should_exit,
+        )
         # A page that is being followed does not hold the server back.
         self._server = uvicorn.Server(
-            uvicorn.Config(app, log_level="warning", timeout_graceful_shutdown=1)
+            uvicorn.Config(
+                app,
+                log_level="warning",
+                timeout_lame_duck=self.keep_serving,
+                timeout_graceful_shutdown=1,
+            )
         )
         self._thread = threading.Thread(
             target=self._server.run, kwargs={"sockets": [self._listener.dup()]}
@@ -107,6 +123,7 @@ def shop(fake_api, monkeypatch):
     server.start()
     yield server
     fake_api.ready.set()
+    fake_api.go_on.set()
     server.stop()
     server.close()
 
@@ -167,24 +184,34 @@ def chat(browser, *texts):
     return messages
 
 
-def follow(browser):
-    """Follow the reply being written: each event comes as soon as it happens."""
-    request = browser.build_request("GET", "/api/reply")
+def follow(browser, after=None):
+    """Follow the reply being written: each event comes as soon as it happens.
+
+    With after, as a browser that connects again and says the last event it got.
+    """
+    headers = {} if after is None else {"Last-Event-ID": after}
+    request = browser.build_request("GET", "/api/reply", headers=headers)
     response = browser.send(request, stream=True)
     assert response.status_code == 200
     return events_of(response)
 
 
 def events_of(response):
+    for name, data, _ in events_with_ids(response):
+        yield name, data
+
+
+def events_with_ids(response):
     with closing(response):
         event = {}
         for line in response.iter_lines():
             name, _, value = line.partition(": ")
             if line:
                 event[name] = value
-            elif event:
-                yield event["event"], json.loads(event["data"])
-                event = {}
+                continue
+            if "event" in event:
+                yield event["event"], json.loads(event["data"]), event.get("id")
+            event = {}
 
 
 def test_the_page_can_only_use_what_the_shop_serves(browser):
@@ -275,19 +302,19 @@ def test_the_id_of_a_conversation_does_not_open_it(fake_api, browser, shop_url):
 
 
 def test_the_reply_comes_while_claude_writes_it(fake_api, browser):
-    fake_api.ready.clear()
+    fake_api.go_on.clear()
     fake_api.reply(tool_call(find_order_call("toolu_01A", 1042)), reply(ORDER_ANSWER))
     send(browser)
     events = follow(browser)
-    fake_api.ready.set()
 
-    assert list(events) == [
+    assert [next(events) for _ in range(4)] == [
         ("start", {}),
         ("tool", {}),
         ("start", {}),
         ("text", {"text": ORDER_ANSWER}),
-        ("end", {}),
     ]
+    fake_api.go_on.set()
+    assert list(events) == [("end", {})]
 
 
 def test_a_page_opened_halfway_gets_the_reply_from_its_first_event(fake_api, browser):
@@ -308,6 +335,7 @@ def test_a_page_opened_halfway_gets_the_reply_from_its_first_event(fake_api, bro
 def test_the_customer_confirms_a_change_in_the_page(
     fake_api, browser, confirmed, address
 ):
+    fake_api.go_on.clear()
     fake_api.reply(tool_call(change_address_call("toolu_01A")), reply("Noted."))
     send(browser, CHANGE_REQUEST)
     events = follow(browser)
@@ -321,7 +349,8 @@ def test_the_customer_confirms_a_change_in_the_page(
         "old_address": MARCO_ADDRESS,
         "new_address": NEW_ADDRESS,
     }
-    assert ("decided", {"id": decision["id"]}) in list(events)
+    assert ("decided", {"id": decision["id"]}) in events
+    fake_api.go_on.set()
     assert answered(browser) == [(CHANGE_REQUEST, "Noted.")]
     with storage.open_database() as db, db.connection() as conn:
         assert storage.get_order(conn, 1044).delivery_address == address
@@ -346,10 +375,15 @@ def test_a_decision_nobody_waits_for_is_refused(fake_api, browser):
     assert response.status_code == 404
 
 
-def test_a_conversation_gets_one_reply_at_a_time(fake_api, browser):
+def test_a_conversation_gets_one_reply_at_a_time_also_past_the_limits(
+    fake_api, browser, monkeypatch
+):
+    monkeypatch.setattr("helpdeskly.web.MAX_WAITING", 1)
+    monkeypatch.setattr("helpdeskly.web.MAX_MESSAGES_PER_HOUR", 1)
     fake_api.ready.clear()
     fake_api.reply(reply(ANSWER))
     send(browser)
+    monkeypatch.setattr("helpdeskly.web.MAX_WAITING", 0)
 
     response = browser.post("/api/messages", json={"text": FOLLOW_UP})
     fake_api.ready.set()
@@ -616,7 +650,7 @@ def test_no_message_waits_for_ever_when_the_database_is_away_for_a_moment(
     fake_api, browser, monkeypatch, save, answer, shown
 ):
     saved = getattr(web, save)
-    away = [psycopg.OperationalError("connection refused")] * 2
+    away = list(AWAY)
 
     def save_when_it_is_back(*args):
         if away:
@@ -637,14 +671,14 @@ def test_no_message_waits_for_ever_when_the_database_is_away_for_a_moment(
     [
         ("web.take_message", psycopg.OperationalError("connection refused")),
         ("web.take_message", RuntimeError("can't start new thread")),
-        ("agent.save_state", psycopg.OperationalError("connection refused")),
+        ("store.save_state", psycopg.OperationalError("connection refused")),
     ],
 )
 def test_a_message_waits_while_the_server_cannot_answer_it(
     fake_api, browser, monkeypatch, step, problem
 ):
     module, name = step.split(".")
-    module = {"web": web, "agent": agent}[module]
+    module = {"web": web, "store": web.ConversationStore}[module]
     working = getattr(module, name)
     away = [problem]
 
@@ -797,21 +831,184 @@ def test_a_copy_that_starts_leaves_the_others_their_messages(
     assert len(fake_api.requests) == 1
 
 
-def test_a_customer_who_reaches_another_copy_gets_the_whole_reply_at_the_end(
+def test_any_copy_shows_the_reply_and_takes_the_decision(
     fake_api, browser, other_shop
 ):
-    fake_api.ready.clear()
-    fake_api.reply(reply(ANSWER))
-    send(browser)
+    fake_api.go_on.clear()
+    fake_api.reply(tool_call(change_address_call("toolu_01A")), reply("Noted."))
+    send(browser, CHANGE_REQUEST)
     wait_for_requests(fake_api, 1)
     other_shop.start()
 
     with through(other_shop, browser) as other:
         events = follow(other)
-        fake_api.ready.set()
+        change = next(data for name, data in events if name == "confirm")
+        decision = {"id": change["id"], "confirmed": True}
+        assert other.post("/api/decisions", json=decision).status_code == 204
+        # The page that is open in the first copy may have it too.
+        assert browser.post("/api/decisions", json=decision).status_code == 404
 
+        assert ("text", {"text": "Noted."}) in events
+        fake_api.go_on.set()
         assert list(events) == [("end", {})]
+        assert answered(other) == [(CHANGE_REQUEST, "Noted.")]
+    with storage.open_database() as db, db.connection() as conn:
+        assert storage.get_order(conn, 1044).delivery_address == NEW_ADDRESS
+
+
+def test_a_browser_that_connects_again_gets_only_what_it_missed(
+    fake_api, browser, other_shop
+):
+    fake_api.go_on.clear()
+    fake_api.reply(tool_call(find_order_call("toolu_01A", 1042)), reply(ORDER_ANSWER))
+    send(browser)
+    request = browser.build_request("GET", "/api/reply")
+    events = events_with_ids(browser.send(request, stream=True))
+    seen = [next(events) for _ in range(3)]
+    events.close()
+    other_shop.start()
+
+    with through(other_shop, browser) as other:
+        again = follow(other, after=seen[-1][2])
+        fake_api.go_on.set()
+
+        assert [name for name, _, _ in seen] == ["start", "tool", "start"]
+        assert next(again) == ("text", {"text": ORDER_ANSWER})
+
+
+def test_a_reply_comes_at_once_because_the_copies_tell_each_other(
+    fake_api, browser, other_shop, monkeypatch
+):
+    monkeypatch.setattr("helpdeskly.news.LOOK_EVERY_SECONDS", 60)
+    # The looks that began before the change last a second at most.
+    time.sleep(1)
+    other_shop.start()
+    fake_api.reply(tool_call(change_address_call("toolu_01A")), reply("Noted."))
+    started = time.monotonic()
+
+    with through(other_shop, browser) as other:
+        send(browser, CHANGE_REQUEST)
+        change = next(data for name, data in follow(browser) if name == "confirm")
+        other.cookies = browser.cookies
+        other.post("/api/decisions", json={"id": change["id"], "confirmed": True})
+        assert answered(other) == [(CHANGE_REQUEST, "Noted.")]
+
+    assert time.monotonic() - started < 30
+
+
+def test_the_news_that_get_lost_only_make_the_customer_wait_a_little(
+    fake_api, monkeypatch, request
+):
+    monkeypatch.setattr("helpdeskly.news.News.listen", lambda news, loop: None)
+    browser = request.getfixturevalue("browser")
+    fake_api.go_on.clear()
+    fake_api.reply(tool_call(change_address_call("toolu_01A")), reply("Noted."))
+
+    send(browser, CHANGE_REQUEST)
+    events = follow(browser)
+    change = next(data for name, data in events if name == "confirm")
+    browser.post("/api/decisions", json={"id": change["id"], "confirmed": True})
+
+    assert ("text", {"text": "Noted."}) in events
+
+
+@pytest.mark.parametrize("problem", AWAY, ids=["away", "read-only"])
+@pytest.mark.parametrize("step", ["ask_to_confirm", "is_decided", "end_question"])
+def test_a_change_is_made_although_the_database_was_away_for_a_moment(
+    fake_api, browser, monkeypatch, step, problem
+):
+    work, away = getattr(web, step), [problem]
+
+    def work_when_it_is_back(*args):
+        if away:
+            raise away.pop()
+        return work(*args)
+
+    monkeypatch.setattr(web, step, work_when_it_is_back)
+    fake_api.reply(tool_call(change_address_call("toolu_01A")), reply("Noted."))
+    send(browser, CHANGE_REQUEST)
+    change = next(data for name, data in follow(browser) if name == "confirm")
+    browser.post("/api/decisions", json={"id": change["id"], "confirmed": True})
+
+    assert answered(browser) == [(CHANGE_REQUEST, "Noted.")]
+    assert away == []
+    with storage.open_database() as db, db.connection() as conn:
+        assert storage.get_order(conn, 1044).delivery_address == NEW_ADDRESS
+
+
+@pytest.mark.parametrize("problem", AWAY, ids=["away", "read-only"])
+def test_what_the_customer_sees_waits_for_the_database_too(
+    fake_api, browser, monkeypatch, problem
+):
+    save, away = web.add_events, [problem]
+
+    def save_when_it_is_back(*args):
+        if away:
+            raise away.pop()
+        return save(*args)
+
+    monkeypatch.setattr(web, "add_events", save_when_it_is_back)
+    fake_api.go_on.clear()
+    fake_api.reply(reply(ANSWER))
+    send(browser)
+    events = follow(browser)
+
+    assert [next(events) for _ in range(2)] == [
+        ("start", {}),
+        ("text", {"text": ANSWER}),
+    ]
+
+
+def test_a_copy_that_is_stopping_serves_but_takes_no_messages(
+    fake_api, shop, browser, other_shop
+):
+    shop.stop()
+    shop.keep_serving = 3
+    shop.start()
+    fake_api.reply(reply(ANSWER))
+    stopping = threading.Thread(target=shop.stop)
+    stopping.start()
+    time.sleep(0.5)
+
+    send(browser)
+    # As soon as it would have taken the message, and more.
+    time.sleep(1.5)
+    assert conversation(browser)["answering"]
+    assert fake_api.requests == []
+
+    other_shop.start()
+    stopping.join()
+    with through(other_shop, browser) as other:
         assert answered(other) == [(QUESTION, ANSWER)]
+
+
+@pytest.mark.parametrize("problem", AWAY, ids=["away", "read-only"])
+def test_a_copy_stops_well_when_the_database_is_away(
+    fake_api, traces, shop, browser, monkeypatch, caplog, problem
+):
+    def away(*args):
+        raise problem
+
+    monkeypatch.setattr(web, "let_go", away)
+    fake_api.hold_from = 1
+    fake_api.reply(reply("Never read."))
+    send(browser)
+    wait_for_requests(fake_api, 1)
+
+    shop.stop()
+
+    assert any("were not put back" in message for message in caplog.messages)
+    # What comes after in the stop is done too: the last traces leave.
+    assert "reply" in [span.name for span in traces.spans]
+
+
+def test_the_browser_is_told_when_to_connect_again(fake_api, browser):
+    fake_api.ready.clear()
+    fake_api.reply(reply(ANSWER))
+    send(browser)
+
+    with browser.stream("GET", "/api/reply") as response:
+        assert next(response.iter_lines()) == f"retry: {RECONNECT_MILLISECONDS}"
 
 
 def test_a_copy_that_stops_ends_the_reply_it_is_writing(
@@ -1239,7 +1436,7 @@ def test_the_page_answers_when_the_server_can_start_no_more_threads(
         patch.setattr(threading.Thread, "start", no_more_threads)
 
         assert conversation(browser) == {"messages": [], "answering": False}
-        assert browser.get("/api/reply").status_code == 404
+        assert list(follow(browser)) == [("end", {})]
 
 
 def test_a_customer_is_turned_away_when_the_line_is_full_and_counted(

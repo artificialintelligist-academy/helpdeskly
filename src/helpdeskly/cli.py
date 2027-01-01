@@ -6,6 +6,7 @@ import logging
 import os
 import sys
 from collections.abc import Sequence
+from contextlib import suppress
 from decimal import Decimal
 from pathlib import Path
 
@@ -57,6 +58,7 @@ from helpdeskly.payments import (
     pay,
 )
 from helpdeskly.pricing import dollars
+from helpdeskly.reply_events import progress_of
 from helpdeskly.seed import add_test_orders
 from helpdeskly.ticket_writer import (
     TicketNotFiled,
@@ -65,7 +67,6 @@ from helpdeskly.ticket_writer import (
     write_ticket,
 )
 from helpdeskly.tools import AddressChange
-from helpdeskly.unanswered import count_waiting
 from helpdeskly.web import create_app
 
 logger = logging.getLogger("helpdeskly")
@@ -76,7 +77,7 @@ CONFIRM_PROMPT = "Confirm? [y/N] "
 YES = ("y", "yes")
 WEB_HOST = "127.0.0.1"
 WEB_PORT = 8000
-# How long a reply that is being written may take to end when the page stops.
+# How long the requests that are open may take to end when the page stops.
 WEB_SHUTDOWN_SECONDS = 10
 
 
@@ -381,22 +382,37 @@ def web(
     stripe_client: stripe.StripeClient | None,
     host: str,
     port: int,
+    keep_serving: int,
 ) -> int:
-    """Serve the chat page until someone stops it with Ctrl+C."""
+    """Serve the chat page until someone stops it with Ctrl+C.
+
+    When it is told to stop, it goes on for keep_serving seconds, so whoever
+    shares out the customers among several copies has time to notice.
+    """
     if not keys_are_set(*AGENT_KEYS):
         return 1
     # The page opens the database on its own. This says first, and clearly, if
     # there is none or its tables are missing or old.
     with storage.open_database() as db:
-        count_waiting(db)
-    uvicorn.run(
-        create_app(client or make_client(), payments_of(stripe_client)),
-        host=host,
-        port=port,
-        server_header=False,
-        timeout_graceful_shutdown=WEB_SHUTDOWN_SECONDS,
+        progress_of(db, message_id=0)
+    app = create_app(
+        client or make_client(),
+        payments_of(stripe_client),
+        stopping=lambda: server.should_exit,
     )
-    return 0
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host=host,
+            port=port,
+            server_header=False,
+            timeout_lame_duck=keep_serving,
+            timeout_graceful_shutdown=WEB_SHUTDOWN_SECONDS,
+        )
+    )
+    with suppress(KeyboardInterrupt):
+        server.run()
+    return 0 if server.started else 1
 
 
 def tickets() -> int:
@@ -557,6 +573,16 @@ def main(
         type=int,
         help="the port to listen on (default: %(default)s)",
     )
+    web_command.add_argument(
+        "--keep-serving",
+        default=0,
+        type=int,
+        metavar="SECONDS",
+        help=(
+            "when told to stop, serve this much longer, until a load balancer "
+            "notices (default: %(default)s)"
+        ),
+    )
     commands.add_parser(
         "migrate", help="create the tables of the database, or bring them up to date"
     )
@@ -620,7 +646,9 @@ def run(
     if args.command == "chat":
         return chat(client, stripe_client, args.resume)
     if args.command == "web":
-        return web(client, stripe_client, args.host, args.port)
+        return web(
+            client, stripe_client, args.host, args.port, args.keep_serving
+        )
     if args.command == "migrate":
         return migrate_database()
     if args.command == "seed":

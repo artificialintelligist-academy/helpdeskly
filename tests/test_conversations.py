@@ -11,7 +11,6 @@ from helpdeskly.conversations import (
     ConversationStore,
     add_email,
     forget_old_conversations,
-    save_state,
 )
 from helpdeskly.handoffs import hand_off, mark_answered, open_handoffs
 
@@ -83,7 +82,7 @@ def test_conversations_untouched_for_30_days_are_forgotten():
         for session_id, days in [("old", 31), ("recent", 29)]:
             key = {**KEY, "session_id": session_id}
             asyncio.run(store.append(key, [{"type": "user", "uuid": session_id}]))
-            save_state(db, session_id, ConversationState(1200, policy_sent=True))
+            store.save_state(session_id, ConversationState(1200, policy_sent=True))
             add_email(db, session_id, "lucia.martin@example.com", limit=3)
             with db.connection() as conn:
                 conn.execute(

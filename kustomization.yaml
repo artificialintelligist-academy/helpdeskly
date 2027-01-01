@@ -47,7 +47,7 @@ patches:
       kind: Deployment|StatefulSet
   # walls.yaml knows only the first container of a pod, and web has two more.
   - target:
-      kind: StatefulSet
+      kind: Deployment
       name: web
     patch: |-
       - op: copy

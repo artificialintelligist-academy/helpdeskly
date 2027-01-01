@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from psycopg.errors import UniqueViolation
 
 from helpdeskly.conversations import CONVERSATION_ENDS_AFTER_MINUTES
+from helpdeskly.news import LINE, tell
 from helpdeskly.storage import Connection, Database
 
 # A message that makes the server fall must not make it fall for ever.
@@ -72,6 +73,7 @@ def add_message(db: Database, conversation_id: str, question: str) -> None:
                 "WHERE session_id = %s",
                 (message_id, conversation_id, conversation_id),
             )
+            tell(conn, LINE)
     except UniqueViolation as error:
         raise StillAnswering from error
 
@@ -84,32 +86,6 @@ def unanswered_message(db: Database, conversation_id: str) -> int | None:
             (conversation_id,),
         ).fetchone()
     return row and row["message_id"]
-
-
-@dataclass(frozen=True)
-class Place:
-    """Where a message is: waiting in the line, with others before it, or not."""
-
-    waiting: bool
-    ahead: int
-
-
-def place_of(db: Database, message_id: int) -> Place | None:
-    """Where a message without a reply is, or None when it is over.
-
-    A message is usually taken at once, so it counts as waiting only when it
-    has been in the line for a second.
-    """
-    with db.connection() as conn:
-        row = conn.execute(
-            "SELECT held_until IS NULL AND stored_at < now() - interval '1 second' "
-            "AS waiting, (SELECT COUNT(*) FROM unanswered_messages "
-            "WHERE held_until IS NULL AND message_id < %s) AS ahead "
-            "FROM unanswered_messages JOIN web_messages ON id = message_id "
-            "WHERE message_id = %s",
-            (message_id, message_id),
-        ).fetchone()
-    return row and Place(**row)
 
 
 def count_waiting(db: Database) -> int:
@@ -131,7 +107,8 @@ def take_message(db: Database, fallen_too: bool = True) -> UnansweredMessage | N
     Each attempt answers the whole message from the start. What an earlier
     one left in the conversation is deleted, or Claude would read the
     question twice. The state goes too, because it may count what was
-    deleted: without it, the returns policy is sent again.
+    deleted: without it, the returns policy is sent again. And so does what
+    the customer saw of that attempt, with any change that waited for them.
     """
     with db.connection() as conn:
         taken = conn.execute(
@@ -155,6 +132,8 @@ def take_message(db: Database, fallen_too: bool = True) -> UnansweredMessage | N
             taken["attempts"],
             taken["waited"],
         )
+        for table in ("reply_events", "confirmations"):
+            conn.execute(f"DELETE FROM {table} WHERE message_id = %s", (message.id,))
         deleted = conn.execute(
             "DELETE FROM conversation_entries WHERE session_id = %s AND id > %s",
             (message.conversation_id, taken["last_entry_id"]),
@@ -164,6 +143,7 @@ def take_message(db: Database, fallen_too: bool = True) -> UnansweredMessage | N
                 "DELETE FROM conversation_states WHERE session_id = %s",
                 (message.conversation_id,),
             )
+        tell(conn, LINE)
     return message
 
 
@@ -199,14 +179,16 @@ def still_ours(message: UnansweredMessage, conn: Connection) -> bool:
     return row is not None
 
 
-def let_go(db: Database, message: UnansweredMessage) -> None:
-    """Put the message back in the line, for whichever copy is free."""
+def let_go(db: Database, *messages: UnansweredMessage) -> None:
+    """Put the messages back in the line, for whichever copy is free."""
     with db.connection() as conn:
         conn.execute(
             "UPDATE unanswered_messages SET held_until = NULL "
-            "WHERE message_id = %s AND attempts = %s",
-            (message.id, message.attempt),
+            "WHERE (message_id, attempts) IN "
+            "(SELECT * FROM unnest(%s::bigint[], %s::integer[]))",
+            ([m.id for m in messages], [m.attempt for m in messages]),
         )
+        tell(conn, LINE)
 
 
 def save_reply(db: Database, message: UnansweredMessage, reply: str) -> bool:
@@ -237,4 +219,5 @@ def _leave_the_line(conn: Connection, message: UnansweredMessage) -> bool:
         "DELETE FROM unanswered_messages WHERE message_id = %s AND attempts = %s",
         (message.id, message.attempt),
     )
+    tell(conn, message.id)
     return left.rowcount == 1
