@@ -63,7 +63,7 @@ from helpdeskly.conversations import (
 )
 from helpdeskly.measures import Stopwatch, save_measures
 from helpdeskly.metrics import Metrics, open_metrics
-from helpdeskly.news import LINE, News
+from helpdeskly.news import LINE, LOOK_EVERY_SECONDS, News
 from helpdeskly.payments import Payments
 from helpdeskly.pricing import Bill, metered
 from helpdeskly.reply_events import (
@@ -241,9 +241,12 @@ class RunningReply:
             events, self._unsaved = self._unsaved, []
             try:
                 await run_in(self._threads, add_events, self._db, self._message, events)
-            except psycopg.OperationalError as error:
+            except psycopg.Error as error:
+                # Any error, because without this task a question to the customer
+                # would never be shown, and they could not confirm it.
                 logger.error("The customer does not see the reply yet. %s", error)
                 self._unsaved = events + self._unsaved
+                await asyncio.sleep(LOOK_EVERY_SECONDS)
 
     def watch(self, event: dict[str, Any]) -> None:
         """Pass on what the customer may see of the API's stream.
@@ -278,7 +281,7 @@ class RunningReply:
             pass
         finally:
             self.stopwatch.leave_out(time.perf_counter() - asked)
-        confirmed = await run_in(self._threads, end_question, self._db, change_id)
+        confirmed = await self._end_question(change_id)
         self._add("decided", {"id": change_id})
         return confirmed
 
@@ -293,6 +296,18 @@ class RunningReply:
                 except psycopg.OperationalError as error:
                     logger.error("The customer's decision cannot be read. %s", error)
                 await bell.wait()
+
+    async def _end_question(self, change_id: str) -> bool:
+        """Read what the customer decided, also when the database is away for a while.
+
+        They may have said yes, and then the change has to be made.
+        """
+        while True:
+            try:
+                return await run_in(self._threads, end_question, self._db, change_id)
+            except psycopg.OperationalError as error:
+                logger.error("The customer's decision cannot be read. %s", error)
+                await asyncio.sleep(LOOK_EVERY_SECONDS)
 
 
 class Chats:
