@@ -29,8 +29,8 @@ from fakes import (
     without_cache_control,
 )
 
-from helpdeskly import storage
-from helpdeskly.agent import (
+from helpdeskly.agent.client import MODEL
+from helpdeskly.agent.conversation import (
     REPLY_EFFORT,
     SYSTEM_PROMPT,
     Conversation,
@@ -38,16 +38,17 @@ from helpdeskly.agent import (
     never_confirm,
     not_confirmed_message,
 )
-from helpdeskly.cli import main
-from helpdeskly.client import MODEL
-from helpdeskly.conversations import ConversationStore
-from helpdeskly.guards import (
+from helpdeskly.agent.guards import (
     too_many_emails_message,
     too_many_failed_lookups_message,
 )
-from helpdeskly.seed import MARCO_ADDRESS
-from helpdeskly.tickets import Category
-from helpdeskly.tools import SHOP_TOOLS, AddressChange, track_shipment
+from helpdeskly.agent.tools import SHOP_TOOLS, AddressChange, track_shipment
+from helpdeskly.chat.conversations import ConversationStore
+from helpdeskly.cli import main
+from helpdeskly.db import storage
+from helpdeskly.shop.orders import get_order
+from helpdeskly.shop.seed import MARCO_ADDRESS
+from helpdeskly.shop.tickets import Category, count_tickets
 
 ADDRESS_ANSWER = "Done: order 1044 will go to Calle Mayor 5, 28013 Madrid."
 REFUND_ANSWER = "Done: we have refunded the 9.50 EUR of order 1045 to your card."
@@ -60,7 +61,7 @@ def ask(question=QUESTION):
 
 def no_tickets():
     with storage.open_database() as db:
-        return storage.count_tickets(db) == dict.fromkeys(Category, 0)
+        return count_tickets(db) == dict.fromkeys(Category, 0)
 
 
 def test_ask_sends_the_question_with_the_shop_instructions(fake_api):
@@ -275,7 +276,7 @@ def ask_to_change_the_address(fake_api, monkeypatch, capsys, typed, call=None):
     )
     ask()
     with storage.open_database() as db, db.connection() as conn:
-        return storage.get_order(conn, 1044).delivery_address
+        return get_order(conn, 1044).delivery_address
 
 
 def sent_back(fake_api):
@@ -464,7 +465,7 @@ def test_ask_does_not_ask_to_confirm_a_change_with_a_fourth_email(
 
     assert capsys.readouterr().out == ANSWER + "\n"
     with storage.open_database() as db, db.connection() as conn:
-        assert storage.get_order(conn, 1044).delivery_address == MARCO_ADDRESS
+        assert get_order(conn, 1044).delivery_address == MARCO_ADDRESS
 
 
 def test_ask_blocks_an_order_guessed_across_conversations(
@@ -500,7 +501,7 @@ def test_ask_blocks_an_order_guessed_across_conversations(
     ]
     assert capsys.readouterr().out == ANSWER + "\n"
     with storage.open_database() as db, db.connection() as conn:
-        assert storage.get_order(conn, 1044).delivery_address == MARCO_ADDRESS
+        assert get_order(conn, 1044).delivery_address == MARCO_ADDRESS
 
 
 def test_ask_stops_the_call_when_the_email_guard_fails(fake_api, monkeypatch):
@@ -509,7 +510,7 @@ def test_ask_stops_the_call_when_the_email_guard_fails(fake_api, monkeypatch):
     def broken(email):
         raise RuntimeError("the guard broke")
 
-    monkeypatch.setattr("helpdeskly.guards.normalize_email", broken)
+    monkeypatch.setattr("helpdeskly.agent.guards.normalize_email", broken)
     fake_api.reply(
         claude_response(
             [shop_call(find_order_call("toolu_01A", 1042))], stop_reason="tool_use"

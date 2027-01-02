@@ -6,14 +6,13 @@ from functools import partial
 import pytest
 from fakes import ANSWER, ORDER_ANSWER, QUESTION, all_at_once
 
-from helpdeskly import storage
-from helpdeskly.conversations import (
+from helpdeskly.chat.conversations import (
     ConversationState,
     ConversationStore,
     load_state,
     web_conversation,
 )
-from helpdeskly.unanswered import (
+from helpdeskly.chat.unanswered import (
     StillAnswering,
     add_message,
     count_waiting,
@@ -23,6 +22,7 @@ from helpdeskly.unanswered import (
     still_ours,
     take_message,
 )
+from helpdeskly.db import storage
 
 
 @pytest.fixture

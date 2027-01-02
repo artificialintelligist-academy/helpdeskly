@@ -8,8 +8,8 @@ import psycopg
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
-from helpdeskly.migrate import migrate
-from helpdeskly.storage import database_url
+from helpdeskly.db.migrate import migrate
+from helpdeskly.db.storage import database_url
 
 
 @contextmanager
@@ -17,7 +17,7 @@ def empty_database() -> Iterator[str]:
     """Make a database with no tables, give its address and delete it at the end.
 
     It is in the same PostgreSQL as the shop's database, whose user can make
-    others only on this computer (see sandbox/database).
+    others only on this computer (see deploy/postgres).
     """
     shop = database_url()
     name = f"helpdeskly_{uuid.uuid4().hex}"

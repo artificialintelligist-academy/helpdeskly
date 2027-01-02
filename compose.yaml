@@ -11,13 +11,13 @@ services:
     image: postgres:18.7-trixie@sha256:6ffe8a1f493d046f17c6ba72238347d9b9c63bf90d1dd385ecee394942eaf8bc
     environment:
       # It opens only from this computer and its orders are made up, so these are
-      # not secrets. In Kubernetes they are (see k8s/keys.sh).
+      # not secrets. In Kubernetes they are (see deploy/kubernetes/keys.sh).
       POSTGRES_PASSWORD: only-for-this-computer
       HELPDESKLY_PASSWORD: only-for-this-computer
       HELPDESKLY_READER_PASSWORD: only-for-this-computer
     volumes:
       - database:/var/lib/postgresql
-      - ./sandbox/database:/docker-entrypoint-initdb.d:ro
+      - ./deploy/postgres:/docker-entrypoint-initdb.d:ro
     networks: [database, this-computer]
     ports:
       # The usual port of PostgreSQL. README.md says how to use another one.
@@ -25,7 +25,7 @@ services:
     restart: unless-stopped
     healthcheck:
       # Enters the shop's database: PostgreSQL alone would say that it is ready
-      # even when the files of sandbox/database had failed.
+      # even when the files of deploy/postgres had failed.
       test:
         - CMD
         - psql
@@ -98,7 +98,7 @@ services:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:?paste it in .env}
       STRIPE_API_KEY: ${STRIPE_API_KEY:?paste it in .env}
     volumes:
-      - ./sandbox/gateway.conf:/etc/nginx/templates/default.conf.template:ro
+      - ./deploy/nginx/gateway.conf:/etc/nginx/templates/default.conf.template:ro
     networks: [inside, outside]
     restart: unless-stopped
     healthcheck:
@@ -144,7 +144,7 @@ services:
     # It gets no key.
     environment: *nginx-environment
     volumes:
-      - ./sandbox/entrance.conf:/etc/nginx/templates/default.conf.template:ro
+      - ./deploy/nginx/entrance.conf:/etc/nginx/templates/default.conf.template:ro
     networks: [inside, outside]
     ports:
       - "127.0.0.1:${HELPDESKLY_WEB_PORT:-8000}:8000"
@@ -176,7 +176,7 @@ services:
     # It gets no key.
     environment: *nginx-environment
     volumes:
-      - ./sandbox/relay.conf:/etc/nginx/templates/default.conf.template:ro
+      - ./deploy/nginx/relay.conf:/etc/nginx/templates/default.conf.template:ro
     networks: [inside, monitoring]
     healthcheck:
       test: ["CMD", "nc", "-z", "127.0.0.1", "4318"]
@@ -211,8 +211,8 @@ services:
       # Take the metrics that Helpdeskly sends, with OpenTelemetry.
       - --web.enable-otlp-receiver
     volumes:
-      - ./sandbox/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ./sandbox/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - ./deploy/monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
       - metrics:/prometheus
     networks: [monitoring]
     restart: unless-stopped
@@ -233,7 +233,7 @@ services:
       # There is only one, so it looks for no others.
       - --cluster.listen-address=
     volumes:
-      - ./sandbox/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - ./deploy/monitoring/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
     networks: [monitoring]
     restart: unless-stopped
     read_only: true

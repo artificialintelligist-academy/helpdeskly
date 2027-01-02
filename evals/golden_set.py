@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from evals.graders import Check, JudgeCheck
 from evals.jsonl import ID_PATTERN, InvalidEvalFile, read_items
 from evals.judge import load_rules
-from helpdeskly.payments import RefundStatus
+from helpdeskly.shop.payments import RefundStatus
 
 GOLDEN_SET_PATH = Path(__file__).with_name("golden_set.jsonl")
 

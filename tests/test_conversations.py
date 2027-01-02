@@ -5,14 +5,14 @@ from contextlib import ExitStack
 from claude_agent_sdk.testing import run_session_store_conformance
 
 from evals.databases import new_database
-from helpdeskly import storage
-from helpdeskly.conversations import (
+from helpdeskly.chat.conversations import (
     ConversationState,
     ConversationStore,
     add_email,
     forget_old_conversations,
 )
-from helpdeskly.handoffs import hand_off, mark_answered, open_handoffs
+from helpdeskly.db import storage
+from helpdeskly.shop.handoffs import hand_off, mark_answered, open_handoffs
 
 KEY = {"project_key": "-shop-claude-work", "session_id": "conversation-1"}
 

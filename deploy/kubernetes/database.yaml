@@ -1,0 +1,87 @@
+# The shop's database: one PostgreSQL with its disk. When its machine falls, the
+# shop waits until it is back. A real shop rents one from its cloud, which keeps a
+# second copy ready and the backups, and leaves this file out (see README.md).
+apiVersion: v1
+kind: Service
+metadata:
+  name: database
+spec:
+  selector:
+    app: database
+  ports:
+    - port: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: database
+spec:
+  serviceName: database
+  selector:
+    matchLabels:
+      app: database
+  template:
+    metadata:
+      labels:
+        app: database
+    spec:
+      securityContext:
+        # The user postgres of the image.
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+      containers:
+        - name: database
+          image: postgres
+          # From the Secret that deploy/kubernetes/keys.sh makes. PostgreSQL reads them only when
+          # its disk is empty.
+          envFrom:
+            - secretRef:
+                name: database
+          # Enters the shop's database: PostgreSQL alone would say that it is ready
+          # even when its users were missing.
+          readinessProbe:
+            exec:
+              command:
+                - psql
+                - --host=127.0.0.1
+                - --username=helpdeskly_reader
+                - --dbname=helpdeskly
+                - --command=SELECT 1
+            periodSeconds: 2
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql
+            - name: users
+              mountPath: /docker-entrypoint-initdb.d
+            - name: run
+              mountPath: /var/run/postgresql
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: users
+          configMap:
+            name: database
+        - name: run
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        # One pod at a time: two PostgreSQL on the same files would break them.
+        accessModes: [ReadWriteOncePod]
+        resources:
+          requests:
+            storage: 1Gi

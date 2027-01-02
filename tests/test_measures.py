@@ -4,11 +4,11 @@ from decimal import Decimal
 
 import pytest
 
-from helpdeskly import storage
+from helpdeskly.chat.conversations import forget_old_conversations
+from helpdeskly.chat.unanswered import add_message, save_reply, take_message
 from helpdeskly.cli import main
-from helpdeskly.conversations import forget_old_conversations
-from helpdeskly.measures import Stopwatch, report, save_measures
-from helpdeskly.unanswered import add_message, save_reply, take_message
+from helpdeskly.db import storage
+from helpdeskly.observability.measures import Stopwatch, report, save_measures
 
 START = {"type": "message_start"}
 TEXT = {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Hi"}}
@@ -31,7 +31,7 @@ def clock(monkeypatch):
             return self.now
 
     clock = Clock()
-    monkeypatch.setattr("helpdeskly.measures.time", clock)
+    monkeypatch.setattr("helpdeskly.observability.measures.time", clock)
     return clock
 
 

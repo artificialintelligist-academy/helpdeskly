@@ -195,7 +195,7 @@ Claude Code keeps transcripts as files in its own folder, which Helpdeskly delet
 
 ## The chat page
 
-`helpdeskly web` serves a page where customers write to the same agent, with the same tools and the same limits. The server is [FastAPI](https://fastapi.tiangolo.com/), in [`web.py`](src/helpdeskly/web.py), and the page is plain HTML, CSS and JavaScript, in [`page/`](src/helpdeskly/page).
+`helpdeskly web` serves a page where customers write to the same agent, with the same tools and the same limits. The server is [FastAPI](https://fastapi.tiangolo.com/), in [`web/`](src/helpdeskly/web), and the page is plain HTML, CSS and JavaScript, in [`page/`](src/helpdeskly/web/page).
 
 | Request | What it does |
 | --- | --- |
@@ -211,7 +211,7 @@ Claude Code keeps transcripts as files in its own folder, which Helpdeskly delet
 
 **A reply does not depend on the page that asked for it.** If the customer closes or reloads it, Claude finishes, and the reply is there when they come back. A conversation gets one reply at a time, so a message sent from another tab meanwhile is refused.
 
-**A reply does not depend on the server staying up either.** A message is saved together with a note that it waits for a reply, in the table `unanswered_messages`, and the note goes away together with the reply. So a customer whose refund was made just before the server fell also gets to know it. The code is in [`unanswered.py`](src/helpdeskly/unanswered.py):
+**A reply does not depend on the server staying up either.** A message is saved together with a note that it waits for a reply, in the table `unanswered_messages`, and the note goes away together with the reply. So a customer whose refund was made just before the server fell also gets to know it. The code is in [`unanswered.py`](src/helpdeskly/chat/unanswered.py):
 
 - **It answers the whole message again, from the start.** The Agent SDK [saves a conversation](https://code.claude.com/docs/en/agent-sdk/session-storage) at the end of each reply, so a server that falls leaves nothing of the reply, and one that is stopped leaves half of it. Helpdeskly deletes that half, or Claude would read the question twice.
 - **So every tool must be safe to run twice.** The second refund of a payment finds the first one, or the approval request that waits for a person. A handoff replaces the one of the same conversation that nobody has answered. An order that already goes to the new address has nothing to confirm.
@@ -232,9 +232,9 @@ This is a small case of what is called durable execution. Programs such as [Temp
 
 | Limit | Where it is |
 | --- | --- |
-| 20 messages an hour in one conversation | `MAX_MESSAGES_PER_HOUR`, in [`web.py`](src/helpdeskly/web.py) |
-| 30 messages at once from one address, and then 10 a minute | the [entrance](#running-it-in-a-sandbox) of the sandbox, in [`entrance.conf`](sandbox/entrance.conf) |
-| 3 open questions for the team in one conversation, and 5 with one email address | [`handoffs.py`](src/helpdeskly/handoffs.py) |
+| 20 messages an hour in one conversation | `MAX_MESSAGES_PER_HOUR`, in [`replies.py`](src/helpdeskly/web/replies.py) |
+| 30 messages at once from one address, and then 10 a minute | the [entrance](#running-it-in-a-sandbox) of the sandbox, in [`entrance.conf`](deploy/nginx/entrance.conf) |
+| 3 open questions for the team in one conversation, and 5 with one email address | [`handoffs.py`](src/helpdeskly/shop/handoffs.py) |
 
 The second one is needed because "New conversation" starts the first one again. A whole office can share one address, so it is not strict.
 
@@ -258,10 +258,10 @@ A shop that cannot stop has more than one server, so one can fall, or change to 
 - **A conversation has one message in the line.** The database itself makes sure (`UNIQUE`), also when two tabs send to two copies at the same instant.
 - **Only one files the tickets**, whichever comes first each hour, with [a lock](#what-only-one-at-a-time-can-do). Two at once would pay twice for each ticket.
 
-And any copy serves any customer. A customer writes, and each request can reach another copy: the one that takes the message, the one that shows the reply and the one that gets the click on "Yes, change it". Before, what Claude was writing was in the memory of one copy. In the others the customer saw "Thinking…" until the end, without the two buttons, and after 2 minutes the change was lost. Now it is in the database, with the code in [`reply_events.py`](src/helpdeskly/reply_events.py):
+And any copy serves any customer. A customer writes, and each request can reach another copy: the one that takes the message, the one that shows the reply and the one that gets the click on "Yes, change it". Before, what Claude was writing was in the memory of one copy. In the others the customer saw "Thinking…" until the end, without the two buttons, and after 2 minutes the change was lost. Now it is in the database, with the code in [`reply_events.py`](src/helpdeskly/chat/reply_events.py):
 
 - **What the customer sees of a reply is saved ten times a second**, in the table `reply_events`: each piece of text, each tool and each question. It is deleted when the whole reply is saved. What the customer decides is saved too, in `confirmations`, and the copy that waits for it finds it there.
-- **The copies tell each other when to look**, with PostgreSQL's [`NOTIFY`](https://www.postgresql.org/docs/current/sql-notify.html), in [`news.py`](src/helpdeskly/news.py). The news only say that there is something new, and what it is, is in the tables. News can get lost, for example when the database restarts, so each copy also looks once a second. With Redis there would be one more program to run and to watch, and the shop does not need it: [DBOS](https://dbos.dev/blog/postgres-listen-notify-scalability) measured thousands of these pieces a second with PostgreSQL alone.
+- **The copies tell each other when to look**, with PostgreSQL's [`NOTIFY`](https://www.postgresql.org/docs/current/sql-notify.html), in [`news.py`](src/helpdeskly/chat/news.py). The news only say that there is something new, and what it is, is in the tables. News can get lost, for example when the database restarts, so each copy also looks once a second. With Redis there would be one more program to run and to watch, and the shop does not need it: [DBOS](https://dbos.dev/blog/postgres-listen-notify-scalability) measured thousands of these pieces a second with PostgreSQL alone.
 - **A connection that drops goes on in another copy.** Each piece has a number. The browser connects again after half a second, says [the last number it got](https://html.spec.whatwg.org/multipage/server-sent-events.html#the-last-event-id-header) and gets only what comes after. The reply starts again from nothing only when the copy that fell was the one that wrote it.
 - **No customer is tied to a copy.** A load balancer can send each customer always to the same one ("sticky sessions"), but then the customers of a copy that falls lose their reply all the same.
 
@@ -288,7 +288,7 @@ A customer says that their reply took more than a minute. The log only says how 
 
 In the [sandbox](#running-it-in-a-sandbox), the chat page sends its traces to [Jaeger](https://www.jaegertracing.io/), a free program that keeps traces and shows them. Open the chat page, send a message and look for the service `helpdeskly` at <http://localhost:16686>. To find the replies of one conversation, search for the tag `gen_ai.conversation.id=` followed by its id, which is also in its handoffs and in the database.
 
-- **It is a standard.** The traces travel with [OpenTelemetry](https://opentelemetry.io/), which most monitoring products read, so changing Jaeger for another one means changing an address. Claude Code [makes its own steps](https://code.claude.com/docs/en/agent-sdk/observability), and Helpdeskly adds only the first two, in [`tracing.py`](src/helpdeskly/tracing.py) and [`web.py`](src/helpdeskly/web.py). The traces of Claude Code are a beta, so a new version can rename its steps, and a test would then fail.
+- **It is a standard.** The traces travel with [OpenTelemetry](https://opentelemetry.io/), which most monitoring products read, so changing Jaeger for another one means changing an address. Claude Code [makes its own steps](https://code.claude.com/docs/en/agent-sdk/observability), and Helpdeskly adds only the first two, in [`tracing.py`](src/helpdeskly/observability/tracing.py) and [`replies.py`](src/helpdeskly/web/replies.py). The traces of Claude Code are a beta, so a new version can rename its steps, and a test would then fail.
 - **They have no personal data.** The ids of the conversation and of the message are there, and they [open nothing](#the-chat-page), but not what the customer or Claude wrote, nor what the tools got or gave. Claude Code can add all that with other variables, such as `OTEL_LOG_USER_PROMPTS`: leave them unset.
 - **They never stop the shop.** They are sent in the background. When Jaeger is not there, the customers get their replies just the same and the traces of that time are lost. When it is there but does not answer, each reply takes 2 seconds more to finish.
 - **Without an address there are none.** Outside the sandbox, set `OTEL_EXPORTER_OTLP_ENDPOINT` to the address of a program that takes OpenTelemetry over HTTP, such as `http://localhost:4318`, before `helpdeskly web`. Only the replies of the chat page are traced.
@@ -319,7 +319,7 @@ The numbers are deleted with the conversation, after 30 days. The terminal's `as
 
 One day the API key stops working. The page still opens and Docker says that everything is healthy, but every customer waits half a minute and gets no reply. The log says why, and nobody is reading it. Traces do not help either, because somebody has to go and look. So the chat page also counts how it is doing, and when the numbers go wrong, the shop's team gets an email.
 
-These are the numbers, which [`metrics.py`](src/helpdeskly/metrics.py) sends every 15 seconds:
+These are the numbers, which [`metrics.py`](src/helpdeskly/web/metrics.py) sends every 15 seconds:
 
 | Metric | What it tells |
 | --- | --- |
@@ -330,7 +330,7 @@ These are the numbers, which [`metrics.py`](src/helpdeskly/metrics.py) sends eve
 | `helpdeskly.handoffs.open` | the questions that wait for a person of the team |
 | `helpdeskly.cost.dollars` | the dollars spent, on replies and on tickets |
 
-And these are the alerts, in [`sandbox/alerts.yml`](sandbox/alerts.yml):
+And these are the alerts, in [`deploy/monitoring/alerts.yml`](deploy/monitoring/alerts.yml):
 
 | Alert | When the team gets the email |
 | --- | --- |
@@ -348,7 +348,7 @@ In the [sandbox](#running-it-in-a-sandbox), [Prometheus](https://prometheus.io/)
 ANTHROPIC_API_KEY=made-up-key docker compose up --detach --wait entrance
 ```
 
-The same command without the key puts yours back. A real shop writes its own mail server and address in [`sandbox/alertmanager.yml`](sandbox/alertmanager.yml).
+The same command without the key puts yours back. A real shop writes its own mail server and address in [`deploy/monitoring/alertmanager.yml`](deploy/monitoring/alertmanager.yml).
 
 - **They watch what the customers suffer**, and not each thing that could cause it, as Google's engineers [recommend](https://sre.google/sre-book/monitoring-distributed-systems/). Too many emails, and nobody reads them.
 - **Failed replies count as a share, not as a number.** Ten failures are a lot in a quiet shop and few in a sale. With one message in 15 minutes, one failure is 100% and the team gets the email, which is fine: that reply was already tried several times.
@@ -357,7 +357,7 @@ The same command without the key puts yours back. A real shop writes its own mai
 - **They have no personal data**: no names, no addresses and no orders, only numbers and the names of the tools.
 - **They never stop the shop.** Like the traces, they are sent in the background, and they are lost when nobody is there to take them.
 - **Without an address there are none.** Outside the sandbox, set `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` to the whole address of a program that takes metrics with OpenTelemetry, such as `http://localhost:9090/api/v1/otlp/v1/metrics`. It is not the variable of the traces, because many programs, Jaeger among them, take only one of the two.
-- **The alerts have tests too**, in [`sandbox/alerts_test.yml`](sandbox/alerts_test.yml): when each one goes off and when it must not.
+- **The alerts have tests too**, in [`deploy/monitoring/alerts_test.yml`](deploy/monitoring/alerts_test.yml): when each one goes off and when it must not.
 
 The alarm runs on the same computer as the page, so if the whole computer stops, nobody calls. For that, something outside must watch: a service that opens the page every minute from the internet.
 
@@ -507,13 +507,13 @@ It listens on the port 5432, the usual one of PostgreSQL. If another PostgreSQL 
 
 To stop it, run `docker compose stop database`. The data stays. `docker compose down --volumes` deletes all of it, orders and conversations included, to start again from an empty database.
 
-**Each program has a user with only the powers it needs.** The user that PostgreSQL makes at the start can do anything, even run programs on the database's computer, and Helpdeskly never uses it. [`1-users.sql`](sandbox/database/1-users.sql) makes two more: `helpdeskly`, who owns this database and no other, and `helpdeskly_reader`, who cannot change anything. On this computer `helpdeskly` can also make other databases, because every run of the tests and every trial of [the golden set](#evals) has its own.
+**Each program has a user with only the powers it needs.** The user that PostgreSQL makes at the start can do anything, even run programs on the database's computer, and Helpdeskly never uses it. [`1-users.sql`](deploy/postgres/1-users.sql) makes two more: `helpdeskly`, who owns this database and no other, and `helpdeskly_reader`, who cannot change anything. On this computer `helpdeskly` can also make other databases, because every run of the tests and every trial of [the golden set](#evals) has its own.
 
 **The SQL is written by hand**, with [psycopg](https://www.psycopg.org/psycopg3/docs/). It opens up to 4 connections and shares them out, and it replaces one that died, so Helpdeskly goes on when the database restarts. When the database does not answer in 5 seconds, it says so. On the chat page, a message that was already taken waits and is answered when the database is back.
 
 ### Changing the tables
 
-The tables change with migrations, which [Alembic](https://alembic.sqlalchemy.org/) runs. Each one is a file in [`src/helpdeskly/migrations/versions`](src/helpdeskly/migrations/versions) that says how to go from the tables before it to the next ones, and the database remembers which ones it has. This runs the ones that are missing:
+The tables change with migrations, which [Alembic](https://alembic.sqlalchemy.org/) runs. Each one is a file in [`src/helpdeskly/db/migrations/versions`](src/helpdeskly/db/migrations/versions) that says how to go from the tables before it to the next ones, and the database remembers which ones it has. This runs the ones that are missing:
 
 ```bash
 uv run helpdeskly migrate
@@ -545,7 +545,7 @@ What it does not do:
 
 An order can be returned up to 30 days after it was delivered, counting days in the shop's time zone, Europe/Madrid. Helpdeskly works the date out in code and gives Claude the answer, so Claude never has to count days itself. It only checks: starting a return comes later in the course.
 
-The rest of the rules, such as which products can go back and who pays for sending them, are in the shop's returns policy, [`returns_policy.md`](src/helpdeskly/returns_policy.md). Helpdeskly sends it to Claude at the start of every conversation, and again after a summary, as a document with [citations](https://platform.claude.com/docs/en/build-with-claude/citations) turned on, so each claim about the policy comes with the exact sentences it is based on. The reply marks them with numbers and lists them at the end:
+The rest of the rules, such as which products can go back and who pays for sending them, are in the shop's returns policy, [`returns_policy.md`](src/helpdeskly/shop/returns_policy.md). Helpdeskly sends it to Claude at the start of every conversation, and again after a summary, as a document with [citations](https://platform.claude.com/docs/en/build-with-claude/citations) turned on, so each claim about the policy comes with the exact sentences it is based on. The reply marks them with numbers and lists them at the end:
 
 ```text
 Sorry, opened coffee cannot be returned[1]. A sealed bag can go back[2].
@@ -720,7 +720,7 @@ If another program uses that port, put `HELPDESKLY_WEB_PORT=8001` before the com
 - **`helpdeskly`** sees none of your files. It does not run as root and has none of root's powers, its disk is read-only, and its memory and its processes have a limit. It writes only in `/tmp`, which is gone when it ends and from where no program can run. It gets no key: where the keys go, it has the text `kept-in-the-gateway`, which is also what `doctor` finds there.
 - **`database`** is [the shop's database](#the-database), the same one that Helpdeskly uses outside the sandbox. Its network has no exit. Helpdeskly gets its password, but Claude Code does not.
 - **`migrate`** brings the tables up to date and ends. Docker runs it before anything that uses the database.
-- **`gateway`** is its only way out, and it keeps the keys of Anthropic and Stripe. The network of `helpdeskly` has no exit to the internet, so it calls Claude and Stripe through [nginx](https://nginx.org/), which puts the real key in each request and sends it on, encrypted. This is the pattern Anthropic [recommends](https://code.claude.com/docs/en/agent-sdk/secure-deployment#the-proxy-pattern): a program that goes wrong in the sandbox has no key to steal. [`sandbox/gateway.conf`](sandbox/gateway.conf) lists the few requests that Helpdeskly makes, and any other one gets a 403, also when the key would allow it, such as listing the payments of every customer. `docker compose logs gateway` lists every request, also the refused ones.
+- **`gateway`** is its only way out, and it keeps the keys of Anthropic and Stripe. The network of `helpdeskly` has no exit to the internet, so it calls Claude and Stripe through [nginx](https://nginx.org/), which puts the real key in each request and sends it on, encrypted. This is the pattern Anthropic [recommends](https://code.claude.com/docs/en/agent-sdk/secure-deployment#the-proxy-pattern): a program that goes wrong in the sandbox has no key to steal. [`deploy/nginx/gateway.conf`](deploy/nginx/gateway.conf) lists the few requests that Helpdeskly makes, and any other one gets a 403, also when the key would allow it, such as listing the payments of every customer. `docker compose logs gateway` lists every request, also the refused ones.
 - **`web`** is `helpdeskly` serving the chat page, with the same walls and the same database. When it falls, Docker starts it again (`restart: unless-stopped`), and it answers [the messages that were waiting](#the-chat-page). If it fell without a word, that takes about 15 seconds more. The same goes for all the others that stay running.
 - **`entrance`** is the only way into that page. Docker opens no port of a container whose network has no exit, so another nginx takes the requests from this computer and passes them to `web`, and it limits the messages of each address. It is not the gateway, so the container that receives the customers has no key.
 - **`relay`** is one more nginx, which passes the traces of the sandbox to Jaeger and its metrics to Prometheus. It lets the sandbox send them but not read them. It is not the gateway, because the gateway adds the keys to whatever reaches it: if Jaeger shared a network with it, a Jaeger that went wrong could ask it for a refund.
@@ -743,17 +743,17 @@ What the sandbox does not do:
 
 ## Running it in Kubernetes
 
-In the sandbox the shop lives on one computer, and somebody has to start it there. [Kubernetes](https://kubernetes.io/docs/concepts/overview/) runs containers on servers: you give it files that say what must be running, and it keeps it running. Every cloud has it, so the shop is not tied to one. The files are in [`k8s/`](k8s), and [`kustomization.yaml`](kustomization.yaml) puts them together.
+In the sandbox the shop lives on one computer, and somebody has to start it there. [Kubernetes](https://kubernetes.io/docs/concepts/overview/) runs containers on servers: you give it files that say what must be running, and it keeps it running. Every cloud has it, so the shop is not tied to one. The files are in [`deploy/kubernetes/`](deploy/kubernetes), and [`kustomization.yaml`](deploy/kustomization.yaml) puts them together.
 
 To try it on this computer, besides Docker you need [kubectl](https://kubernetes.io/docs/tasks/tools/), which gives orders to a cluster, and [kind](https://kind.sigs.k8s.io/docs/user/quick-start/#installation) 0.33 or later, which makes a small cluster inside Docker:
 
 ```bash
-kind create cluster --config k8s/kind.yaml
+kind create cluster --config deploy/kubernetes/kind.yaml
 docker compose build helpdeskly
 kind load docker-image helpdeskly --name helpdeskly
-kubectl apply --filename k8s/namespace.yaml
-sh k8s/keys.sh
-kubectl apply --kustomize .
+kubectl apply --filename deploy/kubernetes/namespace.yaml
+sh deploy/kubernetes/keys.sh
+kubectl apply --kustomize deploy
 kubectl --namespace helpdeskly rollout status deployment/web --timeout=5m
 kubectl --namespace helpdeskly rollout status deployment/entrance --timeout=5m
 kubectl --namespace helpdeskly exec deployment/web -- helpdeskly seed
@@ -773,20 +773,20 @@ It has the same programs as [the sandbox](#running-it-in-a-sandbox), except the 
 
 | In Docker Compose | In Kubernetes |
 | --- | --- |
-| The networks say who can talk to whom | [`network.yaml`](k8s/network.yaml): nobody can talk to anybody, except for what it allows |
-| Each service has its walls | [`walls.yaml`](k8s/walls.yaml) puts them in every pod, and the namespace refuses a pod without them |
+| The networks say who can talk to whom | [`network.yaml`](deploy/kubernetes/network.yaml): nobody can talk to anybody, except for what it allows |
+| Each service has its walls | [`walls.yaml`](deploy/kubernetes/walls.yaml) puts them in every pod, and the namespace refuses a pod without them |
 | The gateway takes the keys from `.env` | The gateway takes them from a Secret of the cluster, which is made from `.env` |
 | All the visitors can look like one | The entrance sees the address of each one |
-| The database has the same passwords on every computer, because only this one can reach it | [`keys.sh`](k8s/keys.sh) makes up its passwords the first time, and nobody has to know them |
+| The database has the same passwords on every computer, because only this one can reach it | [`keys.sh`](deploy/kubernetes/keys.sh) makes up its passwords the first time, and nobody has to know them |
 | The page has no HTTPS, because it opens only from this computer | The page has HTTPS, and only HTTPS |
 
-- **Each visitor has their own limit.** Kubernetes normally puts an address of its own in the place of the visitor's. The entrance limits [the messages of each address](#the-chat-page), so one visitor who wrote too much would leave all the others without a reply. `externalTrafficPolicy: Local`, in [`entrance.yaml`](k8s/entrance.yaml), [keeps the real one](https://kubernetes.io/docs/tutorials/services/source-ip/). When something else stands in front of the entrance, such as a cloud's HTTP load balancer, the entrance sees the address of that instead, and nginx has to be told [whom to believe](https://nginx.org/en/docs/http/ngx_http_realip_module.html).
+- **Each visitor has their own limit.** Kubernetes normally puts an address of its own in the place of the visitor's. The entrance limits [the messages of each address](#the-chat-page), so one visitor who wrote too much would leave all the others without a reply. `externalTrafficPolicy: Local`, in [`entrance.yaml`](deploy/kubernetes/entrance.yaml), [keeps the real one](https://kubernetes.io/docs/tutorials/services/source-ip/). When something else stands in front of the entrance, such as a cloud's HTTP load balancer, the entrance sees the address of that instead, and nginx has to be told [whom to believe](https://nginx.org/en/docs/http/ngx_http_realip_module.html).
 - **The sandbox does not even have DNS.** A program that goes wrong could send data out in the names it asks for. Kubernetes gives the addresses of the gateway, the relay and the database in variables, and it needs no others.
-- **There are two copies of the page**, and [any of them serves any customer](#several-copies-of-the-page). When one falls, the other goes on, and Kubernetes starts another one. For more customers, write a higher number in `replicas`, in [`web.yaml`](k8s/web.yaml).
+- **There are two copies of the page**, and [any of them serves any customer](#several-copies-of-the-page). When one falls, the other goes on, and Kubernetes starts another one. For more customers, write a higher number in `replicas`, in [`web.yaml`](deploy/kubernetes/web.yaml).
 - **A new version comes in without closing the shop.** Kubernetes starts a new copy, waits until it answers and only then stops an old one. It tells the old one to stop and, at the same time, the rest of the cluster that no customer must go there. For a moment some still do, so the copy serves for 5 seconds more (`--keep-serving`), which uvicorn calls a [lame duck](https://github.com/Kludex/uvicorn/blob/main/docs/server-behavior.md#lame-duck). In a test, 12 visitors open the page all the time while both copies change, and nobody is turned away. Without those 5 seconds, some of them get an error.
 - **The image stays on this computer.** It is built here and loaded into the cluster. A real shop keeps it in a private registry, because Claude Code is inside it.
 
-After changing the code, build and load the image again and run `kubectl --namespace helpdeskly rollout restart deployment/web`. After changing a file of `k8s/` or `sandbox/`, run `kubectl apply --kustomize .` again. A cluster from when there was one copy of the page still has it, as a StatefulSet, next to the new ones: delete it with `kubectl --namespace helpdeskly delete statefulset/web`. A cluster from before the shop had PostgreSQL has to be deleted and made again, because Kubernetes does not let a StatefulSet change its disks.
+After changing the code, build and load the image again and run `kubectl --namespace helpdeskly rollout restart deployment/web`. After changing a file of `deploy/`, run `kubectl apply --kustomize deploy` again. A cluster from when there was one copy of the page still has it, as a StatefulSet, next to the new ones: delete it with `kubectl --namespace helpdeskly delete statefulset/web`. A cluster from before the shop had PostgreSQL has to be deleted and made again, because Kubernetes does not let a StatefulSet change its disks.
 
 Jaeger, Prometheus and the mailbox have no sign-in, so no port of theirs is open. This opens the mailbox's, at <http://localhost:8025>, until Ctrl+C. The others are `service/jaeger 16686` and `service/prometheus 9090`:
 
@@ -797,7 +797,7 @@ kubectl --namespace helpdeskly port-forward service/mailbox 8025
 To change a key, paste the new one in `.env` and give it to the gateway:
 
 ```bash
-sh k8s/keys.sh
+sh deploy/kubernetes/keys.sh
 kubectl --namespace helpdeskly rollout restart deployment/gateway
 ```
 
@@ -809,18 +809,18 @@ What it does not do yet:
 - nobody tells the team when a certificate cannot be renewed. nginx tries again on its own and writes why in `kubectl --namespace helpdeskly logs deployment/entrance --container nginx`;
 - on Docker Desktop, everybody who comes from this computer has the same address. In a server each visitor has their own;
 - both copies of the page are on the same machine, because kind has only one. In a cluster with more, Kubernetes puts them apart when it can, and a [PodDisruptionBudget](https://kubernetes.io/docs/tasks/run-application/configure-pdb/) keeps one when a machine has to be emptied;
-- the database is on the disk of one machine. If that machine is lost, so is the database. A real shop rents one from its cloud and leaves [`database.yaml`](k8s/database.yaml) out, as [The database](#the-database) says;
+- the database is on the disk of one machine. If that machine is lost, so is the database. A real shop rents one from its cloud and leaves [`database.yaml`](deploy/kubernetes/database.yaml) out, as [The database](#the-database) says;
 - between `web` and the database nothing is encrypted either. With a database outside the cluster, its address has to ask for it, with [`sslmode=verify-full`](https://www.postgresql.org/docs/current/libpq-ssl.html);
 - whoever can read the Secrets of the cluster can read the keys. A company keeps them in a vault, such as its cloud's, and the cluster takes them from there;
 - programs could run from `/tmp`, which the sandbox forbids and the files of Kubernetes cannot;
-- the limit of threads for each pod is in [`kind.yaml`](k8s/kind.yaml), because Kubernetes sets it for the whole machine. On another cluster, whoever manages it has to set [`podPidsLimit`](https://kubernetes.io/docs/concepts/policy/pid-limiting/);
+- the limit of threads for each pod is in [`kind.yaml`](deploy/kubernetes/kind.yaml), because Kubernetes sets it for the whole machine. On another cluster, whoever manages it has to set [`podPidsLimit`](https://kubernetes.io/docs/concepts/policy/pid-limiting/);
 - the policies let the pods ask the usual DNS of a cluster. One with [NodeLocal DNSCache](https://kubernetes.io/docs/tasks/administer-cluster/nodelocaldns/) has another DNS on each machine, and `network.yaml` has to allow its address too, or the page answers 502.
 
 ### HTTPS
 
 Without HTTPS, whoever is on the way between a customer and the shop, such as somebody on the same Wi-Fi, can read the chat. They can also read the cookie, and [the cookie opens the conversation](#the-chat-page). With HTTPS all of it is encrypted, and the browser checks that it talks to the shop and not to somebody who pretends to be it.
 
-For that check the shop needs a certificate: an authority that browsers know signs that the domain is the shop's. nginx gets it with its [ACME module](https://nginx.org/en/docs/http/ngx_http_acme_module.html), in [`https.conf`](k8s/https.conf):
+For that check the shop needs a certificate: an authority that browsers know signs that the domain is the shop's. nginx gets it with its [ACME module](https://nginx.org/en/docs/http/ngx_http_acme_module.html), in [`https.conf`](deploy/nginx/https.conf):
 
 1. nginx asks the authority for a certificate for the domain.
 2. The authority gives it a text and opens `http://<domain>/.well-known/acme-challenge/...`. Only who controls the domain can answer there with that text.
@@ -833,22 +833,22 @@ And so that nothing travels without HTTPS:
 - the cookie is `Secure`: the browser sends it only with HTTPS;
 - the browser remembers for a year that the shop is only opened with HTTPS ([HSTS](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Strict-Transport-Security)), so it does not even try without it. Once customers have come in, there is no quick way back.
 
-**On this computer the authority is [Pebble](https://github.com/letsencrypt/pebble)**, the test server of [Let's Encrypt](https://letsencrypt.org/how-it-works/). Everything works as with the real one, but no browser knows Pebble, so the browser warns. Do not tell your computer to trust Pebble: its keys are public, for tests. To see a renewal, write 60 seconds in `validityPeriod`, in [`pebble.json`](k8s/pebble.json), delete the disk as below, apply and open the certificate in the browser twice, a minute apart.
+**On this computer the authority is [Pebble](https://github.com/letsencrypt/pebble)**, the test server of [Let's Encrypt](https://letsencrypt.org/how-it-works/). Everything works as with the real one, but no browser knows Pebble, so the browser warns. Do not tell your computer to trust Pebble: its keys are public, for tests. To see a renewal, write 60 seconds in `validityPeriod`, in [`pebble.json`](deploy/kubernetes/pebble.json), delete the disk as below, apply and open the certificate in the browser twice, a minute apart.
 
-**To open a real shop** you need a domain that leads to the cluster, with the ports 80 and 443 reaching the two of the entrance. In a cloud, that is `type: LoadBalancer` in [`entrance.yaml`](k8s/entrance.yaml). Then change [`kustomization.yaml`](kustomization.yaml):
+**To open a real shop** you need a domain that leads to the cluster, with the ports 80 and 443 reaching the two of the entrance. In a cloud, that is `type: LoadBalancer` in [`entrance.yaml`](deploy/kubernetes/entrance.yaml). Then change [`kustomization.yaml`](deploy/kustomization.yaml):
 
 | Where | What |
 | --- | --- |
 | `SHOP_DOMAIN` | your domain |
 | `ACME_URL` | `https://acme-v02.api.letsencrypt.org/directory` |
 | `ACME_CA` | `/etc/ssl/cert.pem`, the authorities that nginx's image knows |
-| `patches` | without the line of `k8s/pebble.yaml` |
+| `patches` | without the line of `kubernetes/pebble.yaml` |
 
 By doing this you accept Let's Encrypt's [terms](https://letsencrypt.org/repository/). It gives [few certificates a week](https://letsencrypt.org/docs/rate-limits/) for the same domain, so try first with its [staging server](https://letsencrypt.org/docs/staging-environment/), `https://acme-staging-v02.api.letsencrypt.org/directory`. A certificate that is still good stays on the disk whoever signed it, so when you change the authority, delete the disk too:
 
 ```bash
 kubectl --namespace helpdeskly delete deployment/entrance persistentvolumeclaim/certificates
-kubectl apply --kustomize .
+kubectl apply --kustomize deploy
 ```
 
 Many clusters use [cert-manager](https://cert-manager.io/docs/) instead, which gets the certificates of all their services. To answer the authority as here, it [needs](https://cert-manager.io/docs/configuration/acme/http01/) an Ingress controller or a Gateway API one in the place of this nginx. With one door only, nginx alone is enough.
@@ -921,7 +921,7 @@ A case passes only when all its trials pass. Each trial ends with what it cost, 
 
 ### What it costs
 
-The cost comes from the tokens Claude used and the prices in [`src/helpdeskly/pricing.py`](src/helpdeskly/pricing.py), copied from [Anthropic's pricing page](https://platform.claude.com/docs/en/about-claude/pricing) on the date it says. Input, cache writes, cache reads and output each have their own price, and a request in a Message Batch costs half. For the replies, the Agent SDK adds up the tokens of the whole conversation by model, fallback models included, and Helpdeskly prices them when the conversation ends. Those totals cannot tell whether one request was longer than 100,000 tokens, which costs more on Claude Haiku 5.5, so they are priced as shorter ones. Only a model in that table can be chosen with `--model`. If a fallback model with no price there answers, the run says so below the totals instead of guessing.
+The cost comes from the tokens Claude used and the prices in [`src/helpdeskly/observability/pricing.py`](src/helpdeskly/observability/pricing.py), copied from [Anthropic's pricing page](https://platform.claude.com/docs/en/about-claude/pricing) on the date it says. Input, cache writes, cache reads and output each have their own price, and a request in a Message Batch costs half. For the replies, the Agent SDK adds up the tokens of the whole conversation by model, fallback models included, and Helpdeskly prices them when the conversation ends. Those totals cannot tell whether one request was longer than 100,000 tokens, which costs more on Claude Haiku 5.5, so they are priced as shorter ones. Only a model in that table can be chosen with `--model`. If a fallback model with no price there answers, the run says so below the totals instead of guessing.
 
 ### Choosing each model
 
@@ -1032,14 +1032,36 @@ The Agent SDK's package for each operating system includes its own Claude Code, 
 The tests of the sandbox are apart, because they need Docker and the internet. They build the image and check from inside what a program can reach there. They call no paid service, and the `Sandbox` job of [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs them on every pull request:
 
 ```bash
-uv run pytest sandbox
+uv run pytest deploy/tests/test_sandbox.py
 ```
 
 The ones of [Kubernetes](#running-it-in-kubernetes) also need kind and kubectl. They make a cluster of their own, with made-up keys, check its walls from inside and delete it. The `Cluster` job runs them:
 
 ```bash
-uv run pytest k8s
+uv run pytest deploy/tests/test_cluster.py
 ```
+
+### Where everything is
+
+Each folder of `src/helpdeskly/` is one part of the shop:
+
+| Folder | What is there |
+| --- | --- |
+| `cli.py`, `mcp_server.py` | the ways in from the terminal and from another assistant |
+| [`web/`](src/helpdeskly/web) | the chat page: its routes, the replies it writes, its metrics and what it does every hour |
+| [`agent/`](src/helpdeskly/agent) | Claude: the conversation, its tools and the limits of what it may do |
+| [`chat/`](src/helpdeskly/chat) | the conversations, and the messages that wait for a reply |
+| [`shop/`](src/helpdeskly/shop) | the orders, payments, returns, tickets and handoffs, each rule next to its own SQL |
+| [`observability/`](src/helpdeskly/observability) | the traces, and what each reply costs and how long it takes |
+| [`db/`](src/helpdeskly/db) | how to open the database, and its migrations |
+
+A folder uses only the ones below it in this table, and `chat/`, `shop/` and `observability/` do not use each other. So the rules of the shop know nothing about Claude or the web. [Import Linter](https://import-linter.readthedocs.io/) checks it, with the list in [`pyproject.toml`](pyproject.toml), and the `Tests` job runs it on every pull request:
+
+```bash
+uv run lint-imports
+```
+
+[`deploy/`](deploy) has what runs around Helpdeskly: the settings of nginx, PostgreSQL and the monitoring, which Docker Compose and Kubernetes share, and the files of Kubernetes.
 
 ### Working on it with Claude Code
 

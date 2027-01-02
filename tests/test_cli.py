@@ -13,7 +13,7 @@ from fakes import (
 
 from evals.databases import empty_database
 from helpdeskly.cli import main
-from helpdeskly.migrate import migrate
+from helpdeskly.db.migrate import migrate
 
 
 def test_verbose_logs_the_tokens_and_time_of_each_request(fake_api, caplog):

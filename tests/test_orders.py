@@ -1,6 +1,6 @@
 from datetime import date
 
-from helpdeskly.orders import Order, OrderLine, OrderStatus, ReturnStatus, Shipment
+from helpdeskly.shop.orders import Order, OrderLine, OrderStatus, ReturnStatus, Shipment
 
 LINES = (OrderLine("Ethiopia coffee beans 500 g", 1, 1590),)
 ADDRESS = "Calle de Alcalá 120, 28009 Madrid"

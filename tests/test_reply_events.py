@@ -6,9 +6,8 @@ import psycopg
 import pytest
 from fakes import QUESTION
 
-from helpdeskly import storage
-from helpdeskly.news import LINE, News, tell
-from helpdeskly.reply_events import (
+from helpdeskly.chat.news import LINE, News, tell
+from helpdeskly.chat.reply_events import (
     Event,
     add_events,
     ask_to_confirm,
@@ -17,7 +16,8 @@ from helpdeskly.reply_events import (
     is_decided,
     progress_of,
 )
-from helpdeskly.unanswered import add_message, let_go, take_message
+from helpdeskly.chat.unanswered import add_message, let_go, take_message
+from helpdeskly.db import storage
 
 START = Event("start", {})
 TEXT = Event("text", {"text": "Sorry, "})
@@ -104,14 +104,14 @@ def test_a_copy_hears_the_others_again_after_any_error(db, monkeypatch):
             raise away.pop()
         return connect(*args, **kwargs)
 
-    monkeypatch.setattr("helpdeskly.news.psycopg.connect", connect_when_it_is_back)
+    monkeypatch.setattr("helpdeskly.chat.news.psycopg.connect", connect_when_it_is_back)
 
     async def hear():
         news, loop = News(), asyncio.get_running_loop()
         listening = loop.run_in_executor(None, news.listen, loop)
         try:
             await asyncio.sleep(2)
-            monkeypatch.setattr("helpdeskly.news.LOOK_EVERY_SECONDS", 60)
+            monkeypatch.setattr("helpdeskly.chat.news.LOOK_EVERY_SECONDS", 60)
             with news.about(LINE) as bell:
                 with db.connection() as conn:
                     tell(conn, LINE)

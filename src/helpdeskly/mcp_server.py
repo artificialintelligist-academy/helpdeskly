@@ -20,20 +20,20 @@ from mcp.types import (
     Tool,
 )
 
-from helpdeskly import storage
-from helpdeskly.conversations import web_conversation
-from helpdeskly.handoffs import open_handoffs
-from helpdeskly.orders import Order
-from helpdeskly.payments import Refund
-from helpdeskly.policy import RETURNS_POLICY_TITLE, returns_policy
-from helpdeskly.storage import Database
-from helpdeskly.tools import (
+from helpdeskly.agent.tools import (
     READ_ONLY,
     SHOP_TOOLS,
     Shop,
     ShopTool,
     answer_tool_call,
 )
+from helpdeskly.chat.conversations import web_conversation
+from helpdeskly.db import storage
+from helpdeskly.db.storage import Database
+from helpdeskly.shop.handoffs import open_handoffs
+from helpdeskly.shop.orders import Order, find_order
+from helpdeskly.shop.payments import Refund
+from helpdeskly.shop.policy import RETURNS_POLICY_TITLE, returns_policy
 
 DATABASE_AWAY = (
     "The shop's database does not answer, so nothing could be looked up. It is "
@@ -132,7 +132,7 @@ class NoPayments:
 def find_any_order(db: Database, number: int, email: str) -> Order | None:
     """Look up an order for the team, however many lookups have failed."""
     with db.connection() as conn:
-        return storage.find_order(conn, number, email)
+        return find_order(conn, number, email)
 
 
 async def list_tools(

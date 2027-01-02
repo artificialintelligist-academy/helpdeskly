@@ -25,16 +25,16 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from evals.harness import DEFAULT_TRIALS, positive_number
 from evals.jsonl import ID_PATTERN, InvalidEvalFile, read_items
-from helpdeskly.client import explain_api_error, has_credentials, make_client
-from helpdeskly.pricing import PRICES, cost_of, dollars
-from helpdeskly.ticket_writer import (
+from helpdeskly.agent.client import explain_api_error, has_credentials, make_client
+from helpdeskly.agent.ticket_writer import (
     TICKET_MODEL,
     TicketNotFiled,
     Turn,
     read_ticket,
     ticket_request,
 )
-from helpdeskly.tickets import Category, Ticket
+from helpdeskly.observability.pricing import PRICES, cost_of, dollars
+from helpdeskly.shop.tickets import Category, Ticket
 
 TICKET_EXAM_PATH = Path(__file__).with_name("ticket_exam.jsonl")
 POLL_SECONDS = 30
@@ -245,7 +245,7 @@ def take_exam(
     unpriced = sorted(set().union(*(ticket.unpriced for ticket in tickets)))
     if unpriced:
         print(
-            f"No price for {', '.join(unpriced)} in helpdeskly/pricing.py: "
+            f"No price for {', '.join(unpriced)} in observability/pricing.py: "
             "the cost leaves out its requests."
         )
     return results

@@ -14,14 +14,14 @@ from fakes import (
     without_cache_control,
 )
 
-from helpdeskly.attachments import (
+from helpdeskly.agent.attachments import (
     AttachmentNotSupported,
     attachment_block,
     check_attachments,
     media_type,
 )
 from helpdeskly.cli import main
-from helpdeskly.policy import returns_policy_document
+from helpdeskly.shop.policy import returns_policy_document
 
 
 def uploaded(filename, mime_type):

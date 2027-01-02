@@ -1,5 +1,5 @@
-from helpdeskly import policy
-from helpdeskly.policy import returns_policy, returns_policy_document
+from helpdeskly.shop import policy
+from helpdeskly.shop.policy import returns_policy, returns_policy_document
 
 
 def test_the_policy_takes_the_return_window_from_the_shop_rules(monkeypatch):

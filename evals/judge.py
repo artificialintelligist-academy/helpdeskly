@@ -18,15 +18,15 @@ from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 from evals.graders import Judge, Turn
 from evals.jsonl import ID_PATTERN, read_items
-from helpdeskly.agent import SHOP_NAME, reply_with_sources
-from helpdeskly.client import (
+from helpdeskly.agent.client import (
     CACHE_CONTROL,
     FALLBACK_BETA,
     MAX_TOKENS,
     log_usage,
     reply_text,
 )
-from helpdeskly.tools import SHOP_TOOLS
+from helpdeskly.agent.conversation import SHOP_NAME, reply_with_sources
+from helpdeskly.agent.tools import SHOP_TOOLS
 
 JUDGE_RULES_PATH = Path(__file__).with_name("judge_rules.jsonl")
 JUDGE_MODEL = "claude-opus-5-5"

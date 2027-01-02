@@ -20,10 +20,11 @@ from fakes import (
     without_cache_control,
 )
 
-from helpdeskly import storage
-from helpdeskly.agent import COMPACTION_INSTRUCTIONS
+from helpdeskly.agent.conversation import COMPACTION_INSTRUCTIONS
 from helpdeskly.cli import main
-from helpdeskly.policy import returns_policy_document
+from helpdeskly.db import storage
+from helpdeskly.shop.orders import get_order
+from helpdeskly.shop.policy import returns_policy_document
 
 FOLLOW_UP = "And when will it arrive? My email is lucia.martin@example.com"
 SUMMARY = (
@@ -159,7 +160,7 @@ def test_chat_asks_the_customer_to_confirm_between_their_messages(
         f"  To:   {NEW_ADDRESS}\nConfirm? [y/N] Done.\n> {ANSWER}\n> \n"
     )
     with storage.open_database() as db, db.connection() as conn:
-        assert storage.get_order(conn, 1044).delivery_address == NEW_ADDRESS
+        assert get_order(conn, 1044).delivery_address == NEW_ADDRESS
 
 
 def test_chat_without_messages_calls_nobody(fake_api, customer):
@@ -279,7 +280,7 @@ def test_chat_resume_goes_on_where_the_conversation_was_left(
 ):
     conversation_id = chat_once(fake_api, customer, capsys, QUESTION)
     # The home folder is another one in the sandbox, with the same database.
-    monkeypatch.setattr("helpdeskly.agent.WORK_FOLDER", tmp_path / "sandbox")
+    monkeypatch.setattr("helpdeskly.agent.conversation.WORK_FOLDER", tmp_path / "sandbox")
     customer(FOLLOW_UP)
     fake_api.reply(reply(ORDER_ANSWER))
 

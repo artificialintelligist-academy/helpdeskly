@@ -7,13 +7,13 @@ from pathlib import Path
 
 import pytest
 
-from helpdeskly import storage
-from helpdeskly.handoffs import hand_off, mark_answered
-from helpdeskly.metrics import METRICS_ENDPOINT_VARIABLE, open_metrics
-from helpdeskly.pricing import Bill
-from helpdeskly.unanswered import add_message
+from helpdeskly.chat.unanswered import add_message
+from helpdeskly.db import storage
+from helpdeskly.observability.pricing import Bill
+from helpdeskly.shop.handoffs import hand_off, mark_answered
+from helpdeskly.web.metrics import METRICS_ENDPOINT_VARIABLE, open_metrics
 
-ALERTS = Path(__file__).parent.parent / "sandbox" / "alerts.yml"
+ALERTS = Path(__file__).parent.parent / "deploy" / "monitoring" / "alerts.yml"
 NOTHING_HAPPENED = {
     ("helpdeskly.cost.dollars", "Reply"): 0,
     ("helpdeskly.cost.dollars", "Ticket"): 0,
@@ -94,7 +94,7 @@ def test_the_metrics_say_what_waits_for_claude_and_for_a_person(numbers, db):
 
 
 def test_the_metrics_are_sent_again_and_again(numbers, db, monkeypatch):
-    monkeypatch.setattr("helpdeskly.metrics.EXPORT_EVERY_SECONDS", 0.05)
+    monkeypatch.setattr("helpdeskly.web.metrics.EXPORT_EVERY_SECONDS", 0.05)
     with open_metrics(db):
         deadline = time.monotonic() + 10
         while len(numbers.metrics_received) < 3:

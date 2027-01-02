@@ -4,7 +4,7 @@ on:
   pull_request:
     paths:
       - evals/judge*
-      - src/helpdeskly/tools.py
+      - src/helpdeskly/agent/tools.py
       - .github/actions/anthropic-identity/**
       - .github/workflows/judge-exam.yml
 

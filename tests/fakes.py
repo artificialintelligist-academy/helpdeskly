@@ -10,11 +10,11 @@ import httpx2
 from anthropic.lib.credentials import WorkloadIdentityCredentials
 from fake_stripe import FakeStripe
 
-from helpdeskly import storage
-from helpdeskly.client import make_client
-from helpdeskly.payments import StripePayments
-from helpdeskly.policy import RETURNS_POLICY_TITLE, returns_policy_document
-from helpdeskly.tools import TOOL_PREFIX, Shop, find_order
+from helpdeskly.agent.client import make_client
+from helpdeskly.agent.tools import TOOL_PREFIX, Shop, find_order
+from helpdeskly.db import storage
+from helpdeskly.shop.payments import StripePayments
+from helpdeskly.shop.policy import RETURNS_POLICY_TITLE, returns_policy_document
 
 QUESTION = "Where is my order 1042?"
 ANSWER = "A person from the team will check order 1042 and reply by email."

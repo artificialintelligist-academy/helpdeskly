@@ -16,15 +16,15 @@ from fakes import (
     ticket_response,
 )
 
-from helpdeskly import storage
-from helpdeskly.cli import main
-from helpdeskly.ticket_writer import (
+from helpdeskly.agent.ticket_writer import (
     TICKET_FORMAT,
     Turn,
     ticket_request,
     ticket_system_prompt,
 )
-from helpdeskly.tickets import Category, Ticket
+from helpdeskly.cli import main
+from helpdeskly.db import storage
+from helpdeskly.shop.tickets import Category, Ticket, add_ticket, count_tickets
 
 RETURN_TICKET = Ticket(
     category=Category.RETURN,
@@ -59,7 +59,7 @@ def test_a_category_that_differs_only_in_case_is_accepted():
 
 def test_add_ticket_saves_each_order_number_once():
     with storage.open_database() as db, db.connection() as conn:
-        ticket_id = storage.add_ticket(db, "¿Puedo devolverlo?", "Sí.", RETURN_TICKET)
+        ticket_id = add_ticket(db, "¿Puedo devolverlo?", "Sí.", RETURN_TICKET)
         rows = conn.execute(
             "SELECT order_number FROM ticket_orders WHERE ticket_id = %s "
             "ORDER BY order_number",
@@ -75,7 +75,7 @@ def test_tickets_counts_them_by_category_and_who_needs_a_person(capsys):
     )
     with storage.open_database() as db:
         for ticket in (RETURN_TICKET, RETURN_TICKET, shipping):
-            storage.add_ticket(db, "Question", "Reply", ticket)
+            add_ticket(db, "Question", "Reply", ticket)
 
     exit_code = main(["tickets"])
 
@@ -170,7 +170,7 @@ def assert_no_ticket_filed(capsys, exit_code, reason):
     assert output.out == ANSWER + "\n"
     assert output.err == f"No ticket filed. {reason}\n"
     with storage.open_database() as db:
-        assert sum(storage.count_tickets(db).values()) == 0
+        assert sum(count_tickets(db).values()) == 0
 
 
 def test_ask_keeps_the_reply_when_the_ticket_cannot_be_filed(fake_api, capsys):
