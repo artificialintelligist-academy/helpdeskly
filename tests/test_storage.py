@@ -4,11 +4,20 @@ from datetime import date
 import psycopg
 import pytest
 
-from helpdeskly import storage
 from helpdeskly.cli import main
-from helpdeskly.orders import OrderLine, OrderStatus, Shipment
-from helpdeskly.seed import TEST_ORDERS
-from helpdeskly.tickets import Category, Ticket
+from helpdeskly.db import storage
+from helpdeskly.shop.orders import (
+    OrderLine,
+    OrderStatus,
+    Shipment,
+    add_orders,
+    change_delivery_address,
+    count_orders,
+    find_order,
+    get_order,
+)
+from helpdeskly.shop.seed import TEST_ORDERS
+from helpdeskly.shop.tickets import Category, Ticket, add_ticket, count_tickets
 
 
 def test_seed_adds_the_test_orders(capsys):
@@ -17,7 +26,7 @@ def test_seed_adds_the_test_orders(capsys):
     assert exit_code == 0
     assert capsys.readouterr().out == "Added 5 test orders.\n"
     with storage.open_database() as db:
-        assert storage.count_orders(db) == 5
+        assert count_orders(db) == 5
 
 
 def test_seed_does_nothing_when_there_are_orders(capsys):
@@ -31,14 +40,14 @@ def test_seed_does_nothing_when_there_are_orders(capsys):
         "The database already has orders, nothing to add.\n"
     )
     with storage.open_database() as db:
-        assert storage.count_orders(db) == 5
+        assert count_orders(db) == 5
 
 
 def test_get_order_returns_its_lines_in_order_and_its_total():
     main(["seed"])
 
     with storage.open_database() as db, db.connection() as conn:
-        order = storage.get_order(conn, 1042)
+        order = get_order(conn, 1042)
 
     assert order is not None
     assert order.email == "lucia.martin@example.com"
@@ -55,7 +64,7 @@ def test_get_order_returns_its_shipment():
     main(["seed"])
 
     with storage.open_database() as db, db.connection() as conn:
-        order = storage.get_order(conn, 1043)
+        order = get_order(conn, 1043)
 
     assert order is not None
     assert order.shipment == Shipment(
@@ -70,14 +79,14 @@ def test_get_order_returns_none_for_an_unknown_number():
     main(["seed"])
 
     with storage.open_database() as db, db.connection() as conn:
-        assert storage.get_order(conn, 9999) is None
+        assert get_order(conn, 9999) is None
 
 
 def test_find_order_returns_the_order_when_the_email_matches():
     main(["seed"])
 
     with storage.open_database() as db, db.connection() as conn:
-        order = storage.find_order(conn, 1042, "lucia.martin@example.com")
+        order = find_order(conn, 1042, "lucia.martin@example.com")
 
     assert order is not None
     assert order.number == 1042
@@ -87,7 +96,7 @@ def test_find_order_ignores_case_and_spaces_in_the_email():
     main(["seed"])
 
     with storage.open_database() as db, db.connection() as conn:
-        order = storage.find_order(conn, 1042, "  Lucia.Martin@Example.com ")
+        order = find_order(conn, 1042, "  Lucia.Martin@Example.com ")
 
     assert order is not None
     assert order.number == 1042
@@ -97,7 +106,7 @@ def test_find_order_hides_an_order_placed_with_another_email():
     main(["seed"])
 
     with storage.open_database() as db, db.connection() as conn:
-        assert storage.find_order(conn, 1042, "marco.rossi@example.com") is None
+        assert find_order(conn, 1042, "marco.rossi@example.com") is None
 
 
 def test_the_database_of_this_computer_is_the_default(monkeypatch):
@@ -114,9 +123,9 @@ def test_the_reader_reads_and_cannot_change_anything():
 
     with storage.open_database(storage.reader_url()) as db:
         with db.connection() as conn:
-            assert storage.get_order(conn, 1044).number == 1044
+            assert get_order(conn, 1044).number == 1044
         with pytest.raises(psycopg.errors.InsufficientPrivilege):
-            storage.change_delivery_address(db, 1044, "Calle Mayor 5, 28013 Madrid")
+            change_delivery_address(db, 1044, "Calle Mayor 5, 28013 Madrid")
 
 
 def test_the_shops_user_cannot_run_programs_next_to_the_database():
@@ -149,7 +158,7 @@ def test_the_database_can_restart_while_a_program_uses_it():
         with psycopg.connect(storage.database_url()) as other:
             other.execute("SELECT pg_terminate_backend(%s)", (alive,))
 
-        assert storage.count_orders(db) == 0
+        assert count_orders(db) == 0
 
 
 def test_a_connection_does_not_wait_for_a_computer_that_is_gone():
@@ -175,9 +184,9 @@ def test_the_database_takes_every_status_of_an_order(status):
     order = replace(TEST_ORDERS[2], status=status)
 
     with storage.open_database() as db:
-        storage.add_orders(db, [order])
+        add_orders(db, [order])
         with db.connection() as conn:
-            assert storage.get_order(conn, order.number) == order
+            assert get_order(conn, order.number) == order
 
 
 @pytest.mark.parametrize("category", Category)
@@ -191,6 +200,6 @@ def test_the_database_takes_every_category_of_a_ticket(category):
     )
 
     with storage.open_database() as db:
-        storage.add_ticket(db, "Do you ship to Portugal?", "Yes.", ticket)
+        add_ticket(db, "Do you ship to Portugal?", "Yes.", ticket)
 
-        assert storage.count_tickets(db)[category] == 1
+        assert count_tickets(db)[category] == 1

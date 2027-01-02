@@ -22,7 +22,12 @@ from evals.graders import ToolCall, Turn
 from evals.harness import DEFAULT_TRIALS, configure_logging, positive_number
 from evals.jsonl import ID_PATTERN, InvalidEvalFile, read_items
 from evals.judge import JUDGE_MODEL, JudgeRule, NoVerdict, ask_judge, load_rules
-from helpdeskly.client import MODEL, explain_api_error, has_credentials, make_client
+from helpdeskly.agent.client import (
+    MODEL,
+    explain_api_error,
+    has_credentials,
+    make_client,
+)
 
 JUDGE_EXAM_PATH = Path(__file__).with_name("judge_exam.jsonl")
 

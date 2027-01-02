@@ -5,18 +5,19 @@ import time
 import psycopg
 
 from evals.databases import empty_database
-from helpdeskly import storage
+from helpdeskly.chat.unanswered import take_message
 from helpdeskly.cli import main
-from helpdeskly.migrate import migrate
-from helpdeskly.storage import Lock, one_at_a_time
-from helpdeskly.unanswered import take_message
+from helpdeskly.db import storage
+from helpdeskly.db.migrate import migrate
+from helpdeskly.db.storage import Lock, one_at_a_time
+from helpdeskly.shop.orders import count_orders
 
 
 def test_several_copies_run_the_migrations_one_at_a_time(monkeypatch):
     command = [
         sys.executable,
         "-c",
-        "from helpdeskly.migrate import migrate; migrate()",
+        "from helpdeskly.db.migrate import migrate; migrate()",
     ]
     with empty_database() as url:
         monkeypatch.setenv("HELPDESKLY_DATABASE_URL", url)
@@ -29,7 +30,7 @@ def test_several_copies_run_the_migrations_one_at_a_time(monkeypatch):
         assert [copy.wait(timeout=30) for copy in copies] == [0, 0, 0]
 
         with storage.open_database(url) as db:
-            assert storage.count_orders(db) == 0
+            assert count_orders(db) == 0
 
 
 def wait_until_waiting(conn, number):
@@ -50,7 +51,7 @@ def test_running_the_migrations_again_keeps_what_there_is(capsys):
     assert main(["migrate"]) == 0
 
     with storage.open_database() as db:
-        assert storage.count_orders(db) == 5
+        assert count_orders(db) == 5
 
 
 def test_a_command_says_that_the_migrations_are_missing(monkeypatch, capsys):

@@ -6,10 +6,7 @@ from functools import partial
 from fake_stripe import FakeStripe
 from fakes import NEW_ADDRESS, fake_shop
 
-from helpdeskly import storage
-from helpdeskly.cli import main
-from helpdeskly.seed import LUCIA_ADDRESS, MARCO_ADDRESS
-from helpdeskly.tools import (
+from helpdeskly.agent.tools import (
     ALLOWED_TOOLS,
     CHANGE_ADDRESS_INPUT_SCHEMA,
     HAND_OFF_INPUT_SCHEMA,
@@ -25,6 +22,10 @@ from helpdeskly.tools import (
     sdk_tool,
     track_shipment,
 )
+from helpdeskly.cli import main
+from helpdeskly.db import storage
+from helpdeskly.shop.orders import get_order, orders_without_payment, set_payment
+from helpdeskly.shop.seed import LUCIA_ADDRESS, MARCO_ADDRESS
 
 
 def test_claude_gets_exactly_these_tools_and_only_the_ones_that_read_run_alone():
@@ -156,7 +157,7 @@ def test_change_delivery_address_sends_an_order_being_prepared_to_the_new_addres
         result = change_delivery_address(
             fake_shop(db), 1044, "marco.rossi@example.com", NEW_ADDRESS
         )
-        order = storage.get_order(conn, 1044)
+        order = get_order(conn, 1044)
 
     assert json.loads(result) == {
         "found": True,
@@ -173,7 +174,7 @@ def test_change_delivery_address_leaves_an_order_that_has_left_the_shop():
         result = change_delivery_address(
             fake_shop(db), 1042, "lucia.martin@example.com", NEW_ADDRESS
         )
-        order = storage.get_order(conn, 1042)
+        order = get_order(conn, 1042)
 
     assert json.loads(result) == {
         "found": True,
@@ -190,7 +191,7 @@ def test_change_delivery_address_says_when_no_order_matches():
         result = change_delivery_address(
             fake_shop(db), 1044, "lucia.martin@example.com", NEW_ADDRESS
         )
-        order = storage.get_order(conn, 1044)
+        order = get_order(conn, 1044)
 
     assert json.loads(result) == {"found": False}
     assert order.delivery_address == MARCO_ADDRESS
@@ -227,8 +228,8 @@ def test_only_a_change_the_order_can_make_is_shown_to_the_customer():
 
 def paid_shop(conn, stripe):
     """The test shop with every order paid in the fake Stripe."""
-    for order in storage.orders_without_payment(conn):
-        storage.set_payment(conn, order.number, stripe.add_payment(order.total_cents))
+    for order in orders_without_payment(conn):
+        set_payment(conn, order.number, stripe.add_payment(order.total_cents))
     return fake_shop(conn, stripe)
 
 

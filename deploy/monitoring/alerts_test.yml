@@ -1,0 +1,163 @@
+# When each alert goes off and, as important, when it does not. promtool, which
+# comes with Prometheus, runs them on made-up metrics (deploy/tests/test_sandbox.py).
+# '0x4 1x20' is a 0, four more, a 1 and twenty more, one each interval.
+rule_files: [alerts.yml]
+evaluation_interval: 15s
+
+tests:
+  - name: The first message of a quiet day fails
+    interval: 15s
+    input_series:
+      - series: helpdeskly_replies_total{outcome="answered"}
+        values: 0x40
+      - series: helpdeskly_replies_total{outcome="failed"}
+        values: 0x20 1x20
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: CustomersWithoutReply
+      - eval_time: 6m
+        alertname: CustomersWithoutReply
+        exp_alerts:
+          - exp_annotations:
+              summary: Customers are left without a reply
+              description: >-
+                100% of the replies of the last 15 minutes failed. The log of
+                web says why.
+
+  - name: One message in a hundred fails
+    interval: 15s
+    input_series:
+      - series: helpdeskly_replies_total{outcome="answered"}
+        values: 0+5x40
+      - series: helpdeskly_replies_total{outcome="failed"}
+        values: 0x20 2x20
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CustomersWithoutReply
+
+  - name: Nobody writes
+    interval: 15s
+    input_series:
+      - series: helpdeskly_replies_total{outcome="answered"}
+        values: 7x40
+      - series: helpdeskly_replies_total{outcome="failed"}
+        values: 3x40
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: CustomersWithoutReply
+
+  - name: The page stops, and a restart of a minute does not count
+    interval: 15s
+    input_series:
+      - series: helpdeskly_handoffs_open
+        values: 0x20 _x4 0x20 _x20
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ChatPageDown
+      - eval_time: 14m
+        alertname: ChatPageDown
+        exp_alerts:
+          - exp_annotations:
+              summary: The chat page is down
+              description: >-
+                It has sent no metrics for 2 minutes. Look whether web and
+                relay are running.
+
+  - name: A message waits
+    interval: 15s
+    input_series:
+      - series: helpdeskly_messages_longest_wait_seconds
+        values: 0+15x40
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: CustomersWaitTooLong
+      - eval_time: 6m
+        alertname: CustomersWaitTooLong
+        exp_alerts:
+          - exp_annotations:
+              summary: Customers wait too long
+              description: >-
+                The oldest message has waited 6m 0s. The traces say where the
+                time goes.
+
+  - name: Two of three replies take long to start, and later one of three
+    interval: 15s
+    input_series:
+      - series: helpdeskly_replies_slow_total
+        values: 0x20 2x140
+      - series: helpdeskly_replies_total{outcome="answered"}
+        values: 0x20 3x20 6x120
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: RepliesAreSlow
+      - eval_time: 6m
+        alertname: RepliesAreSlow
+        exp_alerts:
+          - exp_annotations:
+              summary: Replies are slow to start
+              description: >-
+                66.67% of the replies of the last 15 minutes took over 10
+                seconds to start. The traces say where the time goes.
+      - eval_time: 12m
+        alertname: RepliesAreSlow
+
+  - name: Two dollars in an hour are fine, and three are not
+    interval: 1m
+    input_series:
+      - series: helpdeskly_cost_dollars_total{request="Reply"}
+        values: 0x10 1.5x10 2.5x100
+      - series: helpdeskly_cost_dollars_total{request="Ticket"}
+        values: 0x10 0.25x10 0.5x100
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: SpendingTooFast
+      - eval_time: 61m
+        alertname: SpendingTooFast
+        exp_alerts:
+          - exp_annotations:
+              summary: Claude is costing more than usual
+              description: >-
+                3.00 dollars in the last hour. In the pod or the container of
+                web, and not on your own computer, `helpdeskly costs --hours
+                1` says in which conversations.
+      - eval_time: 90m
+        alertname: SpendingTooFast
+
+  - name: A tool fails, and it is over 15 minutes later
+    interval: 15s
+    input_series:
+      - series: helpdeskly_tool_failures_total{tool="refund_order"}
+        values: 0x20 1x100
+      - series: helpdeskly_tool_failures_total{tool="find_order"}
+        values: 0x120
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ShopToolFails
+        exp_alerts:
+          - exp_labels:
+              tool: refund_order
+            exp_annotations:
+              summary: A tool of the shop fails
+              description: >-
+                refund_order failed in the last 15 minutes. The log of web
+                says why.
+      - eval_time: 21m
+        alertname: ShopToolFails
+
+  - name: Two customers wait for a person
+    interval: 15s
+    input_series:
+      - series: helpdeskly_handoffs_open
+        values: 0x20 2x20
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: QuestionsForTheTeam
+      - eval_time: 6m
+        alertname: QuestionsForTheTeam
+        exp_alerts:
+          - exp_annotations:
+              summary: Customers wait for a person of the team
+              description: >-
+                Questions without an answer: 2. Read them in the pod or the
+                container of web, and not on your own computer, with
+                `helpdeskly handoffs`.

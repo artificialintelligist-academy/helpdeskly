@@ -4,9 +4,16 @@ from anthropic.types.beta import BetaMessage
 from fakes import claude_response
 
 from evals.judge import JUDGE_MODEL
-from helpdeskly.client import MODEL
-from helpdeskly.pricing import PRICES, Cost, charge, cost_of, cost_of_models, metered
-from helpdeskly.ticket_writer import TICKET_MODEL
+from helpdeskly.agent.client import MODEL
+from helpdeskly.agent.ticket_writer import TICKET_MODEL
+from helpdeskly.observability.pricing import (
+    PRICES,
+    Cost,
+    charge,
+    cost_of,
+    cost_of_models,
+    metered,
+)
 
 
 def response(usage, model="claude-opus-5-5"):

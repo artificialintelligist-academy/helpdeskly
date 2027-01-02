@@ -9,8 +9,8 @@ from fakes import (
     ticket_response,
 )
 
+from helpdeskly.agent.client import has_credentials
 from helpdeskly.cli import main
-from helpdeskly.client import has_credentials
 
 
 def file_ticket(fake_api, responses, requests):

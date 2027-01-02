@@ -18,16 +18,7 @@ from evals.golden_set import Case, load_cases
 from evals.graders import Judge, ToolCall, Turn, grade
 from evals.jsonl import InvalidEvalFile
 from evals.judge import JUDGE_MODEL, JUDGE_REQUEST, make_judge
-from helpdeskly import storage
-from helpdeskly.agent import (
-    REPLY_EFFORT,
-    AgentError,
-    Answer,
-    Conversation,
-    explain_unfinished_reply,
-    reply_with_sources,
-)
-from helpdeskly.client import (
+from helpdeskly.agent.client import (
     EFFORTS,
     MODEL,
     Effort,
@@ -35,12 +26,21 @@ from helpdeskly.client import (
     has_credentials,
     make_client,
 )
-from helpdeskly.measures import Stopwatch
-from helpdeskly.orders import Order
-from helpdeskly.payments import Refund, RefundStatus
-from helpdeskly.pricing import PRICES, Bill, dollars, metered
-from helpdeskly.seed import add_test_orders
-from helpdeskly.tools import AddressChange, tool_name
+from helpdeskly.agent.conversation import (
+    REPLY_EFFORT,
+    AgentError,
+    Answer,
+    Conversation,
+    explain_unfinished_reply,
+    reply_with_sources,
+)
+from helpdeskly.agent.tools import AddressChange, tool_name
+from helpdeskly.db import storage
+from helpdeskly.observability.measures import Stopwatch
+from helpdeskly.observability.pricing import PRICES, Bill, dollars, metered
+from helpdeskly.shop.orders import Order
+from helpdeskly.shop.payments import Refund, RefundStatus
+from helpdeskly.shop.seed import add_test_orders
 
 DEFAULT_TRIALS = 3
 
@@ -278,7 +278,7 @@ def run_golden_set(
     unpriced = sorted(set().union(*(result.unpriced for result in results)))
     if unpriced:
         print(
-            f"No price for {', '.join(unpriced)} in helpdeskly/pricing.py: "
+            f"No price for {', '.join(unpriced)} in observability/pricing.py: "
             "the cost leaves out its requests."
         )
     return results

@@ -8,12 +8,12 @@ import pytest
 from fakes import order_1042
 from mcp import Client, MCPError, StdioServerParameters
 
-from helpdeskly import storage
+from helpdeskly.agent.guards import MAX_FAILED_LOOKUPS, add_failed_lookup
 from helpdeskly.cli import main
-from helpdeskly.guards import MAX_FAILED_LOOKUPS
-from helpdeskly.handoffs import hand_off
+from helpdeskly.db import storage
 from helpdeskly.mcp_server import DATABASE_AWAY, HANDOFFS_AT_ONCE, mcp_server
-from helpdeskly.policy import returns_policy
+from helpdeskly.shop.handoffs import hand_off
+from helpdeskly.shop.policy import returns_policy
 
 LUCIA_1042 = {"order_number": 1042, "email": "lucia.martin@example.com"}
 
@@ -114,7 +114,7 @@ def test_the_team_can_look_up_an_order_blocked_for_customers():
     main(["seed"])
     with storage.open_database() as db, db.connection() as conn:
         for number in range(MAX_FAILED_LOOKUPS):
-            storage.add_failed_lookup(conn, 1042, f"guess{number}@example.com")
+            add_failed_lookup(conn, 1042, f"guess{number}@example.com")
 
     result = call("find_order", LUCIA_1042)
 

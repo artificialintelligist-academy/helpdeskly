@@ -14,10 +14,10 @@ import pytest
 from claude_agent_sdk import ClaudeAgentOptions, query
 from fakes import claude_response
 
-from helpdeskly.agent import AGENT_ENVIRONMENT
+from helpdeskly.agent.conversation import AGENT_ENVIRONMENT
 from helpdeskly.cli import main
+from helpdeskly.db.storage import READER_VARIABLE, reader_url
 from helpdeskly.mcp_server import SERVED_TOOLS
-from helpdeskly.storage import READER_VARIABLE, reader_url
 
 REPOSITORY = Path(__file__).parent.parent
 PLUGIN = REPOSITORY / "plugins" / "helpdeskly"

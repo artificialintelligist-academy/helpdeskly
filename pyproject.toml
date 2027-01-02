@@ -41,12 +41,31 @@ build-backend = "uv_build"
 [dependency-groups]
 dev = [
     "httpx2>=2.18.1",
+    "import-linter>=2.18",
     "pytest>=9.2.0",
 ]
 
 [tool.alembic]
-script_location = "%(here)s/src/helpdeskly/migrations"
+script_location = "%(here)s/src/helpdeskly/db/migrations"
 
 [tool.pytest]
 testpaths = ["tests"]
 pythonpath = ["."]
+
+# Who may import whom: a folder uses only the ones below it. Two that share a line
+# do not use each other.
+[tool.importlinter]
+root_package = "helpdeskly"
+
+[[tool.importlinter.contracts]]
+name = "Each folder uses only the ones below it"
+type = "layers"
+layers = [
+    "cli",
+    "web | mcp_server",
+    "agent",
+    "chat | shop | observability",
+    "db",
+]
+exhaustive = true
+containers = ["helpdeskly"]

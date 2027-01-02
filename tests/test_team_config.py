@@ -14,7 +14,7 @@ import pytest
 from claude_agent_sdk import ClaudeAgentOptions, query
 from fakes import claude_response
 
-from helpdeskly.agent import AGENT_ENVIRONMENT
+from helpdeskly.agent.conversation import AGENT_ENVIRONMENT
 
 SETTINGS = Path(__file__).parent.parent / ".claude" / "settings.json"
 SECRET = "made-up-key-of-the-team"

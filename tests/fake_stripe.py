@@ -8,7 +8,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 import stripe
 
-from helpdeskly.payments import APPROVAL_REQUIRED
+from helpdeskly.shop.payments import APPROVAL_REQUIRED
 
 STRIPE_TEST_KEY = "rk_test_helpdeskly-made-up-key"
 

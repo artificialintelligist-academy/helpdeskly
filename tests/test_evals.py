@@ -26,8 +26,9 @@ from evals import golden_set
 from evals.golden_set import load_cases
 from evals.harness import main
 from evals.jsonl import InvalidEvalFile
-from helpdeskly import storage
-from helpdeskly.pricing import PRICES
+from helpdeskly.db import storage
+from helpdeskly.observability.pricing import PRICES
+from helpdeskly.shop.orders import count_orders
 
 SHIPPED = "Your order 1042 is on its way with Northline Express."
 RETURN_OPEN = "Yes, you can return order 1043 until 24 December 2026."
@@ -48,7 +49,7 @@ def clock(monkeypatch):
     A reply reads it at the start, at its first text and at the end.
     """
     clock = SimpleNamespace(perf_counter=count().__next__)
-    monkeypatch.setattr("helpdeskly.measures.time", clock)
+    monkeypatch.setattr("helpdeskly.observability.measures.time", clock)
 
 
 def text_reply(text, stop_reason="end_turn"):
@@ -353,7 +354,7 @@ def test_each_trial_starts_from_its_own_database_with_the_test_orders(
     results = [conversation(fake_api.requests[i])[-1]["content"][0] for i in (1, 3)]
     assert all(json.loads(result["content"][0]["text"])["found"] for result in results)
     with storage.open_database() as db:
-        assert storage.count_orders(db) == 0
+        assert count_orders(db) == 0
 
 
 def test_trials_runs_each_case_that_many_times(fake_api, capsys):
@@ -656,6 +657,6 @@ def test_a_model_without_a_price_is_named_below_the_cost(
     assert capsys.readouterr().out.endswith(
         "Helpdeskly cost $0.0013, $0.0013 per trial. The judge cost $0.0013.\n"
         "First text: 1.0 s, whole reply 2.0 s.\n"
-        "No price for claude-sonnet-5 in helpdeskly/pricing.py: the cost leaves "
+        "No price for claude-sonnet-5 in observability/pricing.py: the cost leaves "
         "out its requests.\n"
     )

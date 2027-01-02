@@ -13,7 +13,7 @@ from fakes import (
 
 from evals import ticket_exam
 from evals.ticket_exam import load_cases, main
-from helpdeskly.ticket_writer import Turn, ticket_request
+from helpdeskly.agent.ticket_writer import Turn, ticket_request
 
 QUESTION = "Where is my order 1042?"
 ANSWER = "A person from the team will check order 1042 and reply by email."

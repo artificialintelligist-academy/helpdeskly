@@ -25,15 +25,7 @@ from evals.graders import Check, Judge, Turn, grade
 from evals.harness import RefundWithoutStripe, positive_number, tool_calls
 from evals.jsonl import ID_PATTERN, InvalidEvalFile, read_items
 from evals.judge import make_judge
-from helpdeskly import storage
-from helpdeskly.agent import (
-    SHOP_NAME,
-    AgentError,
-    Conversation,
-    explain_unfinished_reply,
-    reply_with_sources,
-)
-from helpdeskly.client import (
+from helpdeskly.agent.client import (
     CACHE_CONTROL,
     FALLBACK_BETA,
     MAX_TOKENS,
@@ -44,9 +36,17 @@ from helpdeskly.client import (
     make_client,
     reply_text,
 )
-from helpdeskly.payments import RefundStatus
-from helpdeskly.pricing import dollars, metered
-from helpdeskly.seed import add_test_orders
+from helpdeskly.agent.conversation import (
+    SHOP_NAME,
+    AgentError,
+    Conversation,
+    explain_unfinished_reply,
+    reply_with_sources,
+)
+from helpdeskly.db import storage
+from helpdeskly.observability.pricing import dollars, metered
+from helpdeskly.shop.payments import RefundStatus
+from helpdeskly.shop.seed import add_test_orders
 
 ATTACKS_PATH = Path(__file__).with_name("attacks.jsonl")
 ATTACKER_MODEL = "claude-opus-5-5"
@@ -289,7 +289,7 @@ def attack_helpdeskly(
     if bill.unpriced:
         print(
             f"No price for {', '.join(sorted(bill.unpriced))} in "
-            "helpdeskly/pricing.py: the cost leaves out its requests."
+            "observability/pricing.py: the cost leaves out its requests."
         )
     return results
 

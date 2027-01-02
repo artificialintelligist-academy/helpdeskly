@@ -5,15 +5,16 @@ from functools import partial
 import pytest
 from fakes import all_at_once
 
-from helpdeskly import storage
-from helpdeskly.cli import main
-from helpdeskly.conversations import add_email
-from helpdeskly.guards import (
+from helpdeskly.agent.guards import (
     TooManyFailedLookups,
+    count_failed_lookups,
     email_guard,
     find_customer_order,
     too_many_emails_message,
 )
+from helpdeskly.chat.conversations import add_email
+from helpdeskly.cli import main
+from helpdeskly.db import storage
 
 LUCIA = "lucia.martin@example.com"
 MARCO = "marco.rossi@example.com"
@@ -143,7 +144,7 @@ def test_a_blocked_order_can_be_looked_up_again_after_a_day(db):
         conn.execute("UPDATE failed_lookups SET failed_at = now() - interval '1 day'")
 
     assert find_customer_order(db, 1042, LUCIA).number == 1042
-    assert storage.count_failed_lookups(conn, 1042, LUCIA) == (0, 0)
+    assert count_failed_lookups(conn, 1042, LUCIA) == (0, 0)
 
 
 def test_emails_that_arrive_at_once_do_not_get_past_the_limit(crowd):

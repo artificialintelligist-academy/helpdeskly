@@ -3,9 +3,10 @@ from dataclasses import replace
 import pytest
 from fake_stripe import FakeStripe, StripeRequest
 
-from helpdeskly import storage
 from helpdeskly.cli import main
-from helpdeskly.payments import (
+from helpdeskly.db import storage
+from helpdeskly.shop.orders import get_order, orders_without_payment
+from helpdeskly.shop.payments import (
     PaymentMismatch,
     Refund,
     RefundNotMade,
@@ -13,7 +14,7 @@ from helpdeskly.payments import (
     StripePayments,
     pay,
 )
-from helpdeskly.seed import TEST_ORDERS
+from helpdeskly.shop.seed import TEST_ORDERS
 
 ORDER_1045 = next(order for order in TEST_ORDERS if order.number == 1045)
 
@@ -225,7 +226,7 @@ def test_pay_test_orders_pays_each_order_once_and_keeps_its_payment(capsys):
         "Every order already has a payment, nothing to pay.\n"
     )
     with storage.open_database() as db, db.connection() as conn:
-        assert storage.get_order(conn, 1045).payment_id == "pi_test_4"
+        assert get_order(conn, 1045).payment_id == "pi_test_4"
 
 
 def test_pay_test_orders_needs_the_checkout_key(monkeypatch, capsys):
@@ -249,4 +250,4 @@ def test_pay_test_orders_stops_when_stripe_declines_a_payment(capsys):
         "Stripe could not pay order 1042: [req_test] Your card was declined.\n"
     )
     with storage.open_database() as db:
-        assert len(storage.orders_without_payment(db)) == 5
+        assert len(orders_without_payment(db)) == 5

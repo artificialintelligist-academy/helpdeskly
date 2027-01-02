@@ -30,6 +30,9 @@ jobs:
       - name: Install
         run: uv sync --locked
 
+      - name: Check who imports whom
+        run: uv run lint-imports
+
       - name: Start the database
         run: docker compose up --detach --wait database
         env:
@@ -55,7 +58,7 @@ jobs:
           enable-cache: true
 
       - name: Test the sandbox from inside
-        run: uv run --locked --only-group dev pytest -q sandbox
+        run: uv run --locked --only-group dev pytest -q deploy/tests/test_sandbox.py
 
   cluster:
     name: Cluster
@@ -82,4 +85,4 @@ jobs:
           sudo install "$RUNNER_TEMP/kind" /usr/local/bin/kind
 
       - name: Test the cluster from inside
-        run: uv run --locked --only-group dev pytest -q k8s
+        run: uv run --locked --only-group dev pytest -q deploy/tests/test_cluster.py

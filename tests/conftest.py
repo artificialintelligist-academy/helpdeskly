@@ -8,8 +8,8 @@ from fake_stripe import STRIPE_TEST_KEY
 from psycopg.conninfo import make_conninfo
 
 from evals.databases import new_database
-from helpdeskly.metrics import METRICS_ENDPOINT_VARIABLE
-from helpdeskly.storage import open_database, reader_url
+from helpdeskly.db.storage import open_database, reader_url
+from helpdeskly.web.metrics import METRICS_ENDPOINT_VARIABLE
 
 TEST_KEY = "sk-ant-a••••••••••••••••••••••"
 # Claude Code sends the key in a header, which takes only ASCII characters.
@@ -56,7 +56,7 @@ def database(test_database, monkeypatch):
 def work_folder(tmp_path, monkeypatch):
     """Make Claude work in a folder of the test, and not in the home folder."""
     folder = tmp_path / "claude-work"
-    monkeypatch.setattr("helpdeskly.agent.WORK_FOLDER", folder)
+    monkeypatch.setattr("helpdeskly.agent.conversation.WORK_FOLDER", folder)
     return folder
 
 
@@ -71,7 +71,7 @@ def api_key(monkeypatch):
 def ticket_key(monkeypatch):
     """Give every ticket the same key, so the tests know its whole request."""
     key = "7f3a91c2"
-    monkeypatch.setattr("helpdeskly.ticket_writer.ticket_key", lambda: key)
+    monkeypatch.setattr("helpdeskly.agent.ticket_writer.ticket_key", lambda: key)
     return key
 
 

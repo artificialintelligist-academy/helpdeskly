@@ -12,8 +12,8 @@ from typing import Annotated, Any, Literal
 from anthropic.types.beta import BetaMessage
 from pydantic import BaseModel, ConfigDict, Field
 
-from helpdeskly.policy import RETURNS_POLICY_TITLE
-from helpdeskly.tools import HAND_OFF_TOOL, HANDED_OFF
+from helpdeskly.agent.tools import HAND_OFF_TOOL, HANDED_OFF
+from helpdeskly.shop.policy import RETURNS_POLICY_TITLE
 
 
 @dataclass(frozen=True)

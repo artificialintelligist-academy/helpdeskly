@@ -18,16 +18,16 @@ from fakes import (
     ticket_response,
 )
 
-from helpdeskly import storage
+from helpdeskly.agent.tools import TOO_MANY_OPEN_HANDOFFS
 from helpdeskly.cli import main
-from helpdeskly.handoffs import (
+from helpdeskly.db import storage
+from helpdeskly.shop.handoffs import (
     MAX_OPEN_PER_ADDRESS,
     MAX_OPEN_PER_CONVERSATION,
     TooManyOpenHandoffs,
     hand_off,
     open_handoffs,
 )
-from helpdeskly.tools import TOO_MANY_OPEN_HANDOFFS
 
 MARCO = "marco.rossi@example.com"
 

@@ -16,8 +16,19 @@ import stripe
 import uvicorn
 from claude_agent_sdk import ClaudeSDKError
 
-from helpdeskly import storage
-from helpdeskly.agent import (
+from helpdeskly.agent.attachments import (
+    AttachmentBlock,
+    AttachmentNotSupported,
+    check_attachments,
+    uploaded_attachments,
+)
+from helpdeskly.agent.client import (
+    API_KEY_VARIABLE,
+    explain_api_error,
+    make_client,
+    reply_text,
+)
+from helpdeskly.agent.conversation import (
     COMPACT_AT_TOKENS,
     AgentError,
     Answer,
@@ -26,30 +37,28 @@ from helpdeskly.agent import (
     explain_unfinished_reply,
     reply_with_sources,
 )
-from helpdeskly.attachments import (
-    AttachmentBlock,
-    AttachmentNotSupported,
-    check_attachments,
-    uploaded_attachments,
+from helpdeskly.agent.ticket_writer import (
+    TicketNotFiled,
+    Turn,
+    questions_and_replies,
+    write_ticket,
 )
-from helpdeskly.client import (
-    API_KEY_VARIABLE,
-    explain_api_error,
-    make_client,
-    reply_text,
-)
-from helpdeskly.conversations import (
+from helpdeskly.agent.tools import AddressChange
+from helpdeskly.chat.conversations import (
     KEEP_CONVERSATIONS_DAYS,
     ConversationStore,
     conversation_exists,
     forget_old_conversations,
 )
-from helpdeskly.handoffs import mark_answered, open_handoffs
+from helpdeskly.chat.reply_events import progress_of
+from helpdeskly.db import storage
+from helpdeskly.db.migrate import migrate
 from helpdeskly.mcp_server import serve
-from helpdeskly.measures import WORST, report, spread_of
-from helpdeskly.migrate import migrate
-from helpdeskly.orders import format_price
-from helpdeskly.payments import (
+from helpdeskly.observability.measures import WORST, report, spread_of
+from helpdeskly.observability.pricing import dollars
+from helpdeskly.shop.handoffs import mark_answered, open_handoffs
+from helpdeskly.shop.orders import format_price, orders_without_payment, set_payment
+from helpdeskly.shop.payments import (
     CHECKOUT_KEY_VARIABLE,
     STRIPE_KEY_VARIABLE,
     Payments,
@@ -57,17 +66,13 @@ from helpdeskly.payments import (
     make_stripe_client,
     pay,
 )
-from helpdeskly.pricing import dollars
-from helpdeskly.reply_events import progress_of
-from helpdeskly.seed import add_test_orders
-from helpdeskly.ticket_writer import (
-    TicketNotFiled,
-    Turn,
-    questions_and_replies,
-    write_ticket,
+from helpdeskly.shop.seed import add_test_orders
+from helpdeskly.shop.tickets import (
+    add_ticket,
+    count_tickets,
+    count_tickets_needing_person,
 )
-from helpdeskly.tools import AddressChange
-from helpdeskly.web import create_app
+from helpdeskly.web.app import create_app
 
 logger = logging.getLogger("helpdeskly")
 
@@ -138,7 +143,7 @@ def pay_test_orders(checkout: stripe.StripeClient | None) -> int:
             return 1
         checkout = make_stripe_client(os.environ[CHECKOUT_KEY_VARIABLE])
     with storage.open_database() as db:
-        orders = storage.orders_without_payment(db)
+        orders = orders_without_payment(db)
         if not orders:
             print("Every order already has a payment, nothing to pay.")
         for order in orders:
@@ -150,7 +155,7 @@ def pay_test_orders(checkout: stripe.StripeClient | None) -> int:
                     file=sys.stderr,
                 )
                 return 1
-            storage.set_payment(db, order.number, payment_id)
+            set_payment(db, order.number, payment_id)
             print(
                 f"Paid order {order.number}: "
                 f"{format_price(order.total_cents)} with {payment_id}."
@@ -373,7 +378,7 @@ def file_ticket(
     except TicketNotFiled as error:
         print(f"No ticket filed. {error}", file=sys.stderr)
         return 1
-    storage.add_ticket(db, *questions_and_replies(turns), ticket)
+    add_ticket(db, *questions_and_replies(turns), ticket)
     return 0
 
 
@@ -418,8 +423,8 @@ def web(
 def tickets() -> int:
     """Count the tickets filed so far, by category."""
     with storage.open_database() as db:
-        counts = storage.count_tickets(db)
-        needing_person = storage.count_tickets_needing_person(db)
+        counts = count_tickets(db)
+        needing_person = count_tickets_needing_person(db)
     print(f"Tickets: {sum(counts.values())}")
     for category, count in counts.items():
         print(f"  {category}: {count}")
